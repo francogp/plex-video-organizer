@@ -262,6 +262,7 @@ function categoryLabel(category: OutputCategory): string {
       >
         <template #header-select>
           <input
+            id="verifier-select-all"
             type="checkbox"
             :checked="allVisibleSelected"
             :disabled="controlsDisabled || filteredIndices.length === 0"
@@ -279,6 +280,7 @@ function categoryLabel(category: OutputCategory): string {
 
         <template #cell-select="{ row }">
           <input
+            :id="`verifier-select-${row.id}`"
             type="checkbox"
             :checked="selectedIds.has(row.id)"
             :disabled="controlsDisabled"

@@ -105,6 +105,7 @@ watch(autoScroll, (enabled: boolean): void => {
           <span>Auto-scroll</span>
         </label>
         <button
+          id="server-logs-clear-btn"
           type="button"
           class="vo-btn"
           :disabled="props.logs.length === 0"

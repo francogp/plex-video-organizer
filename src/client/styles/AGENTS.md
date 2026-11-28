@@ -10,6 +10,7 @@ Frontend Maintainers.
 
 - Use modern Dart Sass `@use` syntax exclusively (no `@import`).
 - Define all spacing, font, radius, and color tokens as CSS custom properties in [_tokens.scss](_tokens.scss).
+- Keep the canonical `:root` `--z-*` stacking scale (`--z-base` through `--z-critical`) in [main.scss](main.scss) to satisfy `validate_z_index`.
 
 ## Key Files
 

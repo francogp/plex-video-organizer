@@ -628,14 +628,6 @@ function handleSave(): void {
   gap: var(--vo-space-3);
 }
 
-.vo-track-card-top {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--vo-space-2);
-}
-
 .vo-track-identity {
   display: flex;
   flex-wrap: wrap;
@@ -659,7 +651,6 @@ function handleSave(): void {
   cursor: pointer;
 }
 
-.vo-track-controls,
 .vo-merge-row {
   display: flex;
   flex-wrap: wrap;
@@ -743,15 +734,5 @@ function handleSave(): void {
   font-size: var(--vo-text-xs);
   flex: 1 1 200px;
   overflow-wrap: anywhere;
-}
-
-.vo-inspector-footer {
-  padding-top: var(--vo-space-4);
-  border-top: 1px solid var(--vo-border);
-  margin-top: var(--vo-space-2);
-
-  .vo-actions {
-    margin-left: auto;
-  }
 }
 </style>

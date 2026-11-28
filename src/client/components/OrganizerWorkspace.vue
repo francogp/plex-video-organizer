@@ -189,6 +189,7 @@ const activeJobSummaryText = computed<string>(() => {
       </span>
       <div v-if="!wf.confirmUnlockOpen.value">
         <button
+          id="workspace-force-unlock-btn"
           type="button"
           class="vo-btn vo-btn--danger"
           @click="wf.confirmUnlockOpen.value = true"
@@ -198,10 +199,20 @@ const activeJobSummaryText = computed<string>(() => {
       </div>
       <div v-else class="vo-header-actions">
         <span>Confirm overriding active session lock?</span>
-        <button type="button" class="vo-btn vo-btn--danger" @click="wf.handleForceUnlock()">
+        <button
+          id="workspace-confirm-unlock-btn"
+          type="button"
+          class="vo-btn vo-btn--danger"
+          @click="wf.handleForceUnlock()"
+        >
           <span aria-hidden="true">🔓</span> Confirm Unlock
         </button>
-        <button type="button" class="vo-btn" @click="wf.confirmUnlockOpen.value = false">
+        <button
+          id="workspace-cancel-unlock-btn"
+          type="button"
+          class="vo-btn"
+          @click="wf.confirmUnlockOpen.value = false"
+        >
           <span aria-hidden="true">✖️</span> Cancel
         </button>
       </div>
@@ -232,6 +243,7 @@ const activeJobSummaryText = computed<string>(() => {
 
         <section class="vo-panel">
           <QueueTable
+            id="organizer-queue-table"
             :items="store.items"
             :disabled="tablesDisabled"
             :conflicts="store.preflightConflicts"

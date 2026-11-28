@@ -57,6 +57,7 @@ const pathRails = computed<readonly PathRail[]>(() => {
       </span>
       <button
         v-if="!showEditionInput"
+        :id="`ed-btn-${props.item.id}`"
         type="button"
         class="vo-edition-toggle vo-mono"
         :disabled="props.disabled"
@@ -90,9 +91,14 @@ const pathRails = computed<readonly PathRail[]>(() => {
 
     <div class="vo-dual-rail vo-mono">
       <div v-for="rail in pathRails" :key="rail.key" class="vo-dual-rail__line">
-        <span :class="`vo-path-label vo-rail-tag vo-rail-tag--${rail.key}`">{{
-          rail.key.toUpperCase()
-        }}</span>
+        <span
+          :class="[
+            'vo-path-label',
+            'vo-rail-tag',
+            rail.key === 'src' ? 'vo-rail-tag--src' : 'vo-rail-tag--out'
+          ]"
+          >{{ rail.key.toUpperCase() }}</span
+        >
         <div class="vo-path-tree">
           <div
             v-if="rail.segments.folders.length > 0"
@@ -106,7 +112,10 @@ const pathRails = computed<readonly PathRail[]>(() => {
             >
               <span
                 v-if="fIdx > 0"
-                :class="`vo-path-sep vo-path-sep--${rail.key}`"
+                :class="[
+                  'vo-path-sep',
+                  rail.key === 'src' ? 'vo-path-sep--src' : 'vo-path-sep--out'
+                ]"
                 aria-hidden="true"
                 >/</span
               >
@@ -114,10 +123,20 @@ const pathRails = computed<readonly PathRail[]>(() => {
             </template>
           </div>
           <div
-            :class="`vo-path-tree__file vo-path-seg--${rail.key}`"
+            :class="[
+              'vo-path-tree__file',
+              rail.key === 'src' ? 'vo-path-seg--src' : 'vo-path-seg--out'
+            ]"
             :title="rail.segments.fileName"
           >
-            <span :class="`vo-path-arrow vo-path-arrow--${rail.key}`" aria-hidden="true">↳</span>
+            <span
+              :class="[
+                'vo-path-arrow',
+                rail.key === 'src' ? 'vo-path-arrow--src' : 'vo-path-arrow--out'
+              ]"
+              aria-hidden="true"
+              >↳</span
+            >
             <span>{{ rail.segments.fileName }}</span>
           </div>
         </div>
@@ -259,50 +278,6 @@ const pathRails = computed<readonly PathRail[]>(() => {
 
 .vo-file-title {
   font-weight: var(--vo-weight-semibold);
-}
-
-.vo-path-panels {
-  display: grid;
-  gap: var(--vo-space-2);
-  font-size: var(--vo-text-xs);
-  margin-top: var(--vo-space-2);
-}
-
-.vo-path-panel {
-  display: grid;
-  gap: var(--vo-space-1);
-  padding: var(--vo-space-2);
-  border: 1px solid var(--vo-border);
-  border-radius: var(--vo-radius-md);
-}
-
-.vo-path-panel--source {
-  background-color: var(--vo-surface-elevated);
-}
-
-.vo-path-panel--output {
-  background-color: color-mix(in oklch, var(--vo-success) 7%, var(--vo-surface));
-  border-color: color-mix(in oklch, var(--vo-success) 38%, var(--vo-border));
-}
-
-.vo-path-panel--unresolved {
-  background-color: color-mix(in oklch, var(--vo-danger) 7%, var(--vo-surface));
-  border-color: color-mix(in oklch, var(--vo-danger) 38%, var(--vo-border));
-}
-
-.vo-path-chain {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--vo-space-1);
-}
-
-.vo-path-label--output {
-  color: var(--vo-success);
-}
-
-.vo-path-label--unresolved {
-  color: var(--vo-danger);
 }
 
 .vo-path-sep {

@@ -28,6 +28,7 @@ const emit = defineEmits<{
             Errors occurred ({{ String(props.state.count) }})
           </span>
           <button
+            id="error-toast-close-btn"
             type="button"
             class="vo-error-toast__close"
             aria-label="Close error notification"
@@ -46,10 +47,20 @@ const emit = defineEmits<{
           {{ props.state.latestMessage }}
         </p>
         <div class="vo-error-toast__actions">
-          <button type="button" class="vo-btn vo-btn--compact" @click="emit('view-logs')">
+          <button
+            id="error-toast-view-logs-btn"
+            type="button"
+            class="vo-btn vo-btn--compact"
+            @click="emit('view-logs')"
+          >
             View logs
           </button>
-          <button type="button" class="vo-btn vo-btn--compact" @click="emit('dismiss')">
+          <button
+            id="error-toast-dismiss-btn"
+            type="button"
+            class="vo-btn vo-btn--compact"
+            @click="emit('dismiss')"
+          >
             Dismiss
           </button>
         </div>

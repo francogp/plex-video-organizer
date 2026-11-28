@@ -165,6 +165,7 @@ onBeforeUnmount(() => {
         <span class="vo-lang-chip__rank">{{ idx + 1 }}</span>
         <span>{{ lang }}</span>
         <button
+          :id="`${searchInputId}-move-left-${lang}`"
           type="button"
           class="vo-lang-chip__btn"
           :disabled="Boolean(props.disabled) || idx === 0"
@@ -174,6 +175,7 @@ onBeforeUnmount(() => {
           ‹
         </button>
         <button
+          :id="`${searchInputId}-move-right-${lang}`"
           type="button"
           class="vo-lang-chip__btn"
           :disabled="Boolean(props.disabled) || idx === props.languages.length - 1"
@@ -184,6 +186,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           v-if="canRemove(lang)"
+          :id="`${searchInputId}-remove-${lang}`"
           type="button"
           class="vo-lang-chip__btn vo-lang-chip__btn--remove"
           :disabled="Boolean(props.disabled)"
@@ -195,6 +198,7 @@ onBeforeUnmount(() => {
       </span>
       <div v-if="availableExtraLanguages.length > 0" ref="pickerRef" class="vo-lang-picker">
         <button
+          :id="`${searchInputId}-add-btn`"
           type="button"
           class="vo-lang-bar__add-btn"
           :aria-label="props.addAriaLabel"
@@ -224,6 +228,7 @@ onBeforeUnmount(() => {
             <div class="vo-lang-picker__list" role="listbox" :aria-label="props.addAriaLabel">
               <button
                 v-for="code in filteredExtraLanguages"
+                :id="`${searchInputId}-opt-${code}`"
                 :key="code"
                 type="button"
                 role="option"

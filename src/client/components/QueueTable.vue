@@ -771,40 +771,10 @@ function getRowTracksSummary(item: ScannedItem): TracksSummary {
   box-shadow: var(--vo-shadow-panel);
 }
 
-.vo-table-scroll {
-  width: 100%;
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-
-  &::-webkit-scrollbar {
-    display: none;
-  }
-}
-
-.vo-floating-scrollbar {
-  position: sticky;
-  bottom: 0;
-  border-radius: 0 0 var(--vo-radius-md) var(--vo-radius-md);
-  background-color: color-mix(in oklch, var(--vo-surface-elevated) 92%, transparent);
-  overflow: auto hidden;
-  border-top: 1px solid var(--vo-border);
-  backdrop-filter: blur(6px);
-}
-
-.vo-floating-scrollbar-track {
-  height: 1px;
-}
-
 .vo-table-count {
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
   margin-inline-start: auto;
-}
-
-.vo-table-empty {
-  color: var(--vo-text-muted);
-  text-align: center;
 }
 
 .vo-sort-btn {
@@ -920,33 +890,9 @@ th[aria-sort='descending'] .vo-sort-indicator::after {
   font-weight: var(--vo-weight-semibold);
 }
 
-.vo-col-shrink {
-  width: 1%;
-  white-space: nowrap;
-}
-
-.vo-col-shrink select {
-  width: auto;
-  max-width: none;
-}
-
-.vo-size-head .vo-sort-btn {
-  justify-content: flex-end;
-  width: 100%;
-}
-
 .vo-size-cell {
   text-align: end;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-}
-
-.vo-actions-cell {
-  white-space: nowrap;
-}
-
-.vo-select-col {
-  width: 2.25rem;
-  text-align: center;
 }
 </style>

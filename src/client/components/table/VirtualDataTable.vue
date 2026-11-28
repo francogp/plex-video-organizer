@@ -263,6 +263,7 @@ defineExpose({
               </div>
               <span
                 v-if="col.resizable !== false"
+                :id="`${props.tableId}-resizer-${col.id}`"
                 class="vo-col-resizer"
                 role="separator"
                 tabindex="0"

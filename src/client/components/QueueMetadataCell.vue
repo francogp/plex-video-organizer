@@ -131,6 +131,7 @@ const selectedCandidateIndex = computed((): number => {
         </option>
       </select>
       <button
+        :id="`meta-search-${props.item.id}`"
         type="button"
         class="vo-btn vo-meta-search-btn"
         :disabled="props.disabled"

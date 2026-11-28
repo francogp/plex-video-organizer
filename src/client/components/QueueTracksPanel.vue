@@ -123,22 +123,10 @@ defineProps<{
   white-space: nowrap;
 }
 
-.vo-tracks-badge--bad {
-  background-color: color-mix(in oklch, var(--vo-danger) 12%, transparent);
-  color: var(--vo-danger);
-  border-color: color-mix(in oklch, var(--vo-danger) 48%, var(--vo-border));
-}
-
 .vo-tracks-badge--ok {
   background-color: color-mix(in oklch, var(--vo-accent) 10%, transparent);
   color: var(--vo-accent);
   border-color: color-mix(in oklch, var(--vo-accent) 45%, var(--vo-border));
-}
-
-.vo-tracks-badge--warn {
-  background-color: color-mix(in oklch, var(--vo-warning) 10%, transparent);
-  color: var(--vo-warning);
-  border-color: color-mix(in oklch, var(--vo-warning) 48%, var(--vo-border));
 }
 
 .vo-tracks-inline-status {

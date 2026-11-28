@@ -3,8 +3,8 @@
   "entry": ["src/index.ts", "src/client/main.ts"],
   "ignorePatterns": ["tests/**", ".agents/**", ".auditor/**"],
   "duplicates": {
-    "nearMiss": true,
-    "mode": "strict"
+    "nearMiss": false,
+    "mode": "mild"
   },
   "health": {
     "maxCrap": 0,

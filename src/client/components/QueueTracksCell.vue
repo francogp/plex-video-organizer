@@ -35,6 +35,7 @@ const isPickerLoading = computed<boolean>(
     </div>
     <div class="vo-dual-rail__bottom vo-tracks-actions">
       <button
+        :id="`tracks-inspect-${props.item.id}`"
         type="button"
         class="vo-btn"
         :class="{ 'vo-btn--danger': props.item.trackSelection.needsUserPrompt }"
@@ -55,6 +56,7 @@ const isPickerLoading = computed<boolean>(
         }}</span>
       </button>
       <button
+        :id="`tracks-sub-search-${props.item.id}`"
         type="button"
         class="vo-btn"
         :disabled="props.disabled || isPickerLoading"
@@ -73,6 +75,7 @@ const isPickerLoading = computed<boolean>(
       </button>
       <button
         v-if="props.item.externalSubtitles.length > 0"
+        :id="`tracks-sub-preview-${props.item.id}`"
         type="button"
         class="vo-btn"
         :disabled="props.disabled"

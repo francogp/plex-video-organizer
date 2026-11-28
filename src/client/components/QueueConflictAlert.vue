@@ -1,6 +1,10 @@
 <script setup lang="ts">
+import { useId } from 'vue';
+
 import type { ConflictComparison, ConflictDecision, ItemId } from '../../domain/types.ts';
 import ConflictActionButton from './ConflictActionButton.vue';
+
+const alertBtnId = useId();
 
 defineProps<{
   readonly conflict: ConflictComparison<ItemId> | undefined;
@@ -30,7 +34,12 @@ const emit = defineEmits<{
           : '⚠ Conflict: Duplicate destination'
       }}
     </span>
-    <ConflictActionButton :decision="decision" :disabled="disabled" @click="emit('open')" />
+    <ConflictActionButton
+      :id="alertBtnId"
+      :decision="decision"
+      :disabled="disabled"
+      @click="emit('open')"
+    />
   </div>
 </template>
 

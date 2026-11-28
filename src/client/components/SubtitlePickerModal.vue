@@ -95,6 +95,7 @@ watch(
           :class="{ 'vo-operator-row--active': cand.hashMatch || idx === 0 }"
         >
           <button
+            :id="`subtitle-picker-dl-${cand.id}`"
             type="button"
             class="vo-btn vo-subtitle-picker__dl"
             :class="{ 'vo-btn--primary': cand.hashMatch || idx === 0 }"

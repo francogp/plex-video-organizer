@@ -95,6 +95,7 @@ function onBulkAudioChange(event: Event): void {
 <template>
   <div class="vo-table-toolbar">
     <input
+      id="toolbar-search-input"
       :value="props.searchQuery"
       type="search"
       class="vo-input vo-table-search"
@@ -103,6 +104,7 @@ function onBulkAudioChange(event: Event): void {
       @input="emit('update:searchQuery', ($event.target as HTMLInputElement).value)"
     />
     <select
+      id="toolbar-kind-filter"
       :value="props.kindFilter"
       class="vo-select"
       aria-label="Filter by media type"
@@ -116,6 +118,7 @@ function onBulkAudioChange(event: Event): void {
       </option>
     </select>
     <select
+      id="toolbar-category-filter"
       :value="props.categoryFilter"
       class="vo-select"
       aria-label="Filter by library"
@@ -193,6 +196,7 @@ function onBulkAudioChange(event: Event): void {
         </option>
       </select>
       <button
+        id="toolbar-edit-tracks-bulk-btn"
         type="button"
         class="vo-btn"
         :disabled="props.disabled"
@@ -201,6 +205,7 @@ function onBulkAudioChange(event: Event): void {
         <span aria-hidden="true">🎛️</span> Edit Tracks
       </button>
       <button
+        id="toolbar-search-metadata-bulk-btn"
         type="button"
         class="vo-btn"
         :disabled="props.disabled"
@@ -208,7 +213,12 @@ function onBulkAudioChange(event: Event): void {
       >
         <UiIcon name="search" /> Search Match
       </button>
-      <button type="button" class="vo-btn" @click="emit('clear-selection')">
+      <button
+        id="toolbar-clear-selection-btn"
+        type="button"
+        class="vo-btn"
+        @click="emit('clear-selection')"
+      >
         <span aria-hidden="true">🧹</span> Clear
       </button>
     </div>

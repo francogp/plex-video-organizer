@@ -1,5 +1,23 @@
 @use './tokens';
 
+:root {
+  --z-base: 0;
+  --z-low: 50;
+  --z-content: 100;
+  --z-header: 500;
+  --z-sidebar: 800;
+  --z-hud: 1000;
+  --z-navigation: 5000;
+  --z-dropdown: 7000;
+  --z-overlay: 10000;
+  --z-modal: 11000;
+  --z-modal-step: 10;
+  --z-tooltip: 15000;
+  --z-toast: 20000;
+  --z-max: 100000;
+  --z-critical: 999999;
+}
+
 html {
   overflow-x: clip;
   accent-color: var(--vo-accent);

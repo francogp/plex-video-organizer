@@ -1,6 +1,6 @@
 {
   "name": "plex-video-organizer",
-  "version": "1.9.4-build.20261121-131333",
+  "version": "1.9.5-build.20261128-003553",
   "type": "module",
   "scripts": {
     "check": "npm run auditor:lint",
@@ -105,7 +105,7 @@
     "auditor:rules": "auditor-findings rules",
     "auditor:by-rule": "auditor-findings by-rule",
     "auditor:complexity": "auditor-complexity",
-    "auditor:similar": "auditor-similar",
+    "auditor:similar": "auditor-similarity",
     "auditor:review": "auditor-review",
     "auditor:guard": "auditor-guard",
     "auditor:flags": "auditor-flags",
@@ -139,7 +139,8 @@
     "lint:fix": "auditor speed=light fix",
     "typecheck": "npm run check",
     "auditor:type-check": "auditor task=validate_oxlint",
-    "auditor:package-scripts": "auditor task=validate_package_scripts"
+    "auditor:package-scripts": "auditor task=validate_package_scripts",
+    "auditor:supabase": "auditor-supabase"
   },
   "dependencies": {
     "franc-min": "^6.2.0",
@@ -149,15 +150,15 @@
     "vue": "^3.5.46"
   },
   "devDependencies": {
-    "@francogp/auditor": "github:francogp/auditor#v10.12.16",
-    "@types/node": "^26.6.6",
+    "@francogp/auditor": "github:francogp/auditor#v10.15.14",
+    "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^6.0.11",
-    "@vitest/coverage-v8": "^5.1.0",
+    "@vitest/coverage-v8": "^5.1.1",
     "@vue/test-utils": "^2.5.1",
     "citty": "^0.2.2",
     "happy-dom": "^21.0.4",
     "sass": "^1.108.2",
-    "vite-plus": "^1.7.0"
+    "vite-plus": "^1.8.0"
   },
   "overrides": {
     "js-yaml": "^5.5.0",

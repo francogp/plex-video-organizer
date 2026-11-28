@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useId } from 'vue';
+
 defineProps<{
   readonly shownCount: number;
   readonly totalCount: number;
@@ -7,10 +9,12 @@ defineProps<{
 const emit = defineEmits<{
   reset: [];
 }>();
+
+const resetBtnId = useId();
 </script>
 
 <template>
-  <button type="button" class="vo-btn" @click="emit('reset')">
+  <button :id="resetBtnId" type="button" class="vo-btn" @click="emit('reset')">
     <span aria-hidden="true">🔄</span> Reset Columns
   </button>
   <span class="vo-table-count vo-mono" aria-live="polite">

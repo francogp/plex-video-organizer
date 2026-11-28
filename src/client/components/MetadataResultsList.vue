@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { nextTick, ref, useId, watch } from 'vue';
 
 import { formatTitleWithYear } from '../../domain/plexFormatter.ts';
 import type { MediaKind, MetadataCandidate } from '../../domain/types.ts';
@@ -18,6 +18,7 @@ const emit = defineEmits<{
   select: [candidate: MetadataCandidate];
 }>();
 
+const listId = useId();
 const listRef = ref<HTMLElement | null>(null);
 
 watch(
@@ -42,6 +43,7 @@ watch(
       :class="{ 'vo-operator-row--active': props.isSelected(cand) }"
     >
       <button
+        :id="`${listId}-select-${String(idx)}`"
         type="button"
         class="vo-btn vo-result-item__btn"
         :class="{ 'vo-btn--primary': props.isSelected(cand) }"

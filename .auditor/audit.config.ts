@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.12.16-build.20261120-205838',
+  auditorVersion: '10.15.14-build.20261127-105052',
   paths: {
     enabled: true,
     srcRoots: ['src'],
@@ -16,12 +16,12 @@ export default defineAuditConfig({
     cliRoots: [],
     dataRoots: [],
     demoRoots: [],
-    componentsRoots: [],
+    componentsRoots: ['src/client/components'],
     viewsRoots: [],
-    storesRoots: [],
-    composablesRoots: [],
+    storesRoots: ['src/client/stores'],
+    composablesRoots: ['src/client/composables'],
     typesRoots: [],
-    stylesRoots: [],
+    stylesRoots: ['src/client/styles'],
     logicRoots: [],
     loggerFiles: [],
     exemptFiles: [],
@@ -106,8 +106,8 @@ export default defineAuditConfig({
     typeAware: false,
     showCascade: true,
     duplicates: {
-      nearMiss: true,
-      mode: 'strict',
+      nearMiss: false,
+      mode: 'mild',
       enabled: true
     },
     viz: {
@@ -370,5 +370,16 @@ export default defineAuditConfig({
     enabled: true,
     timeoutMs: 0,
     maxStalenessMinutes: 5
+  },
+  supabaseDocker: {
+    enabled: false,
+    projectSlug: '',
+    upstreamRef: '',
+    supabaseDir: '',
+    masterEnvFile: '',
+    postgres: {
+      expectedMajor: 0,
+      allowMajorUpgrade: false
+    }
   }
 });

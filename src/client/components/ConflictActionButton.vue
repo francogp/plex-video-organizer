@@ -1,6 +1,10 @@
 <script setup lang="ts">
+import { useId } from 'vue';
+
 import type { ConflictDecision } from '../../domain/types.ts';
 import UiIcon from './UiIcon.vue';
+
+const buttonId = useId();
 
 withDefaults(
   defineProps<{
@@ -22,6 +26,7 @@ const emit = defineEmits<{
 
 <template>
   <button
+    :id="buttonId"
     type="button"
     class="vo-btn vo-btn--xs vo-conflict-action-btn"
     :class="{

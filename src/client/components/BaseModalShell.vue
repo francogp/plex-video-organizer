@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { nextTick, ref, useId, watch } from 'vue';
 
 import {
   animateModalEnter,
@@ -23,6 +23,7 @@ const emit = defineEmits<{
   close: [];
 }>();
 
+const modalBaseId = useId();
 const modalVars = useModalVars(props.zOffset ?? 0);
 const dialogRef = ref<HTMLElement | null>(null);
 
@@ -43,6 +44,7 @@ watch(
   <Transition :css="false" @enter="animateModalEnter" @leave="animateModalLeave">
     <div
       v-if="props.open"
+      :id="`${modalBaseId}-dialog`"
       ref="dialogRef"
       class="vo-modal-backdrop"
       :style="modalVars"
@@ -72,6 +74,7 @@ watch(
           <div class="vo-operator-modal__header-actions">
             <slot name="header-actions" />
             <button
+              :id="`${modalBaseId}-close`"
               type="button"
               class="vo-btn vo-operator-modal__close"
               :aria-label="props.closeAriaLabel ?? `Close ${props.title}`"

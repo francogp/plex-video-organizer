@@ -271,6 +271,7 @@ onBeforeUnmount(() => {
     <template v-if="props.item">
       <div class="vo-subtitle-preview-body">
         <video
+          id="subtitle-preview-video"
           ref="videoRef"
           preload="none"
           width="854"
@@ -326,6 +327,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="vo-preview-timeline__actions">
             <button
+              id="subtitle-preview-play-btn"
               type="button"
               class="vo-btn vo-btn--primary"
               :aria-label="isPlaying ? 'Pause preview' : 'Play preview'"
@@ -336,6 +338,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               v-for="step in QUICK_SEEK_STEPS"
+              :id="`subtitle-preview-seek-${String(step)}`"
               :key="step"
               type="button"
               class="vo-btn"
@@ -346,6 +349,7 @@ onBeforeUnmount(() => {
             </button>
             <div class="vo-preview-timeline__spacer" />
             <button
+              id="subtitle-preview-cc-btn"
               type="button"
               class="vo-btn"
               :aria-pressed="subtitlesEnabled"
@@ -356,6 +360,7 @@ onBeforeUnmount(() => {
               {{ subtitlesEnabled ? 'CC On' : 'CC Off' }}
             </button>
             <button
+              id="subtitle-preview-mute-btn"
               type="button"
               class="vo-btn"
               :aria-pressed="isMuted"
@@ -366,6 +371,7 @@ onBeforeUnmount(() => {
               {{ isMuted ? 'Muted' : 'Audio' }}
             </button>
             <button
+              id="subtitle-preview-fast-btn"
               type="button"
               class="vo-btn"
               :class="{ 'vo-btn--active': fastMode }"
@@ -378,6 +384,7 @@ onBeforeUnmount(() => {
               Fast Mode
             </button>
             <button
+              id="subtitle-preview-fullscreen-btn"
               type="button"
               class="vo-btn"
               aria-label="Toggle fullscreen"

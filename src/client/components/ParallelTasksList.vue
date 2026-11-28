@@ -114,6 +114,7 @@ function handleSkip(itemId: ItemId): void {
       <span class="vo-progress__file-name" :title="task.fileName">{{ task.fileName }}</span>
       <button
         v-if="props.canSkip && task.itemId"
+        :id="`parallel-task-skip-${task.itemId}`"
         type="button"
         class="vo-btn vo-progress__skip"
         :disabled="skippingIds.has(task.itemId)"

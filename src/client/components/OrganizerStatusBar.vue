@@ -51,6 +51,7 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
         <div class="vo-progress__row">
           <button
             v-if="!props.isLockedByOther"
+            id="status-bar-cancel-btn"
             type="button"
             class="vo-btn vo-btn--danger vo-progress__cancel"
             :disabled="props.isCancellingJob"
@@ -65,6 +66,7 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
               (props.phase === 'PROCESSING' ||
                 (Boolean(props.activeJob) && props.activeJob?.jobId !== 'scan'))
             "
+            id="status-bar-drain-btn"
             type="button"
             class="vo-btn vo-btn--warn vo-progress__cancel"
             :disabled="
@@ -84,6 +86,7 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
           <div class="vo-progress__meta vo-mono">{{ props.summaryText }}</div>
           <button
             v-if="props.activeJob"
+            id="status-bar-eta-busy-btn"
             type="button"
             class="vo-btn vo-progress__eta-btn"
             title="View live ETA simulation & slot breakdown"
@@ -110,7 +113,12 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
 
       <div v-else-if="props.errorMessage" key="error" class="vo-progress__row">
         <span class="vo-status-bar__error" role="alert">{{ props.errorMessage }}</span>
-        <button type="button" class="vo-btn" @click="emit('dismiss-error')">
+        <button
+          id="status-bar-dismiss-error-btn"
+          type="button"
+          class="vo-btn"
+          @click="emit('dismiss-error')"
+        >
           <span aria-hidden="true">✖️</span>
           Dismiss
         </button>
@@ -122,6 +130,7 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
         </span>
         <button
           v-if="props.canInspectEta ?? props.itemCount > 0"
+          id="status-bar-eta-idle-btn"
           type="button"
           class="vo-btn vo-progress__eta-btn"
           title="Preview live ETA simulation & slot breakdown"
