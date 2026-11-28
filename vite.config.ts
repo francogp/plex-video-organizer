@@ -2,6 +2,10 @@ import { defineConfig } from 'vite-plus';
 
 import { plugins } from './vite.plugins.ts';
 const LOCKED_SKILLS_IGNORE_PATTERNS = [
+  '.agents/skills/ffmpeg/**',
+  '.agents/skills/ffmpeg-analyse-video/**',
+  '.agents/skills/nodejs-backend-patterns/**',
+  '.agents/skills/ui-craft-dense-dashboard/**',
   '.agents/skills/awesome-design-md/**',
   '.agents/skills/ci-cd-and-automation/**',
   '.agents/skills/code-review/**',

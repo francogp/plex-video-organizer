@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "skills": {
+    "ffmpeg": {
+      "source": "digitalsamba/claude-code-video-toolkit",
+      "commit": "463f7be001e51cbb7f28f848cd323541acff8ad8",
+      "sourceType": "github",
+      "skillPath": ".claude/skills/ffmpeg/SKILL.md",
+      "computedHash": "ff8e85c81bac9a0bc655b94893f06e60e34c42f3faa98ee60e2cdd51a0215013"
+    },
+    "ffmpeg-analyse-video": {
+      "source": "fabriqaai/ffmpeg-analyse-video-skill",
+      "commit": "8d2e377419e34cece9b11213a711d57fdf109f06",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "b6f7ec2e2bfc7389fe75f8d21c87e19abe58a3adc864d731465a712b95654590"
+    },
+    "nodejs-backend-patterns": {
+      "source": "wshobson/agents",
+      "commit": "c96b5f6552dba32e4492307493ee613581430715",
+      "sourceType": "github",
+      "skillPath": "plugins/javascript-typescript/skills/nodejs-backend-patterns/SKILL.md",
+      "computedHash": "e478380e9c9d245d0c4caf6574d00934aca71fc62101e571262cdd26f958f4f1"
+    },
+    "ui-craft-dense-dashboard": {
+      "source": "educlopez/ui-craft",
+      "commit": "57606b2c7d4c3f00deb9dff67826fe3057f38114",
+      "sourceType": "github",
+      "skillPath": "skills/ui-craft-dense-dashboard/SKILL.md",
+      "computedHash": "966301437243347e91c0e74dc9d70638542b304e4c5184883d0a2b1b69b23ad3"
+    }
+  }
+}
