@@ -3,9 +3,9 @@
 ARG FFMPEG_IMAGE=mwader/static-ffmpeg@sha256:904fc99df4663cbf4be7c4a3fdc15eb724e39a77ea83ff39773687fc829c6482
 FROM ${FFMPEG_IMAGE} AS ffmpeg-source
 
-FROM node:26.13.1-alpine3.24 AS node-runtime
+FROM node:26.14.0-alpine3.24 AS node-runtime
 
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine3.24 AS builder
+FROM --platform=$BUILDPLATFORM node:26.14.0-alpine3.24 AS builder
 
 RUN --mount=type=cache,target=/root/.npm apk add --no-cache git \
   && npm install -g npm@latest \
