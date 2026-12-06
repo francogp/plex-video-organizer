@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   asClientId,
+  asImdbId,
   asIso639_2Code,
   asTvdbId,
   type MediaProbeSummary,
@@ -279,11 +280,12 @@ describe('JobRunner execution pipeline', () => {
       'Unresolved conflict'
     );
 
-    // Make ffmpeg fail on both attempt 1 and deferred retry attempt 2 to exercise ERROR path
+    // Make ffmpeg fail on all 3 attempts to exercise ERROR path
     const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
     vi.mocked(ffmpegMod.runFfmpegRemux)
       .mockRejectedValueOnce(new Error('ffmpeg crashed'))
-      .mockRejectedValueOnce(new Error('ffmpeg crashed again'));
+      .mockRejectedValueOnce(new Error('ffmpeg crashed again'))
+      .mockRejectedValueOnce(new Error('ffmpeg crashed third time'));
 
     const resolutions: Record<string, 'overwrite' | 'ignore'> = {};
     for (const c of report.conflicts) {
@@ -1019,7 +1021,7 @@ describe('JobRunner execution pipeline', () => {
       expect(finalState.lastJobErrors?.[0]?.fileName).toBe('Alpha.2020.mkv');
       expect(
         finalState.logs?.some(
-          (entry) => entry.level === 'error' && entry.message.includes('[Attempt 1/2]')
+          (entry) => entry.level === 'error' && entry.message.includes('[Attempt 1/3]')
         )
       ).toBe(true);
     } finally {
@@ -1322,6 +1324,414 @@ describe('JobRunner execution pipeline', () => {
     } finally {
       cleanupSpy.mockRestore();
       await runner.unlock(asClientId('c1:live-step'), true).catch(() => undefined);
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-resumes interrupted job from attempt + 1, skips 3/3 without IDLE, and blocks on mountErrors', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-resume-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const outputMovies = path.join(tmpDir, 'movies');
+    const outputTv = path.join(tmpDir, 'tv');
+    const configDir = path.join(tmpDir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(outputMovies, { recursive: true });
+    await fs.mkdir(outputTv, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(path.join(inputDir, 'Arrival.2016.mkv'), 'movie-bytes');
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outputMovies,
+      OUTPUT_DOCUMENTARIES_DIR: outputMovies,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputMovies,
+      OUTPUT_TV_SHOWS_DIR: outputTv,
+      OUTPUT_ANIMATED_SERIES_DIR: outputTv,
+      ORGANIZER_DRY_RUN: 'false'
+    });
+
+    const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+    vi.mocked(ffmpegMod.analyzeAudioVolume).mockResolvedValue({
+      streamOrder: 0,
+      meanVolumeDb: -20,
+      maxVolumeDb: -2,
+      suggestion: 'ok',
+      recommendedGainDb: 0
+    });
+
+    let callCount = 0;
+    const runner1 = new JobRunner(cfg);
+    await runner1.init();
+    const c1 = asClientId('c1:resume');
+    runner1.startScan(c1);
+    for (let i = 0; i < 40 && runner1.getState().phase !== 'READY'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    let remux2Started!: () => void;
+    const remux2StartedPromise = new Promise<void>((resolve) => {
+      remux2Started = resolve;
+    });
+    let releaseRemux2!: () => void;
+    const remux2Wait = new Promise<void>((resolve) => {
+      releaseRemux2 = resolve;
+    });
+
+    vi.mocked(ffmpegMod.runFfmpegRemux).mockImplementation(async (args, _dur, onProgress) => {
+      callCount += 1;
+      if (callCount === 1) {
+        throw new Error('transient remux failure 1');
+      }
+      if (callCount === 2) {
+        remux2Started();
+        await remux2Wait;
+        throw new Error('interrupted by sigterm');
+      }
+      const outPath = args.at(-1)!;
+      await fs.writeFile(outPath, 'remuxed-after-resume');
+      onProgress(100, 0);
+    });
+
+    const report1 = await runner1.preflight(c1, runner1.getState().revision);
+    expect(report1.ok).toBe(true);
+    await runner1.startJob(c1, report1.revision, {});
+    await remux2StartedPromise;
+    const shutdownPromise = runner1.handleShutdownSignal('SIGTERM');
+    releaseRemux2();
+    await shutdownPromise;
+
+    // Clean init -> auto-resumes from Attempt 2/3 and completes
+    const runner2 = new JobRunner(cfg);
+    await runner2.init([]);
+    for (let i = 0; i < 60 && runner2.getState().phase === 'PROCESSING'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(callCount).toBe(3);
+    expect((runner2.getState().logs ?? []).some((l) => l.message.includes('[Attempt 2/3]'))).toBe(
+      true
+    );
+    expect(runner2.getState().phase).toBe('IDLE');
+
+    // Blocked by mountErrors -> clears active_run and does not auto-resume
+    const { openScanCacheDb: openDb1 } = await import('../../src/server/services/scanCacheDb.ts');
+    const seedBlockedDb = await openDb1(configDir);
+    seedBlockedDb.saveActiveRun({
+      kind: 'job',
+      totalItems: 1,
+      startedAt: '2026-12-05T00:00:00Z'
+    });
+    seedBlockedDb.close();
+    const runnerBlocked = new JobRunner(cfg);
+    await runnerBlocked.init(['/output/movies is not mounted']);
+    expect(callCount).toBe(3);
+    expect(runnerBlocked.getState().phase).toBe('PREFLIGHT_BLOCKED');
+    expect((runnerBlocked.getState().logs ?? []).some((l) => l.message.includes('mount'))).toBe(
+      true
+    );
+
+    // Now test 3/3 pre-exhausted items skip without returning to IDLE
+    const tmpDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-exhausted-'));
+    try {
+      const in2 = path.join(tmpDir2, 'input');
+      const out2 = path.join(tmpDir2, 'movies');
+      const tv2 = path.join(tmpDir2, 'tv');
+      const cfg2Dir = path.join(tmpDir2, 'config');
+      await fs.mkdir(in2, { recursive: true });
+      await fs.mkdir(out2, { recursive: true });
+      await fs.mkdir(tv2, { recursive: true });
+      await fs.mkdir(cfg2Dir, { recursive: true });
+      await fs.writeFile(path.join(in2, 'Arrival.2016.mkv'), 'movie-bytes');
+
+      const cfg2 = loadConfig({
+        CONFIG_DIR: cfg2Dir,
+        INPUT_DIR: in2,
+        OUTPUT_MOVIES_DIR: out2,
+        OUTPUT_DOCUMENTARIES_DIR: out2,
+        OUTPUT_ANIMATED_MOVIES_DIR: out2,
+        OUTPUT_TV_SHOWS_DIR: tv2,
+        OUTPUT_ANIMATED_SERIES_DIR: tv2,
+        ORGANIZER_DRY_RUN: 'false'
+      });
+
+      const rSetup = new JobRunner(cfg2);
+      await rSetup.init();
+      rSetup.startScan(asClientId('c1:ex'));
+      for (let i = 0; i < 40 && rSetup.getState().phase !== 'READY'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const itemId = rSetup.getState().items[0]!.id;
+      const { openScanCacheDb } = await import('../../src/server/services/scanCacheDb.ts');
+      const db = await openScanCacheDb(cfg2Dir);
+      db.saveActiveRun({
+        kind: 'job',
+        totalItems: 1,
+        startedAt: '2026-12-05T00:00:00Z',
+        itemAttempts: { [itemId]: 3 }
+      });
+      db.close();
+
+      const rResume = new JobRunner(cfg2);
+      await rResume.init([]);
+      for (let i = 0; i < 40 && rResume.getState().phase === 'PROCESSING'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(rResume.getState().phase).toBe('ERROR');
+      expect(rResume.getState().lastJobErrors ?? []).toHaveLength(1);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+      await fs.rm(tmpDir2, { recursive: true, force: true });
+    }
+  });
+
+  it('refunds in-flight attempt and preserves active_run on SIGTERM during active ffmpeg job', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-sigterm-refund-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const outputMovies = path.join(tmpDir, 'movies');
+    const outputTv = path.join(tmpDir, 'tv');
+    const configDir = path.join(tmpDir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(outputMovies, { recursive: true });
+    await fs.mkdir(outputTv, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(path.join(inputDir, 'Arrival.2016.mkv'), 'movie-bytes');
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outputMovies,
+      OUTPUT_DOCUMENTARIES_DIR: outputMovies,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputMovies,
+      OUTPUT_TV_SHOWS_DIR: outputTv,
+      OUTPUT_ANIMATED_SERIES_DIR: outputTv,
+      ORGANIZER_DRY_RUN: 'false'
+    });
+
+    const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+    vi.mocked(ffmpegMod.analyzeAudioVolume).mockResolvedValue({
+      streamOrder: 0,
+      meanVolumeDb: -20,
+      maxVolumeDb: -2,
+      suggestion: 'ok',
+      recommendedGainDb: 0
+    });
+
+    let remuxStarted!: () => void;
+    const remuxStartedPromise = new Promise<void>((resolve) => {
+      remuxStarted = resolve;
+    });
+    let releaseRemux!: () => void;
+    const remuxWait = new Promise<void>((resolve) => {
+      releaseRemux = resolve;
+    });
+
+    vi.mocked(ffmpegMod.runFfmpegRemux).mockImplementation(async () => {
+      remuxStarted();
+      await remuxWait;
+      throw new Error('aborted by signal');
+    });
+
+    const runner = new JobRunner(cfg);
+    await runner.init();
+    const clientId = asClientId('c1:sigterm');
+    runner.startScan(clientId);
+    for (let i = 0; i < 40 && runner.getState().phase !== 'READY'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const itemId = runner.getState().items[0]!.id;
+
+    const reportSig = await runner.preflight(clientId, runner.getState().revision);
+    expect(reportSig.ok).toBe(true);
+    await runner.startJob(clientId, reportSig.revision, {});
+    await remuxStartedPromise;
+
+    await runner.handleShutdownSignal('SIGTERM');
+    releaseRemux();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const { openScanCacheDb } = await import('../../src/server/services/scanCacheDb.ts');
+    const db = await openScanCacheDb(configDir);
+    try {
+      const persisted = db.getActiveRun();
+      expect(persisted).not.toBeNull();
+      expect(persisted?.kind).toBe('job');
+      expect(persisted?.itemAttempts?.[itemId]).toBe(0);
+    } finally {
+      db.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retains activeTasks item during enqueueItemFinalization with indeterminate moving stage', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-finalize-task-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const outputMovies = path.join(tmpDir, 'movies');
+    const outputTv = path.join(tmpDir, 'tv');
+    const configDir = path.join(tmpDir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(outputMovies, { recursive: true });
+    await fs.mkdir(outputTv, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(path.join(inputDir, 'Arrival.2016.mkv'), 'movie-bytes');
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outputMovies,
+      OUTPUT_DOCUMENTARIES_DIR: outputMovies,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputMovies,
+      OUTPUT_TV_SHOWS_DIR: outputTv,
+      OUTPUT_ANIMATED_SERIES_DIR: outputTv,
+      ORGANIZER_DRY_RUN: 'false'
+    });
+
+    const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+    vi.mocked(ffmpegMod.analyzeAudioVolume).mockResolvedValue({
+      streamOrder: 0,
+      meanVolumeDb: -20,
+      maxVolumeDb: -2,
+      suggestion: 'ok',
+      recommendedGainDb: 0
+    });
+    vi.mocked(ffmpegMod.runFfmpegRemux).mockImplementation(async (args, _dur, onProgress) => {
+      await fs.writeFile(args.at(-1)!, 'remuxed');
+      onProgress(100, 0);
+    });
+
+    const progressEvents: SseProgressEvent[] = [];
+    const runner = new JobRunner(cfg);
+    await runner.init();
+    const unsubscribe = runner.subscribe({
+      send(evt, data) {
+        if (evt === 'progress') {
+          progressEvents.push(data as SseProgressEvent);
+        }
+      }
+    });
+    const clientId = asClientId('c1:finalize');
+    runner.startScan(clientId);
+    for (let i = 0; i < 40 && runner.getState().phase !== 'READY'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    try {
+      const reportFin = await runner.preflight(clientId, runner.getState().revision);
+      expect(reportFin.ok).toBe(true);
+      await runner.startJob(clientId, reportFin.revision, {});
+      for (let i = 0; i < 60 && runner.getState().phase === 'PROCESSING'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const movingEvent = progressEvents.find(
+        (evt) => evt.stageLabel === 'Moving' && evt.activeTasks.length > 0
+      );
+      expect(movingEvent).toBeDefined();
+      expect(movingEvent?.activeTasks[0]?.fileName).toContain('· Moving');
+      expect(movingEvent?.activeTasks[0]?.percent).toBeUndefined();
+      expect(runner.getState().phase).toBe('IDLE');
+    } finally {
+      unsubscribe();
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('ranks movie and tv metadata candidates by (yearTier, titleTier, mountTier) before presentInLibrary', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-rank-order-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const movieOutDir = path.join(tmpDir, 'movies');
+    const tvOutDir = path.join(tmpDir, 'tv');
+    const configDir = path.join(tmpDir, 'config');
+    try {
+      await fs.mkdir(path.join(movieOutDir, 'Blade Runner 2049 (2017) {imdb-tt1856101}'), {
+        recursive: true
+      });
+      await fs.mkdir(path.join(movieOutDir, 'Dune (1984) {imdb-tt0087182}'), {
+        recursive: true
+      });
+      await fs.mkdir(path.join(tvOutDir, 'The Office (US) (2005) {tvdb-73244}'), {
+        recursive: true
+      });
+      await fs.mkdir(path.join(inputDir, 'The Office', 'Season 01'), { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+
+      await fs.writeFile(path.join(inputDir, 'Blade.Runner.1982.mkv'), 'br1982');
+      await fs.writeFile(path.join(inputDir, 'Dune.Part.Two.2024.mkv'), 'dune2');
+      await fs.writeFile(path.join(inputDir, '千と千尋の神隠し.2001.mkv'), 'spirited');
+      await fs.writeFile(
+        path.join(inputDir, 'The Office', 'Season 01', 'The.Office.S01E01.mkv'),
+        'office'
+      );
+
+      const imdbMod = await import('../../src/server/services/metadata/imdbClient.ts');
+      vi.mocked(imdbMod.searchMovies).mockImplementation(async (query) => {
+        if (query.includes('Dune')) {
+          return [
+            { title: 'Dune', year: 1984, imdbId: asImdbId('tt0087182'), source: 'imdb' },
+            { title: 'Dune: Part Two', year: 2024, imdbId: asImdbId('tt15239678'), source: 'imdb' }
+          ];
+        }
+        if (query.includes('Blade Runner')) {
+          return [
+            {
+              title: 'Blade Runner 2049',
+              year: 2017,
+              imdbId: asImdbId('tt1856101'),
+              source: 'imdb'
+            },
+            { title: 'Blade Runner', year: 1982, imdbId: asImdbId('tt0083658'), source: 'imdb' }
+          ];
+        }
+        return [
+          {
+            title: 'Spirited Away Documentary',
+            year: 2002,
+            imdbId: asImdbId('tt0000001'),
+            source: 'imdb'
+          },
+          {
+            title: '千と千尋の神隠し',
+            year: 2001,
+            imdbId: asImdbId('tt0245429'),
+            source: 'imdb'
+          }
+        ];
+      });
+
+      const tvdbMod = await import('../../src/server/services/metadata/tvdbClient.ts');
+      vi.mocked(tvdbMod.searchTvShows).mockResolvedValue([
+        { title: 'The Office (US)', year: 2005, tvdbId: asTvdbId('73244'), source: 'tvdb' },
+        { title: 'The Office', year: 2001, tvdbId: asTvdbId('78107'), source: 'tvdb' }
+      ]);
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: movieOutDir,
+        OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: movieOutDir,
+        OUTPUT_TV_SHOWS_DIR: tvOutDir,
+        OUTPUT_ANIMATED_SERIES_DIR: tvOutDir,
+        TVDB_API_KEY: 'tvdb-key'
+      });
+
+      const runner = new JobRunner(cfg);
+      await runner.init();
+      runner.startScan(asClientId('c1:rank'));
+      for (let i = 0; i < 40 && runner.getState().phase !== 'READY'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const items = runner.getState().items;
+      const br1982 = items.find((item) => item.fileName.includes('1982'));
+      const dune2 = items.find((item) => item.fileName.includes('Dune'));
+      const nonLatin = items.find((item) => item.fileName.includes('2001'));
+      const office = items.find((item) => item.fileName.includes('Office'));
+
+      expect(br1982?.selectedMetadata?.imdbId).toBe('tt0083658');
+      expect(dune2?.selectedMetadata?.imdbId).toBe('tt15239678');
+      expect(nonLatin?.selectedMetadata?.imdbId).toBe('tt0245429');
+      expect(office?.selectedMetadata?.tvdbId).toBe(asTvdbId('78107'));
+    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

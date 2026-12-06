@@ -5,8 +5,14 @@ import { defineComponent, h, nextTick, ref } from 'vue';
 
 import AppHeader from '../../src/client/components/AppHeader.vue';
 import OrganizerStatusBar from '../../src/client/components/OrganizerStatusBar.vue';
+import OverallProgressBar from '../../src/client/components/OverallProgressBar.vue';
 import ParallelTasksList from '../../src/client/components/ParallelTasksList.vue';
 import ServerLogsPanel from '../../src/client/components/ServerLogsPanel.vue';
+import {
+  formatOverallBarLabel,
+  getPhaseFallbackStage,
+  parseTaskDisplay
+} from '../../src/client/utils/progressDisplay.ts';
 import { asItemId, asJobId } from '../../src/domain/types.ts';
 
 describe('StatusPanels', () => {
@@ -26,9 +32,8 @@ describe('StatusPanels', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]!.text()).toContain('Movie A.mkv');
     expect(rows[0]!.text()).toContain('45%');
-    const firstRowSpans = rows[0]!.findAll('span');
-    expect(firstRowSpans[0]!.classes()).toContain('vo-progress__file-pct');
-    expect(firstRowSpans[1]!.classes()).toContain('vo-progress__file-name');
+    expect(rows[0]!.find('.vo-progress__file-pct').text()).toBe('45%');
+    expect(rows[0]!.find('.vo-progress__file-name').text()).toBe('Movie A.mkv');
     expect(rows[1]!.text()).toContain('Movie B.mkv');
   });
 
@@ -258,7 +263,7 @@ describe('StatusPanels', () => {
     const initialElements = wrapper.findAll('.vo-logs__item').map((node) => node.element);
     expect(initialElements).toHaveLength(40);
 
-    logs.value = JSON.parse(JSON.stringify(initialLogs)) as typeof initialLogs;
+    logs.value = structuredClone(initialLogs);
     await nextTick();
 
     const updatedElements = wrapper.findAll('.vo-logs__item').map((node) => node.element);
@@ -440,5 +445,116 @@ describe('StatusPanels', () => {
     expect(initVerifierWrapper.find('label.vo-toggle-pill').attributes('aria-disabled')).toBe(
       'true'
     );
+  });
+
+  it('ParallelTasksList renders determinate progress with value and indeterminate progress without value and labels every bar', () => {
+    const wrapper = mount(ParallelTasksList, {
+      props: {
+        stageLabel: 'Fetching metadata',
+        tasks: [
+          {
+            slot: 0,
+            itemId: asItemId('task-det'),
+            fileName: 'Determinate.mkv · Remuxing',
+            percent: 45
+          },
+          {
+            slot: 1,
+            itemId: asItemId('task-indet'),
+            fileName: 'Indeterminate.mkv'
+          }
+        ]
+      }
+    });
+
+    const bars = wrapper.findAll('progress.vo-progress__task-bar');
+    expect(bars).toHaveLength(2);
+    expect(bars[0]?.attributes('value')).toBe('45');
+    expect(bars[0]?.attributes('max')).toBe('100');
+    expect(bars[1]?.attributes('value')).toBeUndefined();
+
+    const slotBadges = wrapper.findAll('.vo-progress__slot-badge').map((el) => el.text());
+    expect(slotBadges).toEqual(['Slot 1', 'Slot 2']);
+    const stageBadges = wrapper.findAll('.vo-progress__stage-badge').map((el) => el.text());
+    expect(stageBadges).toEqual(['Remuxing', 'Fetching metadata']);
+    const names = wrapper.findAll('.vo-progress__file-name').map((el) => el.text());
+    expect(names).toEqual(['Determinate.mkv', 'Indeterminate.mkv']);
+
+    const texts = wrapper.findAll('.vo-progress__file-pct').map((el) => el.text());
+    expect(texts).toEqual(['45%', '…']);
+
+    const statusBar = mount(OrganizerStatusBar, {
+      props: {
+        isBusy: true,
+        activeJob: {
+          jobId: asJobId('scan'),
+          totalItems: 4,
+          completedItems: 1,
+          activeTasks: [{ slot: 0, itemId: asItemId('t1'), fileName: 'Movie.mkv' }],
+          currentPercent: 25,
+          stageLabel: 'Fetching metadata (1/4)',
+          etaState: 'calibrating'
+        },
+        errorMessage: null,
+        isLockedByOther: false,
+        isCancellingJob: false,
+        itemCount: 4,
+        summaryText: 'Scanning...',
+        phase: 'SCANNING'
+      }
+    });
+    expect(statusBar.find('.vo-progress__slot-badge').text()).toBe('Slot 1');
+    expect(statusBar.find('.vo-progress__stage-badge').text()).toBe('Fetching metadata');
+    expect(statusBar.find('.vo-progress__bar-tag').text()).toBe('Overall · 25% (1/4)');
+  });
+
+  it('progressDisplay helpers and OverallProgressBar handle determinate and indeterminate states', () => {
+    expect(getPhaseFallbackStage('SCANNING')).toBe('Discovering media files');
+    expect(getPhaseFallbackStage('PROCESSING')).toBe('Preparing job');
+
+    expect(
+      parseTaskDisplay({ slot: 2, fileName: 'Episode.mkv · Remuxing (1/3)' }, 'Ignored')
+    ).toEqual({
+      slotLabel: 'Slot 3',
+      stageText: 'Remuxing',
+      displayName: 'Episode.mkv'
+    });
+    expect(parseTaskDisplay({ slot: 0, fileName: 'Movie.mkv' }, 'Analyzing audio (2/5)')).toEqual({
+      slotLabel: 'Slot 1',
+      stageText: 'Analyzing audio',
+      displayName: 'Movie.mkv'
+    });
+
+    expect(
+      formatOverallBarLabel({
+        percent: 40,
+        completed: 2,
+        total: 5,
+        stageLabel: 'Remuxing',
+        fallbackStage: 'Preparing job'
+      })
+    ).toBe('Overall · 40% (2/5)');
+    expect(
+      formatOverallBarLabel({
+        percent: 0,
+        completed: 0,
+        total: 0,
+        stageLabel: '   ',
+        fallbackStage: 'Discovering media files'
+      })
+    ).toBe('Overall · Discovering media files');
+
+    const detBar = mount(OverallProgressBar, {
+      props: { label: 'Overall · 60% (3/5)', percent: 60 }
+    });
+    expect(detBar.find('.vo-progress__bar-tag').text()).toBe('Overall · 60% (3/5)');
+    expect(detBar.find('progress').attributes('value')).toBe('60');
+    expect(detBar.find('progress').attributes('max')).toBe('100');
+
+    const indetBar = mount(OverallProgressBar, {
+      props: { label: 'Overall · Discovering media files' }
+    });
+    expect(indetBar.find('.vo-progress__bar-tag').text()).toBe('Overall · Discovering media files');
+    expect(indetBar.find('progress').attributes('value')).toBeUndefined();
   });
 });

@@ -356,4 +356,87 @@ describe('fileMover', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('emits backup copy progress on EXDEV and purges expired .part.tmp backup artifacts', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-backup-exdev-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const backupDir = path.join(tmpDir, 'backup');
+    try {
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(backupDir, { recursive: true });
+
+      const sourcePath = path.join(inputDir, 'Movie.2024.mkv');
+      await fs.writeFile(sourcePath, Buffer.alloc(1024 * 128, 7));
+
+      const origRename = fs.rename.bind(fs);
+      const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (oldPath, newPath) => {
+        if (String(oldPath) === sourcePath && String(newPath).startsWith(backupDir)) {
+          const err = new Error('EXDEV: cross-device link not permitted') as NodeJS.ErrnoException;
+          err.code = 'EXDEV';
+          throw err;
+        }
+        return origRename(oldPath, newPath);
+      });
+
+      const progressEvents: Array<{ fileName: string; percent: number }> = [];
+      const item: ScannedItem = {
+        id: asItemId('backup-exdev-1'),
+        sourcePath,
+        relativePath: 'Movie.2024.mkv',
+        fileName: 'Movie.2024.mkv',
+        mediaKind: 'movie',
+        category: 'movies',
+        include: true,
+        parsedTitle: 'Movie',
+        parsedYear: 2024,
+        tags: [],
+        probe: EMPTY_PROBE,
+        externalSubtitles: [],
+        candidates: [],
+        selectedMetadata: {
+          title: 'Movie',
+          year: 2024,
+          source: 'imdb'
+        },
+        episodeOrder: 'aired',
+        trackSelection: {
+          audioTracks: [],
+          subtitleMergeMode: 'keep-and-add',
+          includedInternalSubtitles: [],
+          externalSubtitleOrder: [],
+          needsUserPrompt: false
+        },
+        warnings: []
+      };
+
+      try {
+        await backupAndCleanupAfterJob(
+          [item],
+          inputDir,
+          backupDir,
+          undefined,
+          (fileName, percent) => {
+            progressEvents.push({ fileName, percent });
+          }
+        );
+      } finally {
+        renameSpy.mockRestore();
+      }
+
+      expect(progressEvents.length).toBeGreaterThan(0);
+      expect(progressEvents.at(-1)?.fileName).toBe('Movie.2024.mkv');
+      expect(progressEvents.at(-1)?.percent).toBe(100);
+
+      const expiredPartTmp = path.join(backupDir, '2026-01-01_00-00-00', 'stale.mkv.part.tmp');
+      await fs.mkdir(path.dirname(expiredPartTmp), { recursive: true });
+      await fs.writeFile(expiredPartTmp, 'partial');
+      const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      await fs.utimes(expiredPartTmp, oldDate, oldDate);
+
+      await purgeExpiredBackups(backupDir, 7);
+      await expect(fs.stat(expiredPartTmp)).rejects.toThrow(/ENOENT/i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

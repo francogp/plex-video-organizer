@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { Database, type Statement } from 'node:sqlite';
 
 import * as v from 'valibot';
 
@@ -16,6 +16,8 @@ import {
 import {
   EtaChannelProfileSchema,
   EtaWorkTypeSchema,
+  asItemId,
+  asJobId,
   sanitizeConflictResolutions,
   type AudioLanguageCode,
   type AudioTrackAnalysis,
@@ -23,6 +25,7 @@ import {
   type EtaChannelProfile,
   type EtaWorkType,
   type ItemId,
+  type JobId,
   type LogLevel,
   type MediaProbeSummary,
   type MetadataLanguageCode,
@@ -35,6 +38,28 @@ export interface PersistedPreferences {
   readonly preferredLanguages?: readonly MetadataLanguageCode[];
   readonly audioPreferredLanguages?: readonly AudioLanguageCode[];
 }
+
+const ACTIVE_RUN_KINDS = ['scan', 'job', 'verifier_scan', 'verifier_fix'] as const;
+const ActiveRunKindSchema = v.picklist(ACTIVE_RUN_KINDS);
+export type ActiveRunKind = v.InferOutput<typeof ActiveRunKindSchema>;
+
+export interface PersistedActiveRun {
+  readonly kind: ActiveRunKind;
+  readonly jobId?: JobId;
+  readonly totalItems: number;
+  readonly startedAt: string;
+  readonly itemAttempts?: Readonly<Partial<Record<ItemId, number>>>;
+}
+
+const NonNegativeIntSchema = v.pipe(v.number(), v.integer(), v.minValue(0));
+
+const ActiveRunSchema = v.object({
+  kind: ActiveRunKindSchema,
+  jobId: v.optional(v.string()),
+  totalItems: NonNegativeIntSchema,
+  startedAt: v.string(),
+  itemAttempts: v.optional(v.record(v.string(), NonNegativeIntSchema))
+});
 
 const APP_DB_FILENAME = 'plex-video-organizer.sqlite';
 const PREVIOUS_SCAN_CACHE_DB_FILENAME = 'scan-cache.sqlite';
@@ -210,33 +235,36 @@ async function readLegacyEntries<T>(filePath: string): Promise<readonly (readonl
 
 export class ScanCacheDb {
   public readonly dbPath: string;
-  readonly #db: DatabaseSync;
-  readonly #getProbeStmt: StatementSync;
-  readonly #touchProbeStmt: StatementSync;
-  readonly #upsertProbeStmt: StatementSync;
-  readonly #getAudioStmt: StatementSync;
-  readonly #touchAudioStmt: StatementSync;
-  readonly #upsertAudioStmt: StatementSync;
-  readonly #pruneProbeStmt: StatementSync;
-  readonly #pruneAudioStmt: StatementSync;
-  readonly #pruneMetadataStmt: StatementSync;
-  readonly #getQueueStateStmt: StatementSync;
-  readonly #saveQueueStateStmt: StatementSync;
-  readonly #getValidMetadataStmt: StatementSync;
-  readonly #upsertMetadataStmt: StatementSync;
-  readonly #clearMetadataStmt: StatementSync;
-  readonly #getDbVersionStmt: StatementSync;
-  readonly #getPreferencesStmt: StatementSync;
-  readonly #upsertPreferencesStmt: StatementSync;
-  readonly #getConflictResolutionsStmt: StatementSync;
-  readonly #upsertConflictResolutionsStmt: StatementSync;
-  readonly #insertServerLogStmt: StatementSync;
-  readonly #pruneServerLogsStmt: StatementSync;
-  readonly #loadServerLogsStmt: StatementSync;
-  readonly #clearServerLogsStmt: StatementSync;
+  readonly #db: Database;
+  readonly #getProbeStmt: Statement;
+  readonly #touchProbeStmt: Statement;
+  readonly #upsertProbeStmt: Statement;
+  readonly #getAudioStmt: Statement;
+  readonly #touchAudioStmt: Statement;
+  readonly #upsertAudioStmt: Statement;
+  readonly #pruneProbeStmt: Statement;
+  readonly #pruneAudioStmt: Statement;
+  readonly #pruneMetadataStmt: Statement;
+  readonly #getQueueStateStmt: Statement;
+  readonly #saveQueueStateStmt: Statement;
+  readonly #getValidMetadataStmt: Statement;
+  readonly #upsertMetadataStmt: Statement;
+  readonly #clearMetadataStmt: Statement;
+  readonly #getDbVersionStmt: Statement;
+  readonly #getPreferencesStmt: Statement;
+  readonly #upsertPreferencesStmt: Statement;
+  readonly #getConflictResolutionsStmt: Statement;
+  readonly #upsertConflictResolutionsStmt: Statement;
+  readonly #getActiveRunStmt: Statement;
+  readonly #upsertActiveRunStmt: Statement;
+  readonly #deleteActiveRunStmt: Statement;
+  readonly #insertServerLogStmt: Statement;
+  readonly #pruneServerLogsStmt: Statement;
+  readonly #loadServerLogsStmt: Statement;
+  readonly #clearServerLogsStmt: Statement;
   #closed = false;
 
-  public constructor(db: DatabaseSync, dbPath = ':memory:') {
+  public constructor(db: Database, dbPath = ':memory:') {
     this.dbPath = dbPath;
     this.#db = db;
     this.#configurePragmas();
@@ -331,6 +359,16 @@ export class ScanCacheDb {
       INSERT INTO system_config (key, value) VALUES ('conflict_resolutions', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
+    this.#getActiveRunStmt = this.#db.prepare(
+      "SELECT value FROM system_config WHERE key = 'active_run'"
+    );
+    this.#upsertActiveRunStmt = this.#db.prepare(`
+      INSERT INTO system_config (key, value) VALUES ('active_run', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `);
+    this.#deleteActiveRunStmt = this.#db.prepare(
+      "DELETE FROM system_config WHERE key = 'active_run'"
+    );
   }
 
   #configurePragmas(): void {
@@ -494,19 +532,24 @@ export class ScanCacheDb {
     }
   }
 
-  #readSystemConfigObject(stmt: StatementSync): Record<string, unknown> | null {
+  #readSystemConfigObject(stmt: Statement): Record<string, unknown> | null {
     const row = stmt.get();
     if (!row || typeof row.value !== 'string') {
       return null;
     }
-    const parsed: unknown = JSON.parse(row.value);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.value);
+    } catch {
+      return null;
+    }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
     return parsed as Record<string, unknown>;
   }
 
-  #writeSystemConfigObject(stmt: StatementSync, payload: unknown): void {
+  #writeSystemConfigObject(stmt: Statement, payload: unknown): void {
     const json = JSON.stringify(payload);
     this.#db.exec('BEGIN IMMEDIATE');
     try {
@@ -535,6 +578,45 @@ export class ScanCacheDb {
     resolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>>
   ): void {
     this.#writeSystemConfigObject(this.#upsertConflictResolutionsStmt, resolutions);
+  }
+
+  public getActiveRun(): PersistedActiveRun | null {
+    const raw = this.#readSystemConfigObject(this.#getActiveRunStmt);
+    if (!raw) {
+      return null;
+    }
+    const result = v.safeParse(ActiveRunSchema, raw);
+    if (!result.success) {
+      return null;
+    }
+    const parsed = result.output;
+    const jobId =
+      parsed.jobId && parsed.jobId.trim().length > 0 ? asJobId(parsed.jobId) : undefined;
+    let itemAttempts: Partial<Record<ItemId, number>> | undefined;
+    if (parsed.itemAttempts) {
+      const normalized: Partial<Record<ItemId, number>> = {};
+      for (const [rawKey, count] of Object.entries(parsed.itemAttempts)) {
+        if (rawKey.trim().length > 0) {
+          normalized[asItemId(rawKey)] = count;
+        }
+      }
+      itemAttempts = normalized;
+    }
+    return {
+      kind: parsed.kind,
+      ...(jobId ? { jobId } : {}),
+      totalItems: parsed.totalItems,
+      startedAt: parsed.startedAt,
+      ...(itemAttempts ? { itemAttempts } : {})
+    };
+  }
+
+  public saveActiveRun(run: PersistedActiveRun): void {
+    this.#writeSystemConfigObject(this.#upsertActiveRunStmt, run);
+  }
+
+  public clearActiveRun(): void {
+    this.#deleteActiveRunStmt.run();
   }
 
   public getAllValidMetadata(nowMs: number = nowEpochMs()): readonly {
@@ -663,9 +745,9 @@ export class ScanCacheDb {
     } catch {
       return { importedProbes: 0, importedAudios: 0 };
     }
-    let prevDb: DatabaseSync | undefined;
+    let prevDb: Database | undefined;
     try {
-      prevDb = new DatabaseSync(prevPath, { readOnly: true });
+      prevDb = new Database(prevPath, { readOnly: true });
       let importedProbes = 0;
       let importedAudios = 0;
       this.#db.exec('BEGIN IMMEDIATE');
@@ -1026,7 +1108,7 @@ export async function openScanCacheDb(
   skipLegacyMigration = false
 ): Promise<ScanCacheDb> {
   if (dbPathOverride === ':memory:') {
-    return new ScanCacheDb(new DatabaseSync(':memory:'));
+    return new ScanCacheDb(new Database(':memory:'));
   }
 
   const primaryPath = dbPathOverride ?? path.join(configDir, APP_DB_FILENAME);
@@ -1037,7 +1119,7 @@ export async function openScanCacheDb(
       throw new Error(`EACCES: directory ${configDir} is not writable`);
     }
     await fs.mkdir(path.dirname(primaryPath), { recursive: true });
-    db = new ScanCacheDb(new DatabaseSync(primaryPath), primaryPath);
+    db = new ScanCacheDb(new Database(primaryPath), primaryPath);
   } catch (err) {
     if (!isUnwritableDbError(err)) {
       throw err;
@@ -1050,7 +1132,7 @@ export async function openScanCacheDb(
     } else {
       console.warn(warning);
     }
-    db = new ScanCacheDb(new DatabaseSync(fallbackPath), fallbackPath);
+    db = new ScanCacheDb(new Database(fallbackPath), fallbackPath);
   }
 
   if (!skipLegacyMigration) {
@@ -1062,7 +1144,7 @@ export async function openScanCacheDb(
 /** Runs a short-lived synchronous operation against an already-resolved SQLite path and closes immediately. */
 export function withAppDbPathSync<T>(dbPath: string, fn: (db: ScanCacheDb) => T): T {
   mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new ScanCacheDb(new DatabaseSync(dbPath), dbPath);
+  const db = new ScanCacheDb(new Database(dbPath), dbPath);
   try {
     return fn(db);
   } finally {

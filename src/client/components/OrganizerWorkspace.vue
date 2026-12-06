@@ -31,6 +31,7 @@ import {
 } from '../composables/useOrganizerWorkflow.ts';
 import type { ErrorToastState } from '../types.ts';
 import { formatEta, formatPhaseLabel } from '../utils/formatters.ts';
+import { getPhaseFallbackStage } from '../utils/progressDisplay.ts';
 import AppHeader, { type WorkspaceTab } from './AppHeader.vue';
 import ErrorToast from './ErrorToast.vue';
 import OrganizerModals from './OrganizerModals.vue';
@@ -127,7 +128,8 @@ const activeJobSummaryText = computed<string>(() => {
   const job = props.store.activeJob;
   const label = formatPhaseLabel(props.store.phase);
   if (!job || job.totalItems <= 0) {
-    return `${label} · Scanning...`;
+    const fallbackStage = getPhaseFallbackStage(props.store.phase);
+    return `${label} · ${job?.stageLabel || fallbackStage}`;
   }
   const etaText = formatEta(job.etaSeconds, job.etaState);
   const etaPart = etaText ? ` · ${etaText}` : '';

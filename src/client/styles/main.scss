@@ -332,6 +332,24 @@ body {
   flex: none;
 }
 
+.vo-section {
+  display: grid;
+  gap: var(--vo-space-2);
+}
+
+.vo-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--vo-space-2);
+
+  h3 {
+    margin: 0;
+    font-size: var(--vo-text-md);
+  }
+}
+
 .vo-input,
 .vo-select {
   min-width: 0;
@@ -608,6 +626,16 @@ body {
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+
+.vo-control-label {
+  color: var(--vo-text-muted);
+  font-size: var(--vo-text-sm);
+}
+
+.vo-actions {
+  display: flex;
+  gap: var(--vo-space-2);
 }
 
 /* VirtualDataTable styles live in src/client/components/table/VirtualDataTable.vue */

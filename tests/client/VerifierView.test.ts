@@ -282,8 +282,10 @@ describe('VerifierView', () => {
       'Elysium (2013) {imdb-tt1535108} [4k, HDR, 10bit]'
     );
     expect(rows[0]?.find('.vo-progress__file-pct').text()).toBe('60%');
+    expect(rows[0]?.find('progress.vo-progress__task-bar').attributes('value')).toBe('60');
     expect(rows[1]?.find('.vo-progress__file-name').text()).toBe('Dune (2021) {imdb-tt1160419}');
-    expect(rows[1]?.find('.vo-progress__file-pct').exists()).toBe(false);
+    expect(rows[1]?.find('.vo-progress__file-pct').text()).toBe('…');
+    expect(rows[1]?.find('progress.vo-progress__task-bar').attributes('value')).toBeUndefined();
     expect(wrapper.find('progress.vo-progress__bar').attributes('value')).toBe('12');
 
     const calibratingWrapper = mount(VerifierView, {

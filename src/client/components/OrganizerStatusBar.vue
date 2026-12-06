@@ -3,6 +3,8 @@ import { computed } from 'vue';
 
 import type { ActiveJobProgress, ItemId, JobPhase } from '../../domain/types.ts';
 import { animatePanelEnter, animatePanelLeave } from '../composables/useGsapMotion.ts';
+import { formatOverallBarLabel, getPhaseFallbackStage } from '../utils/progressDisplay.ts';
+import OverallProgressBar from './OverallProgressBar.vue';
 import ParallelTasksList from './ParallelTasksList.vue';
 import UiIcon from './UiIcon.vue';
 
@@ -34,6 +36,26 @@ const emit = defineEmits<{
 }>();
 
 const busy = computed(() => props.isBusy || Boolean(props.activeJob));
+
+const overallBarLabel = computed((): string => {
+  const job = props.activeJob;
+  const fallbackStage = getPhaseFallbackStage(props.phase);
+  if (!job) {
+    return formatOverallBarLabel({
+      percent: 0,
+      completed: 0,
+      total: 0,
+      fallbackStage
+    });
+  }
+  return formatOverallBarLabel({
+    percent: job.currentPercent,
+    completed: job.completedItems,
+    total: job.totalItems,
+    stageLabel: job.stageLabel,
+    fallbackStage
+  });
+});
 </script>
 
 <template>
@@ -100,15 +122,14 @@ const busy = computed(() => props.isBusy || Boolean(props.activeJob));
           v-if="props.activeJob"
           :tasks="props.activeJob.activeTasks"
           :can-skip="props.canSkipTasks"
+          :stage-label="props.activeJob.stageLabel"
           @skip="emit('skip-task', $event)"
         />
-        <progress
-          v-if="props.activeJob && props.activeJob.totalItems > 0"
-          class="vo-progress__bar"
-          :value="props.activeJob.currentPercent"
-          max="100"
+        <OverallProgressBar
+          :label="overallBarLabel"
+          :percent="props.activeJob?.currentPercent"
+          :indeterminate="!props.activeJob || props.activeJob.totalItems <= 0"
         />
-        <progress v-else class="vo-progress__bar" />
       </div>
 
       <div v-else-if="props.errorMessage" key="error" class="vo-progress__row">

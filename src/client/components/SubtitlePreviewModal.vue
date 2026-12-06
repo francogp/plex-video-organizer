@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 
 import type { ScannedItem } from '../../domain/types.ts';
 import BaseModalShell from './BaseModalShell.vue';
+import SubtitlePreviewTimeline from './SubtitlePreviewTimeline.vue';
 
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_HOUR = 3600;
@@ -303,98 +304,27 @@ onBeforeUnmount(() => {
           />
         </video>
         <p v-if="streamError" class="vo-preview-error vo-mono">{{ streamError }}</p>
-        <div class="vo-preview-timeline">
-          <div class="vo-preview-timeline__row">
-            <span class="vo-mono vo-preview-timeline__clock">
-              {{ formatClock(sliderValueSeconds) }} / {{ formatClock(totalDurationSeconds) }}
-            </span>
-            <span v-if="isBuffering" class="vo-preview-timeline__status vo-mono">
-              {{ bufferingStatusLabel }}
-            </span>
-          </div>
-          <div v-if="totalDurationSeconds > 0" class="vo-preview-timeline__scrubber">
-            <label for="vo-preview-seek" class="vo-sr-only">Seek preview timeline</label>
-            <input
-              id="vo-preview-seek"
-              type="range"
-              min="0"
-              :max="totalDurationSeconds"
-              :value="sliderValueSeconds"
-              class="vo-preview-timeline__range"
-              @input="handleScrubberInput"
-              @change="handleScrubberChange"
-            />
-          </div>
-          <div class="vo-preview-timeline__actions">
-            <button
-              id="subtitle-preview-play-btn"
-              type="button"
-              class="vo-btn vo-btn--primary"
-              :aria-label="isPlaying ? 'Pause preview' : 'Play preview'"
-              @click="togglePlayPause"
-            >
-              <span aria-hidden="true">{{ isPlaying ? '⏸' : '▶' }}</span>
-              {{ isPlaying ? 'Pause' : 'Play' }}
-            </button>
-            <button
-              v-for="step in QUICK_SEEK_STEPS"
-              :id="`subtitle-preview-seek-${String(step)}`"
-              :key="step"
-              type="button"
-              class="vo-btn"
-              @click="handleRelativeSeek(step)"
-            >
-              <span aria-hidden="true">{{ step < 0 ? '⏪' : '⏩' }}</span>
-              {{ step > 0 ? `+${step}s` : `${step}s` }}
-            </button>
-            <div class="vo-preview-timeline__spacer" />
-            <button
-              id="subtitle-preview-cc-btn"
-              type="button"
-              class="vo-btn"
-              :aria-pressed="subtitlesEnabled"
-              aria-label="Toggle subtitles"
-              @click="toggleSubtitles"
-            >
-              <span aria-hidden="true">💬</span>
-              {{ subtitlesEnabled ? 'CC On' : 'CC Off' }}
-            </button>
-            <button
-              id="subtitle-preview-mute-btn"
-              type="button"
-              class="vo-btn"
-              :aria-pressed="isMuted"
-              aria-label="Toggle mute"
-              @click="toggleMute"
-            >
-              <span aria-hidden="true">{{ isMuted ? '🔇' : '🔊' }}</span>
-              {{ isMuted ? 'Muted' : 'Audio' }}
-            </button>
-            <button
-              id="subtitle-preview-fast-btn"
-              type="button"
-              class="vo-btn"
-              :class="{ 'vo-btn--active': fastMode }"
-              :aria-pressed="fastMode"
-              aria-label="Toggle fast low-CPU preview mode"
-              title="Skip non-reference frames (~8–12 fps) to halve NAS CPU usage"
-              @click="toggleFastMode"
-            >
-              <span aria-hidden="true">⚡</span>
-              Fast Mode
-            </button>
-            <button
-              id="subtitle-preview-fullscreen-btn"
-              type="button"
-              class="vo-btn"
-              aria-label="Toggle fullscreen"
-              @click="toggleFullscreen"
-            >
-              <span aria-hidden="true">⛶</span>
-              Fullscreen
-            </button>
-          </div>
-        </div>
+        <SubtitlePreviewTimeline
+          :clock-text="formatClock(sliderValueSeconds)"
+          :total-duration-text="formatClock(totalDurationSeconds)"
+          :total-duration-seconds="totalDurationSeconds"
+          :slider-value-seconds="sliderValueSeconds"
+          :is-buffering="isBuffering"
+          :buffering-status-label="bufferingStatusLabel"
+          :is-playing="isPlaying"
+          :quick-seek-steps="QUICK_SEEK_STEPS"
+          :subtitles-enabled="subtitlesEnabled"
+          :is-muted="isMuted"
+          :fast-mode="fastMode"
+          @scrubber-input="handleScrubberInput"
+          @scrubber-change="handleScrubberChange"
+          @toggle-play-pause="togglePlayPause"
+          @relative-seek="handleRelativeSeek"
+          @toggle-subtitles="toggleSubtitles"
+          @toggle-mute="toggleMute"
+          @toggle-fast-mode="toggleFastMode"
+          @toggle-fullscreen="toggleFullscreen"
+        />
       </div>
     </template>
   </BaseModalShell>
@@ -421,61 +351,5 @@ onBeforeUnmount(() => {
 .vo-preview-error {
   color: var(--vo-danger);
   font-size: var(--vo-text-xs);
-}
-
-.vo-preview-timeline {
-  display: flex;
-  flex-direction: column;
-  gap: var(--vo-space-2);
-}
-
-.vo-preview-timeline__row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--vo-space-2);
-}
-
-.vo-preview-timeline__clock {
-  font-size: var(--vo-text-sm);
-  font-variant-numeric: tabular-nums;
-}
-
-.vo-preview-timeline__status {
-  color: var(--vo-accent);
-  font-size: var(--vo-text-xs);
-}
-
-.vo-preview-timeline__range {
-  inline-size: 100%;
-  accent-color: var(--vo-accent);
-  cursor: pointer;
-}
-
-.vo-preview-timeline__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--vo-space-2);
-
-  @media (width <= 600px) {
-    display: grid;
-    gap: var(--vo-space-1);
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-
-    .vo-btn {
-      justify-content: center;
-      padding: var(--vo-space-1) var(--vo-space-2);
-      font-size: var(--vo-text-xs);
-    }
-  }
-}
-
-.vo-preview-timeline__spacer {
-  flex: 1;
-
-  @media (width <= 600px) {
-    display: none;
-  }
 }
 </style>

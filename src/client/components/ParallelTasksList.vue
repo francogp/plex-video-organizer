@@ -9,11 +9,18 @@ import {
 } from 'vue';
 
 import type { ActiveParallelTask, ItemId } from '../../domain/types.ts';
-import { animatePanelEnter, animatePanelLeave } from '../composables/useGsapMotion.ts';
+import {
+  animatePanelEnter,
+  animatePanelLeave,
+  captureFlipState,
+  playFlip
+} from '../composables/useGsapMotion.ts';
+import { parseTaskDisplay, type ParsedTaskDisplay } from '../utils/progressDisplay.ts';
 
 const props = defineProps<{
   readonly tasks: readonly ActiveParallelTask[];
   readonly canSkip?: boolean;
+  readonly stageLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -41,7 +48,7 @@ function updateMinHeight(): void {
   if (!el) {
     return;
   }
-  const nextHeight = Math.ceil(el.getBoundingClientRect().height);
+  const nextHeight = el.offsetHeight;
   if (nextHeight > minHeightPx.value) {
     minHeightPx.value = nextHeight;
   }
@@ -63,9 +70,18 @@ onBeforeUnmount((): void => {
   resizeObserver = null;
 });
 
+let prevTaskOrderKey = '';
+
 watch(
   () => props.tasks,
   async (tasks) => {
+    const nextOrderKey = tasks.map((t) => String(t.itemId ?? t.slot)).join('|');
+    const orderChanged = prevTaskOrderKey !== '' && nextOrderKey !== prevTaskOrderKey;
+    prevTaskOrderKey = nextOrderKey;
+    const el = orderChanged ? resolveListElement() : null;
+    const flipState = el
+      ? captureFlipState(Array.from(el.querySelectorAll('.vo-progress__file')))
+      : null;
     const activeIds = new Set(tasks.map((t) => t.itemId).filter((id): id is ItemId => Boolean(id)));
     if (skippingIds.value.size > 0) {
       const next = new Set<ItemId>();
@@ -77,6 +93,9 @@ watch(
       skippingIds.value = next;
     }
     await nextTick();
+    if (flipState) {
+      playFlip(flipState);
+    }
     updateMinHeight();
   }
 );
@@ -87,12 +106,24 @@ function handleSkip(itemId: ItemId): void {
   skippingIds.value = next;
   emit('skip', itemId);
 }
+
+function formatTaskDisplay(task: ActiveParallelTask): ParsedTaskDisplay {
+  return parseTaskDisplay(task, props.stageLabel);
+}
+
+function formatTaskAriaLabel(task: ActiveParallelTask): string {
+  const info = formatTaskDisplay(task);
+  return info.stageText
+    ? `${info.slotLabel} · ${info.stageText}: ${info.displayName}`
+    : `${info.slotLabel}: ${info.displayName}`;
+}
 </script>
 
 <template>
   <TransitionGroup
     v-if="props.tasks.length > 0 || minHeightPx > 0"
     ref="listRef"
+    appear
     tag="div"
     role="list"
     :css="false"
@@ -103,25 +134,41 @@ function handleSkip(itemId: ItemId): void {
   >
     <div
       v-for="task in props.tasks"
-      :key="task.slot"
+      :key="task.itemId ?? task.slot"
       role="listitem"
       class="vo-progress__file"
-      :class="{ 'vo-progress__file--skippable': Boolean(props.canSkip && task.itemId) }"
     >
-      <span v-if="task.percent !== undefined" class="vo-progress__file-pct">
-        {{ String(task.percent) }}%
-      </span>
-      <span class="vo-progress__file-name" :title="task.fileName">{{ task.fileName }}</span>
-      <button
-        v-if="props.canSkip && task.itemId"
-        :id="`parallel-task-skip-${task.itemId}`"
-        type="button"
-        class="vo-btn vo-progress__skip"
-        :disabled="skippingIds.has(task.itemId)"
-        @click="handleSkip(task.itemId)"
-      >
-        {{ skippingIds.has(task.itemId) ? 'Skipping...' : 'Skip' }}
-      </button>
+      <div class="vo-progress__task-head">
+        <span class="vo-progress__slot-badge">{{ formatTaskDisplay(task).slotLabel }}</span>
+        <span v-if="formatTaskDisplay(task).stageText" class="vo-progress__stage-badge">
+          {{ formatTaskDisplay(task).stageText }}
+        </span>
+        <span class="vo-progress__file-name" :title="task.fileName">
+          {{ formatTaskDisplay(task).displayName }}
+        </span>
+        <span v-if="task.percent !== undefined" class="vo-progress__file-pct">
+          {{ String(task.percent) }}%
+        </span>
+        <span v-else class="vo-progress__file-pct" aria-hidden="true">…</span>
+        <button
+          v-if="props.canSkip && task.itemId"
+          :id="`parallel-task-skip-${task.itemId}`"
+          type="button"
+          class="vo-btn vo-progress__skip"
+          :disabled="skippingIds.has(task.itemId)"
+          @click="handleSkip(task.itemId)"
+        >
+          {{ skippingIds.has(task.itemId) ? 'Skipping...' : 'Skip' }}
+        </button>
+      </div>
+      <progress
+        v-if="task.percent !== undefined"
+        class="vo-progress__task-bar"
+        :value="task.percent"
+        max="100"
+        :aria-label="formatTaskAriaLabel(task)"
+      />
+      <progress v-else class="vo-progress__task-bar" :aria-label="formatTaskAriaLabel(task)" />
     </div>
   </TransitionGroup>
 </template>
@@ -129,7 +176,9 @@ function handleSkip(itemId: ItemId): void {
 <style scoped lang="scss">
 .vo-progress__files {
   display: grid;
-  gap: var(--vo-space-1);
+  align-content: start;
+  gap: var(--vo-space-2);
+  grid-auto-rows: max-content;
   inline-size: 100%;
   min-inline-size: 0;
   margin-block: 0;
@@ -139,21 +188,47 @@ function handleSkip(itemId: ItemId): void {
 
 .vo-progress__file {
   display: grid;
-  align-items: baseline;
   gap: var(--vo-space-2);
-  grid-template-columns: 4ch minmax(0, 1fr);
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-md);
+  background: color-mix(in oklch, var(--vo-surface-elevated) 40%, var(--vo-surface));
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
   min-inline-size: 0;
+  padding-block: var(--vo-space-2);
+  padding-inline: var(--vo-space-3);
 }
 
-.vo-progress__file--skippable {
+.vo-progress__task-head {
+  display: flex;
   align-items: center;
-  grid-template-columns: 4ch minmax(0, 1fr) auto;
+  gap: var(--vo-space-2);
+  min-inline-size: 0;
+}
+
+@mixin progress-badge($text-color) {
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background: var(--vo-surface);
+  color: $text-color;
+  font-size: var(--vo-text-xs);
+  flex-shrink: 0;
+  padding-block: 0.125rem;
+  padding-inline: var(--vo-space-2);
+  white-space: nowrap;
+}
+
+.vo-progress__slot-badge {
+  @include progress-badge(var(--vo-text-muted));
+}
+
+.vo-progress__stage-badge {
+  @include progress-badge(var(--vo-accent));
 }
 
 .vo-progress__file-name {
-  grid-column: 2;
+  color: var(--vo-text);
+  flex: 1 1 0%;
   overflow: hidden;
   min-inline-size: 0;
   text-overflow: ellipsis;
@@ -163,14 +238,21 @@ function handleSkip(itemId: ItemId): void {
 .vo-progress__file-pct {
   color: var(--vo-accent);
   text-align: end;
-  grid-column: 1;
+  flex-shrink: 0;
+  inline-size: 4.5ch;
   font-variant-numeric: tabular-nums;
 }
 
 .vo-progress__skip {
   font-size: var(--vo-text-xs);
+  flex-shrink: 0;
   padding-block: var(--vo-space-1);
   padding-inline: var(--vo-space-2);
-  grid-column: 3;
+}
+
+.vo-progress__task-bar {
+  block-size: 6px;
+  inline-size: 100%;
+  accent-color: var(--vo-accent);
 }
 </style>

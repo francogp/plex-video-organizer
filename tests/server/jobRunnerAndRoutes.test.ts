@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { asClientId, asItemId, asVerifierEntryId } from '../../src/domain/types.ts';
+import { asClientId, asItemId, asJobId, asVerifierEntryId } from '../../src/domain/types.ts';
 import { loadConfig } from '../../src/server/config.ts';
 import { createRequestHandler } from '../../src/server/routes.ts';
 import { JobRunner, LockConflictError } from '../../src/server/services/jobRunner.ts';
@@ -736,14 +736,14 @@ describe('JobRunner & HTTP routes', () => {
       expect(cfgWarnLogs).toHaveLength(1);
       expect(warnSpy).toHaveBeenCalledTimes(1);
 
-      const { DatabaseSync } = await import('node:sqlite');
+      const { Database } = await import('node:sqlite');
       const { createHash } = await import('node:crypto');
       const fallbackHash = createHash('sha256')
         .update(path.resolve(readonlyConfigDir))
         .digest('hex')
         .slice(0, 8);
       const fallbackDbPath = path.join(os.tmpdir(), `plex-video-organizer-${fallbackHash}.sqlite`);
-      const checkDb = new DatabaseSync(fallbackDbPath, { readOnly: true });
+      const checkDb = new Database(fallbackDbPath, { readOnly: true });
       const savedRow = checkDb.prepare('SELECT revision FROM queue_state WHERE id = 1').get();
       checkDb.close();
       expect(savedRow?.revision).toBe(4);
@@ -1150,6 +1150,100 @@ describe('JobRunner & HTTP routes', () => {
         }
         await new Promise((r) => setTimeout(r, 20));
       }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('logs server start, interrupted active_run recovery, forced cancel, shutdown signal, and HTTP 500 errors', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-lifecycle-logs-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    const { openScanCacheDb } = await import('../../src/server/services/scanCacheDb.ts');
+    const seedDb = await openScanCacheDb(configDir);
+    try {
+      seedDb.saveActiveRun({
+        kind: 'job',
+        jobId: asJobId('deadbeef'),
+        totalItems: 3,
+        startedAt: '2026-12-03T01:53:01Z'
+      });
+    } finally {
+      seedDb.close();
+    }
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      BACKUP_DIR: path.join(tmpDir, 'backup'),
+      OUTPUT_MOVIES_DIR: tmpDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: tmpDir,
+      OUTPUT_TV_SHOWS_DIR: tmpDir,
+      OUTPUT_ANIMATED_SERIES_DIR: tmpDir
+    });
+
+    const runner = new JobRunner(cfg);
+    const server = http.createServer(createRequestHandler(runner, tmpDir));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      await runner.init();
+      const initMessages = (runner.getState().logs ?? []).map((l) => l.message);
+      expect(
+        initMessages.some((m) =>
+          m.includes('Server restarted while job (deadbeef) was in progress')
+        )
+      ).toBe(true);
+      expect(initMessages.some((m) => m.includes('Server started (PID'))).toBe(true);
+
+      // Subsequent restart must not re-report the already cleared active_run
+      const runner2 = new JobRunner(cfg);
+      await runner2.init();
+      const restartCount = (runner2.getState().logs ?? []).filter((l) =>
+        l.message.includes('Server restarted while')
+      ).length;
+      expect(restartCount).toBe(1);
+
+      // Forced unlock while scan is active logs forced cancellation
+      await fs.writeFile(path.join(inputDir, 'Movie (2024).mkv'), 'video');
+      runner.startScan(asClientId('client-1:tab1'));
+      const forcedState = await runner.unlock(asClientId('client-1:tab1'), true);
+      expect(
+        (forcedState.logs ?? []).some((l) =>
+          l.message.includes('Job cancelled (forced unlock) by client-1:tab1.')
+        )
+      ).toBe(true);
+
+      // Shutdown signal logs shutdown message and persists to SQLite
+      runner.handleShutdownSignal('SIGTERM');
+      expect(
+        (runner.getState().logs ?? []).some((l) =>
+          l.message.includes('Server shutting down (SIGTERM).')
+        )
+      ).toBe(true);
+
+      // Unexpected HTTP 500 error is persisted in server logs
+      const addr = server.address() as { readonly port: number };
+      const res500 = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/queue/items/missing/subtitles/search`,
+        {
+          method: 'POST',
+          headers: { 'X-Client-Id': 'client-1:tab1' }
+        }
+      );
+      expect(res500.status).toBe(500);
+      expect(
+        (runner.getState().logs ?? []).some(
+          (l) =>
+            l.level === 'error' &&
+            l.message.includes('HTTP 500 on POST /api/queue/items/missing/subtitles/search')
+        )
+      ).toBe(true);
+    } finally {
+      await runner.unlock(asClientId('client-1:tab1'), true);
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

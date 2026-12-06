@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import * as v from 'valibot';
@@ -7,6 +8,8 @@ import * as v from 'valibot';
 import {
   DEFAULT_AUDIO_PREFERRED_LANGUAGES,
   DEFAULT_PREFERRED_LANGUAGES,
+  JOB_RETRY_ATTEMPTS,
+  MAX_JOB_RETRY_ATTEMPTS,
   MAX_SERVER_LOG_ENTRIES
 } from '../../domain/constants.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
@@ -28,6 +31,7 @@ import {
   type JobId,
   type JobItemError,
   type JobPhase,
+  type JobRetryAttempt,
   type LockErrorCode,
   type LogLevel,
   type MediaKind,
@@ -59,7 +63,7 @@ import {
 import { detectFfmpegVersion, probeMedia } from './media/ffmpegRunner.ts';
 import { configureMetadataCache } from './metadata/metadataCache.ts';
 import { runPreflightCheck, type PreflightReport } from './preflight.ts';
-import { openScanCacheDb, withAppDbPathSync } from './scanCacheDb.ts';
+import { openScanCacheDb, withAppDbPathSync, type PersistedActiveRun } from './scanCacheDb.ts';
 import {
   annotateQueueItemsWithMounts,
   applyBulkPatchToItems,
@@ -127,7 +131,10 @@ export class JobRunner {
   readonly #activeScanChildrenByItemId = new Map<ItemId, ChildProcess>();
   readonly #skippedScanItemIds = new Set<ItemId>();
   #cancelledByUnlock = false;
+  #shuttingDown = false;
   #drainingAfterCurrent = false;
+  #activeRun: PersistedActiveRun | null = null;
+  readonly #inFlightItemIds = new Set<ItemId>();
   #activeRunPromise: Promise<void> | null = null;
   readonly #recentLogs: SseLogEvent[] = [];
   readonly #subscribers = new Set<SseSubscriber>();
@@ -172,10 +179,13 @@ export class JobRunner {
     }
   };
 
-  public async init(): Promise<void> {
-    await cleanupOrphanTempFiles(this.#config.inputDir, { serverTag: this.#serverTag });
+  public async init(mountErrors: readonly string[] = []): Promise<void> {
+    const removedOrphans = await cleanupOrphanTempFiles(this.#config.inputDir, {
+      serverTag: this.#serverTag
+    });
     await configureMetadataCache(this.#config.configDir, this.#emitFallbackWarningOnce);
 
+    let interruptedRun: PersistedActiveRun | null = null;
     const db = await openScanCacheDb(
       this.#config.configDir,
       undefined,
@@ -187,6 +197,7 @@ export class JobRunner {
       if (savedLogs.length > 0) {
         this.#recentLogs.splice(0, this.#recentLogs.length, ...savedLogs);
       }
+      interruptedRun = db.getActiveRun();
       const savedQueue = db.getQueueState();
       if (savedQueue) {
         this.#revision = savedQueue.revision;
@@ -213,6 +224,29 @@ export class JobRunner {
     this.#ffmpegVersion = await detectFfmpegVersion();
     if (this.#items.length > 0) {
       this.#items = await annotateQueueItemsWithMounts(this.#items, this.#config);
+      this.#phase = 'READY';
+    }
+    this.#emitLog(
+      'info',
+      `Server started (PID ${String(process.pid)}, Node ${process.version}, FFmpeg ${this.#ffmpegVersion ?? 'unknown'}, ${String(this.#items.length)} queued item(s)).`
+    );
+    if (removedOrphans > 0) {
+      this.#emitLog(
+        'warn',
+        `Cleaned up ${String(removedOrphans)} orphan temporary file(s) from an interrupted run.`
+      );
+    }
+    if (interruptedRun) {
+      if (interruptedRun.kind === 'job') {
+        await this.#resumeInterruptedJob(interruptedRun, mountErrors);
+      } else {
+        this.#clearActiveRun();
+        const jobTag = interruptedRun.jobId ? ` (${interruptedRun.jobId})` : '';
+        this.#emitLog(
+          'warn',
+          `Server restarted while ${interruptedRun.kind}${jobTag} was in progress (started ${interruptedRun.startedAt}, ${String(this.#items.length)} item(s) still in queue).`
+        );
+      }
     }
     this.#initStatus = 'ready';
     this.#emitState();
@@ -265,6 +299,7 @@ export class JobRunner {
     readonly preferredLanguages?: unknown;
     readonly audioPreferredLanguages?: unknown;
   }): Promise<OrganizerStatePayload> {
+    this.#assertInitialized();
     const hasTitle = input.preferredLanguages !== undefined;
     const hasAudio = input.audioPreferredLanguages !== undefined;
     if (!hasTitle && !hasAudio) {
@@ -317,15 +352,122 @@ export class JobRunner {
     return this.getState();
   }
 
-  #withLogDb(fn: Parameters<typeof withAppDbPathSync>[1]): void {
+  #withLogDb(fn: Parameters<typeof withAppDbPathSync>[1], errorContext?: string): void {
     if (!this.#resolvedDbPath) {
       return;
     }
     try {
       withAppDbPathSync(this.#resolvedDbPath, fn);
-    } catch {
+    } catch (err) {
+      if (errorContext) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`Failed to ${errorContext}: ${msg}`);
+      }
       // Keep in-memory & SSE log delivery resilient if SQLite write fails
     }
+  }
+
+  #setActiveRun(run: PersistedActiveRun): void {
+    this.#activeRun = run;
+    this.#withLogDb((db) => {
+      db.saveActiveRun(run);
+    }, 'persist active_run state');
+  }
+
+  #clearActiveRun(): void {
+    this.#activeRun = null;
+    this.#withLogDb((db) => {
+      db.clearActiveRun();
+    });
+  }
+
+  #recordItemAttempt(itemId: ItemId, attempt: JobRetryAttempt): void {
+    this.#inFlightItemIds.add(itemId);
+    if (this.#activeRun?.kind !== 'job') {
+      return;
+    }
+    this.#setActiveRun({
+      ...this.#activeRun,
+      itemAttempts: {
+        ...this.#activeRun.itemAttempts,
+        [itemId]: attempt
+      }
+    });
+  }
+
+  #refundInFlightAttempts(): void {
+    if (this.#activeRun?.kind !== 'job' || this.#inFlightItemIds.size === 0) {
+      return;
+    }
+    const nextAttempts: Partial<Record<ItemId, number>> = { ...this.#activeRun.itemAttempts };
+    let changed = false;
+    for (const itemId of this.#inFlightItemIds) {
+      const current = nextAttempts[itemId];
+      if (typeof current === 'number' && current > 0) {
+        nextAttempts[itemId] = current - 1;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.#setActiveRun({
+        ...this.#activeRun,
+        itemAttempts: nextAttempts
+      });
+    }
+  }
+
+  /** Persists and broadcasts a server lifecycle or diagnostic log entry. */
+  public logServerEvent(level: LogLevel, message: string): void {
+    this.#emitLog(level, message);
+  }
+
+  /** Terminates child processes and records shutdown state before process exit. */
+  public handleShutdownSignal(signal: NodeJS.Signals): void {
+    this.#shuttingDown = true;
+    for (const child of this.#activeChildren) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Child may have already exited
+      }
+    }
+    const isVerifierActive = this.#verifier.scanning || this.#verifier.fixing;
+    const preserveJobForResume = this.#activeRun?.kind === 'job' && !this.#drainingAfterCurrent;
+    if (preserveJobForResume) {
+      this.#refundInFlightAttempts();
+      const activeJobLabel = this.#activeJob?.jobId ?? this.#activeRun?.jobId ?? 'unknown';
+      this.#emitLog(
+        'warn',
+        `Server shutting down (${signal}) while job ${activeJobLabel} was active (${String(this.#items.length)} item(s) in queue) — preserved for auto-resume.`
+      );
+      return;
+    }
+    if (this.#isActiveRun || isVerifierActive) {
+      const activeLabel = this.#activeJob
+        ? `job ${this.#activeJob.jobId}`
+        : isVerifierActive
+          ? 'verifier'
+          : `phase ${this.#phase}`;
+      this.#emitLog(
+        'warn',
+        `Server shutting down (${signal}) while ${activeLabel} was active (${String(this.#items.length)} item(s) in queue).`
+      );
+    } else {
+      this.#emitLog('warn', `Server shutting down (${signal}).`);
+    }
+    this.#clearActiveRun();
+  }
+
+  /** Terminates child processes and logs a fatal error synchronously without clearing active_run. */
+  public handleFatalError(kind: string, detail: string): void {
+    for (const child of this.#activeChildren) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Child may have already exited
+      }
+    }
+    this.#emitLog('error', `${kind}: ${detail}`);
   }
 
   #emitState(): void {
@@ -367,7 +509,11 @@ export class JobRunner {
       db.appendLog(evt, MAX_SERVER_LOG_ENTRIES);
     });
     for (const sub of this.#subscribers) {
-      sub.send('log', evt);
+      try {
+        sub.send('log', evt);
+      } catch {
+        // Ignore broken SSE stream during shutdown or fatal error handling
+      }
     }
   }
 
@@ -570,9 +716,15 @@ export class JobRunner {
       completedItems: 0,
       activeTasks: [],
       currentPercent: 0,
+      stageLabel: 'Discovering media files',
       etaState: 'calibrating'
     };
     this.#revision += 1;
+    this.#setActiveRun({
+      kind: 'scan',
+      totalItems: 0,
+      startedAt: Temporal.Now.instant().toString()
+    });
     this.#emitState();
 
     this.#trackActiveRun(this.#executeScan());
@@ -629,7 +781,7 @@ export class JobRunner {
         audioPreferredLanguages: this.#audioPreferredLanguages,
         autoDownloadSubtitles: this.#autoDownloadSubtitles,
         etaPredictor: session.etaPredictor,
-        isCancelled: () => this.#cancelledByUnlock,
+        isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isItemSkipped: (itemId) => this.#skippedScanItemIds.has(itemId),
         createChildTracker: () => this.#createChildTracker(),
         createScanChildTracker: (itemId) => this.#createScanChildTracker(itemId),
@@ -683,10 +835,223 @@ export class JobRunner {
         }
       });
     } finally {
+      if (!this.#shuttingDown) {
+        this.#clearActiveRun();
+      }
       if (this.#activeEtaPredictor === session.etaPredictor) {
         this.#activeEtaPredictor = null;
       }
       session.dispose();
+    }
+  }
+
+  async #pathExists(targetPath: string): Promise<boolean> {
+    return fs
+      .access(targetPath)
+      .then((): boolean => true)
+      .catch((): boolean => false);
+  }
+
+  async #reconcileInterruptedQueueItems(): Promise<void> {
+    const processable = selectProcessableQueueItems(this.#items, this.#conflictResolutions);
+    const reconciledMoved: ScannedItem[] = [];
+    const missingItems: ScannedItem[] = [];
+
+    for (const item of processable) {
+      const resolvedSrc = await resolvePortableInputPath(
+        this.#config,
+        item.sourcePath,
+        item.relativePath
+      );
+      if (await this.#pathExists(resolvedSrc)) {
+        continue;
+      }
+
+      const destPath = item.projectedDestination;
+      if (destPath && (await this.#pathExists(destPath))) {
+        try {
+          await probeMedia(destPath);
+          reconciledMoved.push(item);
+          this.#emitLog(
+            'info',
+            `Reconciled already-moved item ${item.fileName} from interrupted run.`
+          );
+          continue;
+        } catch {
+          // Destination file is unreadable or corrupt; treat as missing source below
+        }
+      }
+
+      missingItems.push(item);
+      this.#emitLog(
+        'warn',
+        `Skipping ${item.fileName} on auto-resume: source file no longer exists on disk.`
+      );
+    }
+
+    if (reconciledMoved.length > 0) {
+      await this.#finalizeMovedItems(reconciledMoved);
+    }
+    if (missingItems.length > 0) {
+      this.#removeMovedItems(missingItems);
+      await this.#pruneConflictResolutionsToCurrentItems();
+      this.#revision += 1;
+      await this.#persistQueue();
+    }
+  }
+
+  #blockInterruptedResume(errorMessage: string, logMessage: string): void {
+    this.#clearActiveRun();
+    this.#phase = 'PREFLIGHT_BLOCKED';
+    this.#lastError = errorMessage;
+    this.#emitLog('warn', logMessage);
+  }
+
+  #partitionResumableItems(attemptsMap: Readonly<Partial<Record<ItemId, number>>>): {
+    readonly eligible: ScannedItem[];
+    readonly preExhaustedErrors: JobItemError[];
+  } {
+    const processable = selectProcessableQueueItems(this.#items, this.#conflictResolutions);
+    const eligible: ScannedItem[] = [];
+    const preExhaustedErrors: JobItemError[] = [];
+    const finalAttempt: JobRetryAttempt = JOB_RETRY_ATTEMPTS.at(-1) ?? JOB_RETRY_ATTEMPTS[0];
+
+    for (const item of processable) {
+      const prevAttempts = attemptsMap[item.id] ?? 0;
+      if (prevAttempts >= MAX_JOB_RETRY_ATTEMPTS) {
+        const message = `Max retries (${String(MAX_JOB_RETRY_ATTEMPTS)}/${String(MAX_JOB_RETRY_ATTEMPTS)}) already exhausted before restart.`;
+        preExhaustedErrors.push({
+          itemId: item.id,
+          fileName: item.fileName,
+          attempt: finalAttempt,
+          message,
+          timestamp: Temporal.Now.instant().toString()
+        });
+        this.#emitLog('error', `Skipping ${item.fileName} on auto-resume: ${message}`);
+      } else {
+        eligible.push(item);
+      }
+    }
+    return { eligible, preExhaustedErrors };
+  }
+
+  #finalizeEmptyResume(
+    interruptedRun: PersistedActiveRun,
+    jobTag: string,
+    preExhaustedErrors: readonly JobItemError[]
+  ): void {
+    this.#clearActiveRun();
+    this.#lastJobErrors = [...preExhaustedErrors];
+    if (preExhaustedErrors.length > 0) {
+      this.#phase = 'ERROR';
+      this.#lastError = `${String(preExhaustedErrors.length)} item(s) exhausted max retries (${String(MAX_JOB_RETRY_ATTEMPTS)}/${String(MAX_JOB_RETRY_ATTEMPTS)}) across restarts. Check Server Logs.`;
+    } else {
+      this.#phase = this.#items.length > 0 ? 'READY' : 'IDLE';
+    }
+    this.#emitLog(
+      preExhaustedErrors.length > 0 ? 'error' : 'warn',
+      `Server restarted while job${jobTag} was in progress (started ${interruptedRun.startedAt}, ${String(this.#items.length)} item(s) still in queue).`
+    );
+  }
+
+  #dispatchResumedJob(
+    interruptedRun: PersistedActiveRun,
+    eligible: readonly ScannedItem[],
+    attemptsMap: Readonly<Partial<Record<ItemId, number>>>,
+    preExhaustedErrors: readonly JobItemError[],
+    projectedByItemId: Readonly<Partial<Record<ItemId, string>>>,
+    existingCollisionByItemId: Readonly<Partial<Record<ItemId, string>>>
+  ): void {
+    const jobId = interruptedRun.jobId ?? asJobId(crypto.randomUUID().slice(0, 8));
+    this.#lockOwnerClientId = null;
+    this.#cancelledByUnlock = false;
+    this.#drainingAfterCurrent = false;
+    this.#phase = 'PROCESSING';
+    this.#revision += 1;
+    this.#activeJob = {
+      jobId,
+      totalItems: eligible.length,
+      completedItems: 0,
+      activeTasks: [],
+      currentPercent: 0,
+      etaState: 'calibrating'
+    };
+    this.#setActiveRun({
+      kind: 'job',
+      jobId,
+      totalItems: eligible.length,
+      startedAt: interruptedRun.startedAt,
+      itemAttempts: attemptsMap
+    });
+    this.#emitLog(
+      'warn',
+      `Server restarted while job (${jobId}) was in progress (started ${interruptedRun.startedAt}). Auto-resuming ${String(eligible.length)} remaining item(s)...`
+    );
+    this.#trackActiveRun(
+      this.#executeJob(
+        jobId,
+        eligible,
+        projectedByItemId,
+        this.#conflictResolutions,
+        existingCollisionByItemId,
+        attemptsMap,
+        preExhaustedErrors
+      )
+    );
+  }
+
+  async #resumeInterruptedJob(
+    interruptedRun: PersistedActiveRun,
+    mountErrors: readonly string[]
+  ): Promise<void> {
+    const jobTag = interruptedRun.jobId ? ` (${interruptedRun.jobId})` : '';
+    try {
+      if (mountErrors.length > 0) {
+        this.#blockInterruptedResume(
+          'Auto-resume blocked due to mount directory errors. Check Server Logs.',
+          `Server restarted while job${jobTag} was in progress, but auto-resume was blocked by mount warnings.`
+        );
+        return;
+      }
+
+      await this.#reconcileInterruptedQueueItems();
+
+      const attemptsMap = interruptedRun.itemAttempts ?? {};
+      const { eligible, preExhaustedErrors } = this.#partitionResumableItems(attemptsMap);
+      if (eligible.length === 0) {
+        this.#finalizeEmptyResume(interruptedRun, jobTag, preExhaustedErrors);
+        return;
+      }
+
+      const mountPaths = buildMountPathsMap(this.#config);
+      const report = await runPreflightCheck(this.#items, mountPaths, probeMedia);
+      const { existingCollisionByItemId, unresolvedItemId } = this.#collectResolvedCollisions(
+        report.conflicts,
+        this.#conflictResolutions
+      );
+      const hasInsufficientSpace = report.diskSpace.some((entry) => !entry.sufficient);
+      if (unresolvedItemId !== undefined || hasInsufficientSpace) {
+        this.#blockInterruptedResume(
+          'Auto-resume blocked by new destination conflicts or insufficient disk space.',
+          `Server restarted while job${jobTag} was in progress, but auto-resume was blocked by preflight checks.`
+        );
+        return;
+      }
+
+      this.#dispatchResumedJob(
+        interruptedRun,
+        eligible,
+        attemptsMap,
+        preExhaustedErrors,
+        report.projectedByItemId,
+        existingCollisionByItemId
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#clearActiveRun();
+      this.#phase = 'ERROR';
+      this.#lastError = `Auto-resume failed: ${msg}`;
+      this.#emitLog('error', `Failed to auto-resume job${jobTag}: ${msg}`);
     }
   }
 
@@ -895,14 +1260,12 @@ export class JobRunner {
     const mountPaths = buildMountPathsMap(this.#config);
     const report = await runPreflightCheck(this.#items, mountPaths, probeMedia);
     this.#assertIdleRevision(revision);
-    const existingCollisionByItemId: Partial<Record<ItemId, string>> = {};
-    for (const conflict of report.conflicts) {
-      if (!Object.hasOwn(conflictResolutions, conflict.itemId)) {
-        throw new Error(`Unresolved conflict for item ${conflict.itemId}`);
-      }
-      if (conflict.existingPath) {
-        existingCollisionByItemId[conflict.itemId] = conflict.existingPath;
-      }
+    const { existingCollisionByItemId, unresolvedItemId } = this.#collectResolvedCollisions(
+      report.conflicts,
+      conflictResolutions
+    );
+    if (unresolvedItemId !== undefined) {
+      throw new Error(`Unresolved conflict for item ${unresolvedItemId}`);
     }
 
     const jobId = asJobId(crypto.randomUUID().slice(0, 8));
@@ -910,9 +1273,11 @@ export class JobRunner {
     this.#cancelledByUnlock = false;
     this.#phase = 'PROCESSING';
     this.#drainingAfterCurrent = false;
+    this.#conflictResolutions = sanitizeConflictResolutions(conflictResolutions);
+    await this.#persistConflictResolutions();
     this.#revision += 1;
 
-    const toProcess = selectProcessableQueueItems(this.#items, conflictResolutions);
+    const toProcess = selectProcessableQueueItems(this.#items, this.#conflictResolutions);
     this.#activeJob = {
       jobId,
       totalItems: toProcess.length,
@@ -921,6 +1286,13 @@ export class JobRunner {
       currentPercent: 0,
       etaState: 'calibrating'
     };
+    this.#setActiveRun({
+      kind: 'job',
+      jobId,
+      totalItems: toProcess.length,
+      startedAt: Temporal.Now.instant().toString(),
+      itemAttempts: {}
+    });
     this.#emitState();
 
     this.#trackActiveRun(
@@ -928,7 +1300,7 @@ export class JobRunner {
         jobId,
         toProcess,
         report.projectedByItemId,
-        conflictResolutions,
+        this.#conflictResolutions,
         existingCollisionByItemId
       )
     );
@@ -960,16 +1332,37 @@ export class JobRunner {
     };
   }
 
+  #collectResolvedCollisions(
+    conflicts: readonly { readonly itemId: ItemId; readonly existingPath?: string }[],
+    resolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>>
+  ): {
+    readonly existingCollisionByItemId: Partial<Record<ItemId, string>>;
+    readonly unresolvedItemId: ItemId | undefined;
+  } {
+    const existingCollisionByItemId: Partial<Record<ItemId, string>> = {};
+    for (const conflict of conflicts) {
+      if (!Object.hasOwn(resolutions, conflict.itemId)) {
+        return { existingCollisionByItemId, unresolvedItemId: conflict.itemId };
+      }
+      if (conflict.existingPath) {
+        existingCollisionByItemId[conflict.itemId] = conflict.existingPath;
+      }
+    }
+    return { existingCollisionByItemId, unresolvedItemId: undefined };
+  }
+
   async #executeJob(
     jobId: JobId,
     toProcess: readonly ScannedItem[],
     projectedByItemId: Readonly<Partial<Record<ItemId, string>>>,
     conflictResolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>>,
-    existingCollisionByItemId: Readonly<Partial<Record<ItemId, string>>>
+    existingCollisionByItemId: Readonly<Partial<Record<ItemId, string>>>,
+    initialAttemptsByItemId?: Readonly<Partial<Record<ItemId, number>>>,
+    preExhaustedErrors: readonly JobItemError[] = []
   ): Promise<void> {
     const session = await this.#createEtaPredictorSession();
     this.#activeEtaPredictor = session.etaPredictor;
-    this.#lastJobErrors = [];
+    this.#lastJobErrors = [...preExhaustedErrors];
     this.#lastError = null;
     try {
       await executeMoveJob({
@@ -979,8 +1372,15 @@ export class JobRunner {
         projectedByItemId,
         conflictResolutions,
         existingCollisionByItemId,
+        initialAttemptsByItemId,
+        onItemAttemptStart: (itemId, attempt) => {
+          this.#recordItemAttempt(itemId, attempt);
+        },
+        onItemAttemptEnd: (itemId) => {
+          this.#inFlightItemIds.delete(itemId);
+        },
         etaPredictor: session.etaPredictor,
-        isCancelled: () => this.#cancelledByUnlock,
+        isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isDraining: () => this.#drainingAfterCurrent,
         createChildTracker: () => this.#createChildTracker(),
         onLog: (level, message) => {
@@ -996,9 +1396,15 @@ export class JobRunner {
           const wasDraining = this.#drainingAfterCurrent;
           this.#drainingAfterCurrent = false;
           this.#activeJob = null;
-          this.#lastJobErrors = [...attemptErrors];
-          const finalFailedCount = attemptErrors.filter((entry) => entry.attempt === 2).length;
-          const remaining = this.#items.length;
+          const allErrors = [...preExhaustedErrors, ...attemptErrors];
+          this.#lastJobErrors = allErrors;
+          const finalFailedCount = allErrors.filter(
+            (entry) => entry.attempt === MAX_JOB_RETRY_ATTEMPTS
+          ).length;
+          const remainingProcessable = selectProcessableQueueItems(
+            this.#items,
+            this.#conflictResolutions
+          ).length;
           if (finalFailedCount > 0 && movedCount === 0 && !wasDraining) {
             this.#phase = 'ERROR';
             this.#lastError = `${String(finalFailedCount)} item(s) failed after retry. Check Server Logs.`;
@@ -1006,7 +1412,8 @@ export class JobRunner {
             this.#phase = 'READY';
             this.#lastError = `${String(movedCount)} organized, ${String(finalFailedCount)} failed after retry. Check Server Logs.`;
           } else {
-            this.#phase = wasDraining && remaining > 0 ? 'READY' : 'IDLE';
+            this.#phase =
+              remainingProcessable > 0 || preExhaustedErrors.length > 0 ? 'READY' : 'IDLE';
           }
           if (this.#phase === 'IDLE') {
             this.#lockOwnerClientId = null;
@@ -1018,7 +1425,7 @@ export class JobRunner {
           this.#emitLog(
             finalFailedCount > 0 ? 'warn' : 'info',
             wasDraining
-              ? `Job ${jobId} stopped after current tasks: ${String(movedCount)} file(s) organized${failedSummary}, ${String(remaining)} remaining in queue.`
+              ? `Job ${jobId} stopped after current tasks: ${String(movedCount)} file(s) organized${failedSummary}, ${String(remainingProcessable)} remaining in queue.`
               : `Job ${jobId} completed: ${String(movedCount)} file(s) organized${failedSummary}.`
           );
           this.#emitState();
@@ -1038,6 +1445,10 @@ export class JobRunner {
       });
     } finally {
       this.#drainingAfterCurrent = false;
+      this.#inFlightItemIds.clear();
+      if (!this.#shuttingDown) {
+        this.#clearActiveRun();
+      }
       if (this.#activeEtaPredictor === session.etaPredictor) {
         this.#activeEtaPredictor = null;
       }
@@ -1054,13 +1465,17 @@ export class JobRunner {
     if (!this.#drainingAfterCurrent) {
       this.#drainingAfterCurrent = true;
       this.#activeJob = { ...this.#activeJob, drainRequested: true };
-      this.#emitLog('warn', 'Drain requested: finishing active tasks and stopping job...');
+      this.#emitLog(
+        'warn',
+        `Drain requested: finishing active tasks and stopping job... (by ${clientId})`
+      );
       this.#emitState();
     }
     return this.getState();
   }
 
   public async unlock(clientId: ClientId, force: boolean): Promise<OrganizerStatePayload> {
+    this.#assertInitialized();
     if (!force) {
       this.#assertLockOwner(clientId);
     }
@@ -1075,6 +1490,7 @@ export class JobRunner {
     if (this.#activeRunPromise) {
       await this.#activeRunPromise;
     }
+    this.#clearActiveRun();
     this.#activeEtaPredictor?.flush();
     await cleanupOrphanTempFiles(this.#config.inputDir, {
       serverTag: this.#serverTag,
@@ -1085,10 +1501,12 @@ export class JobRunner {
     this.#phase = wasRunning && this.#items.length > 0 ? 'READY' : 'IDLE';
     this.#revision += 1;
     await this.#persistQueue();
-    const actionLog =
-      wasRunning && !force
-        ? `Job cancelled by ${clientId}.`
-        : `Session unlocked${force ? ' (forced)' : ''} by ${clientId}.`;
+    const jobSuffix = activeJobId ? ` (job: ${activeJobId})` : '';
+    const actionLog = wasRunning
+      ? force
+        ? `Job cancelled (forced unlock) by ${clientId}.${jobSuffix}`
+        : `Job cancelled by ${clientId}.${jobSuffix}`
+      : `Session unlocked${force ? ' (forced)' : ''} by ${clientId}.`;
     this.#emitLog('warn', actionLog);
     this.#emitState();
     return this.getState();
@@ -1113,6 +1531,11 @@ export class JobRunner {
       lastFixResult: null
     };
     this.#revision += 1;
+    this.#setActiveRun({
+      kind: 'verifier_scan',
+      totalItems: 0,
+      startedAt: Temporal.Now.instant().toString()
+    });
     this.#emitLog(
       'info',
       recalculateTags
@@ -1163,6 +1586,9 @@ export class JobRunner {
         }
       });
     } finally {
+      if (!this.#shuttingDown) {
+        this.#clearActiveRun();
+      }
       session.dispose();
     }
   }
@@ -1215,6 +1641,11 @@ export class JobRunner {
       lastFixResult: null
     };
     this.#revision += 1;
+    this.#setActiveRun({
+      kind: 'verifier_fix',
+      totalItems: selected.length,
+      startedAt: Temporal.Now.instant().toString()
+    });
     this.#emitLog(
       'info',
       `Applying bottom-up Plex renames for ${String(selected.length)} selected item(s)...`

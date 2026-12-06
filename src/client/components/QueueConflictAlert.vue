@@ -12,9 +12,7 @@ defineProps<{
   readonly disabled?: boolean;
 }>();
 
-const emit = defineEmits<{
-  (e: 'open'): void;
-}>();
+const emit = defineEmits<(e: 'open') => void>();
 </script>
 
 <template>

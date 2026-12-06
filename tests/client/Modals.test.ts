@@ -1188,17 +1188,20 @@ describe('Client Modals & App', () => {
     motionMod.animateTabViewLeave(leaveTabEl, onDone, -1);
     motionMod.animateStaggerList(modalBody, 'div');
     motionMod.animateGanttSegments(ganttWrap);
+    const { default: gsap } = await import('gsap');
+    gsap.ticker.lagSmoothing(0);
+    await vi.waitFor(
+      () => {
+        gsap.globalTimeline.progress(1);
+        expect(doneCount).toBe(8);
+        expect(header.style.opacity).toBe('');
+        expect(panel.style.opacity).toBe('');
+      },
+      { timeout: 2500 }
+    );
     motionMod.playFlip(motionMod.captureFlipState(panel));
     motionMod.smoothScrollToElement(panel);
-
-    const { default: gsap } = await import('gsap');
-    await new Promise<void>((resolve) => {
-      gsap.delayedCall(0.45, resolve);
-    });
-
-    expect(doneCount).toBe(8);
-    expect(header.style.opacity).toBe('');
-    expect(panel.style.opacity).toBe('');
+    gsap.globalTimeline.progress(1);
     host.unmount();
     root.remove();
   });

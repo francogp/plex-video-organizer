@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -372,6 +373,182 @@ function computeEtaSeconds(
   return Math.max(0, Math.round((elapsedSeconds / completed) * remaining));
 }
 
+interface DiscoveredLibrary {
+  readonly category: OutputCategory;
+  readonly libraryRoot: string;
+  readonly rootDirs: readonly string[];
+}
+
+interface RootInspectionContext {
+  readonly category: OutputCategory;
+  readonly libraryRoot: string;
+  readonly rootName: string;
+  readonly config: AppConfig;
+  readonly deps: Required<VerifierMetadataDeps>;
+  readonly lookupOptions: MetadataLookupOptions;
+  readonly recalculateTags: boolean;
+  readonly probeDb: ScanCacheDb | undefined;
+  readonly onLog?: VerifierLogCallback;
+}
+
+interface RootInspectionResult {
+  readonly entry: VerifierEntry | null;
+  readonly seasonFolderCount: number;
+  readonly fileCount: number;
+}
+
+async function discoverVerifierLibraries(
+  mountPaths: Readonly<Record<OutputCategory, string>>,
+  verifierWorkType: EtaWorkType,
+  etaPredictor?: EtaPredictor,
+  onLog?: VerifierLogCallback
+): Promise<{
+  readonly discovered: readonly DiscoveredLibrary[];
+  readonly totalRootFolders: number;
+}> {
+  const discovered: DiscoveredLibrary[] = [];
+  let totalRootFolders = 0;
+
+  for (const category of OUTPUT_CATEGORIES) {
+    const libraryRoot = mountPaths[category];
+    try {
+      const dirents = await fs.readdir(libraryRoot, { withFileTypes: true });
+      const rootDirs = dirents
+        .filter((d): boolean => d.isDirectory() && !isHiddenOrTempEntryName(d.name))
+        .map((d) => d.name)
+        .toSorted((a, b) => a.localeCompare(b));
+      discovered.push({ category, libraryRoot, rootDirs });
+      totalRootFolders += rootDirs.length;
+      if (etaPredictor && rootDirs.length > 0) {
+        etaPredictor.reconcileStage(
+          verifierWorkType,
+          [{ profile: 'default', units: totalRootFolders, taskCount: totalRootFolders }],
+          VERIFIER_CONCURRENCY
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onLog?.('warn', `Skipping inaccessible library ${category} (${libraryRoot}): ${msg}`);
+    }
+  }
+  return { discovered, totalRootFolders };
+}
+
+async function inspectTvRootCompliance(
+  ctx: RootInspectionContext,
+  rootPath: string,
+  childDirents: readonly Dirent[]
+): Promise<RootInspectionResult> {
+  const seasonSubdirs = childDirents
+    .filter((d): boolean => d.isDirectory() && !isHiddenOrTempEntryName(d.name))
+    .map((d) => d.name)
+    .toSorted((a, b) => a.localeCompare(b));
+  let fileCount = childDirents.filter(
+    (d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name)
+  ).length;
+
+  const seasonDirs: SeasonDirFiles[] = [];
+  for (const seasonName of seasonSubdirs) {
+    const seasonPath = path.join(rootPath, seasonName);
+    const seasonChildren = await fs.readdir(seasonPath, { withFileTypes: true });
+    const files = seasonChildren
+      .filter((d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name))
+      .map((d) => d.name);
+    fileCount += files.length;
+    seasonDirs.push({ dirName: seasonName, files });
+  }
+
+  const meta = await resolveTvMetadata(
+    ctx.rootName,
+    ctx.config,
+    ctx.deps,
+    ctx.onLog,
+    ctx.lookupOptions
+  );
+  const entry = buildTvVerificationEntry({
+    category: ctx.category,
+    currentRootName: ctx.rootName,
+    resolvedTitle: meta.resolvedTitle,
+    resolvedYear: meta.resolvedYear,
+    tvdbId: meta.tvdbId,
+    tmdbId: meta.tmdbId,
+    edition: meta.edition,
+    episodeTitles: meta.episodeTitles,
+    seasonDirs,
+    unresolvedMetadata: meta.unresolvedMetadata
+  });
+  return { entry, seasonFolderCount: seasonSubdirs.length, fileCount };
+}
+
+async function inspectMovieRootCompliance(
+  ctx: RootInspectionContext,
+  rootPath: string,
+  childDirents: readonly Dirent[]
+): Promise<RootInspectionResult> {
+  const files = childDirents
+    .filter((d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name))
+    .map((d) => d.name);
+  const meta = await resolveMovieMetadata(ctx.rootName, ctx.config, ctx.deps, ctx.lookupOptions);
+  let probe: MediaProbeSummary | undefined;
+  if (ctx.recalculateTags) {
+    const firstVideo = files.find((f) => isVideoExtension(path.extname(f).toLowerCase()));
+    if (firstVideo) {
+      const videoPath = path.join(rootPath, firstVideo);
+      try {
+        const relativePath = `${ctx.category}/${ctx.rootName}/${firstVideo}`;
+        probe = await probeVideoWithCache(
+          ctx.probeDb,
+          videoPath,
+          relativePath,
+          probeMedia,
+          'verifier:'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.onLog?.('warn', `FFprobe failed for ${ctx.rootName}/${firstVideo}: ${msg}`);
+      }
+    }
+  }
+  const entry = buildMovieVerificationEntry({
+    category: ctx.category,
+    currentRootName: ctx.rootName,
+    resolvedTitle: meta.resolvedTitle,
+    resolvedYear: meta.resolvedYear,
+    imdbId: meta.imdbId,
+    tmdbId: meta.tmdbId,
+    edition: meta.edition,
+    files,
+    unresolvedMetadata: meta.unresolvedMetadata,
+    probe,
+    recalculateTags: ctx.recalculateTags
+  });
+  return { entry, seasonFolderCount: 0, fileCount: files.length };
+}
+
+async function inspectSingleLibraryRoot(ctx: RootInspectionContext): Promise<RootInspectionResult> {
+  const rootPath = path.join(ctx.libraryRoot, ctx.rootName);
+  const isTv = isTvCategory(ctx.category);
+  if (await isDirectoryEmptyRecursive(rootPath)) {
+    return {
+      entry: {
+        id: asVerifierEntryId(`${ctx.category}:${ctx.rootName}`),
+        category: ctx.category,
+        mediaKind: isTv ? 'tv' : 'movie',
+        currentRootName: ctx.rootName,
+        expectedRootName: 'Delete empty directory',
+        issues: ['EMPTY_DIRECTORY'],
+        steps: [{ kind: 'delete-dir', fromRelative: ctx.rootName, toRelative: '(delete)' }]
+      },
+      seasonFolderCount: 0,
+      fileCount: 0
+    };
+  }
+  const childDirents = await fs.readdir(rootPath, { withFileTypes: true });
+  return isTv
+    ? inspectTvRootCompliance(ctx, rootPath, childDirents)
+    : inspectMovieRootCompliance(ctx, rootPath, childDirents);
+}
+
 export async function scanLibrariesForCompliance(
   config: AppConfig,
   onLog?: VerifierLogCallback,
@@ -397,35 +574,12 @@ export async function scanLibrariesForCompliance(
     etaPredictor.initStageInventory(verifierWorkType, [], VERIFIER_CONCURRENCY);
     etaPredictor.setActiveStage(verifierWorkType);
   }
-  const discovered: {
-    readonly category: OutputCategory;
-    readonly libraryRoot: string;
-    readonly rootDirs: readonly string[];
-  }[] = [];
-  let totalRootFolders = 0;
-
-  for (const category of OUTPUT_CATEGORIES) {
-    const libraryRoot = mountPaths[category];
-    try {
-      const dirents = await fs.readdir(libraryRoot, { withFileTypes: true });
-      const rootDirs = dirents
-        .filter((d): boolean => d.isDirectory() && !isHiddenOrTempEntryName(d.name))
-        .map((d) => d.name)
-        .sort((a, b) => a.localeCompare(b));
-      discovered.push({ category, libraryRoot, rootDirs });
-      totalRootFolders += rootDirs.length;
-      if (etaPredictor && rootDirs.length > 0) {
-        etaPredictor.reconcileStage(
-          verifierWorkType,
-          [{ profile: 'default', units: totalRootFolders, taskCount: totalRootFolders }],
-          VERIFIER_CONCURRENCY
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      onLog?.('warn', `Skipping inaccessible library ${category} (${libraryRoot}): ${msg}`);
-    }
-  }
+  const { discovered, totalRootFolders } = await discoverVerifierLibraries(
+    mountPaths,
+    verifierWorkType,
+    etaPredictor,
+    onLog
+  );
 
   const totalLibraries = discovered.length;
   const totalUnits = totalRootFolders > 0 ? totalRootFolders : Math.max(1, totalLibraries);
@@ -468,7 +622,6 @@ export async function scanLibrariesForCompliance(
     for (const { category, libraryRoot, rootDirs } of discovered) {
       onLog?.('info', `Scanning ${category}: ${String(rootDirs.length)} folder(s)`);
 
-      const isTv = isTvCategory(category);
       const slotCount = Math.min(VERIFIER_CONCURRENCY, Math.max(1, rootDirs.length));
       const activeBySlot = Array.from<ActiveParallelTask | undefined>({ length: slotCount });
       const emitFolderProgress = (): void => {
@@ -498,112 +651,25 @@ export async function scanLibrariesForCompliance(
           activeBySlot[slot] = { slot, fileName: rootName };
           emitFolderProgress();
 
-          const rootPath = path.join(libraryRoot, rootName);
-          if (await isDirectoryEmptyRecursive(rootPath)) {
-            etaPredictor?.completeTask(taskId);
-            activeBySlot[slot] = undefined;
-            completedUnits += 1;
-            emitFolderProgress();
-            return {
-              id: asVerifierEntryId(`${category}:${rootName}`),
-              category,
-              mediaKind: isTv ? 'tv' : 'movie',
-              currentRootName: rootName,
-              expectedRootName: 'Delete empty directory',
-              issues: ['EMPTY_DIRECTORY'],
-              steps: [
-                {
-                  kind: 'delete-dir',
-                  fromRelative: rootName,
-                  toRelative: '(delete)'
-                }
-              ]
-            };
-          }
-
-          const childDirents = await fs.readdir(rootPath, { withFileTypes: true });
-
-          let entry: VerifierEntry | null;
-          if (isTv) {
-            const seasonSubdirs = childDirents
-              .filter((d): boolean => d.isDirectory() && !isHiddenOrTempEntryName(d.name))
-              .map((d) => d.name)
-              .sort((a, b) => a.localeCompare(b));
-            totalSeasonFolders += seasonSubdirs.length;
-            totalFiles += childDirents.filter(
-              (d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name)
-            ).length;
-
-            const seasonDirs: SeasonDirFiles[] = [];
-            for (const seasonName of seasonSubdirs) {
-              const seasonPath = path.join(rootPath, seasonName);
-              const seasonChildren = await fs.readdir(seasonPath, { withFileTypes: true });
-              const files = seasonChildren
-                .filter((d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name))
-                .map((d) => d.name);
-              totalFiles += files.length;
-              seasonDirs.push({ dirName: seasonName, files });
-            }
-
-            const meta = await resolveTvMetadata(rootName, config, deps, onLog, lookupOptions);
-            entry = buildTvVerificationEntry({
-              category,
-              currentRootName: rootName,
-              resolvedTitle: meta.resolvedTitle,
-              resolvedYear: meta.resolvedYear,
-              tvdbId: meta.tvdbId,
-              tmdbId: meta.tmdbId,
-              edition: meta.edition,
-              episodeTitles: meta.episodeTitles,
-              seasonDirs,
-              unresolvedMetadata: meta.unresolvedMetadata
-            });
-          } else {
-            const files = childDirents
-              .filter((d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name))
-              .map((d) => d.name);
-            totalFiles += files.length;
-            const meta = await resolveMovieMetadata(rootName, config, deps, lookupOptions);
-            let probe;
-            if (recalculateTags) {
-              const firstVideo = files.find((f) => isVideoExtension(path.extname(f).toLowerCase()));
-              if (firstVideo) {
-                const videoPath = path.join(rootPath, firstVideo);
-                try {
-                  const relativePath = `${category}/${rootName}/${firstVideo}`;
-                  probe = await probeVideoWithCache(
-                    probeDb,
-                    videoPath,
-                    relativePath,
-                    probeMedia,
-                    'verifier:'
-                  );
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  onLog?.('warn', `FFprobe failed for ${rootName}/${firstVideo}: ${msg}`);
-                }
-              }
-            }
-            entry = buildMovieVerificationEntry({
-              category,
-              currentRootName: rootName,
-              resolvedTitle: meta.resolvedTitle,
-              resolvedYear: meta.resolvedYear,
-              imdbId: meta.imdbId,
-              tmdbId: meta.tmdbId,
-              edition: meta.edition,
-              files,
-              unresolvedMetadata: meta.unresolvedMetadata,
-              probe,
-              recalculateTags
-            });
-          }
+          const inspected = await inspectSingleLibraryRoot({
+            category,
+            libraryRoot,
+            rootName,
+            config,
+            deps,
+            lookupOptions,
+            recalculateTags,
+            probeDb,
+            onLog
+          });
+          totalSeasonFolders += inspected.seasonFolderCount;
+          totalFiles += inspected.fileCount;
 
           etaPredictor?.completeTask(taskId);
           activeBySlot[slot] = undefined;
           completedUnits += 1;
           emitFolderProgress();
-          return entry;
+          return inspected.entry;
         }
       );
 

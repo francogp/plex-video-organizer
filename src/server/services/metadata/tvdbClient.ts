@@ -282,7 +282,7 @@ class TvdbProvider extends BaseMetadataProvider {
         : typeof data.firstAired === 'string'
           ? data.firstAired.slice(0, 4)
           : undefined;
-    const parsedYear = rawYear !== undefined ? Number.parseInt(String(rawYear), 10) : Number.NaN;
+    const parsedYear = rawYear !== undefined ? Math.trunc(Number(rawYear)) : Number.NaN;
     const title = this.#pickTranslationTitle(data.translations, data.name, preferredLanguages);
     const isAnimated = hasAnimationMetadata(data.genres) || undefined;
     const imdbId = this.#extractImdbId(data.remoteIds);

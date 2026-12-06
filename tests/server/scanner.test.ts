@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'node:sqlite';
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
@@ -664,7 +664,7 @@ describe('scanner', () => {
       expect(probeCalls).toBe(1);
       expect(audioCalls).toBe(1);
 
-      const db = new DatabaseSync(path.join(configDir, 'plex-video-organizer.sqlite'));
+      const db = new Database(path.join(configDir, 'plex-video-organizer.sqlite'));
       const probeRows = db.prepare('SELECT cache_key FROM probe_cache').all();
       const audioRows = db.prepare('SELECT cache_key FROM audio_cache').all();
       db.close();

@@ -33,6 +33,7 @@ import type { EtaPredictor } from './etaPredictor.ts';
 import {
   buildAllMountLibraryLookup,
   findCandidateInMounts,
+  normalizeTitleForCollision,
   type MountLibraryLookup
 } from './libraryCollision.ts';
 import { analyzeAudioVolume, probeMedia } from './media/ffmpegRunner.ts';
@@ -54,26 +55,65 @@ const PERCENT_MAX = 100;
 const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
 
-function tvYearMatchScore(candidateYear: number | undefined, parsedYear: number): number {
+function computeYearTier(candidateYear: number | undefined, parsedYear?: number): number {
+  if (parsedYear === undefined) {
+    return 0;
+  }
   if (candidateYear === parsedYear) {
     return 0;
   }
   if (candidateYear !== undefined && Math.abs(candidateYear - parsedYear) <= 1) {
     return 1;
   }
+  if (candidateYear === undefined) {
+    return 2;
+  }
+  return 3;
+}
+
+function computeTitleTier(candidateTitle: string, normalizedParsedTitle: string): number {
+  if (normalizedParsedTitle.length === 0) {
+    return 0;
+  }
+  const candNorm = normalizeTitleForCollision(candidateTitle);
+  if (candNorm.length === 0) {
+    return 2;
+  }
+  if (candNorm === normalizedParsedTitle) {
+    return 0;
+  }
+  if (
+    candNorm.startsWith(`${normalizedParsedTitle} `) ||
+    normalizedParsedTitle.startsWith(`${candNorm} `)
+  ) {
+    return 1;
+  }
   return 2;
 }
 
-function rankTvCandidatesByYear(
-  candidates: readonly MetadataCandidate[],
+function compareCandidates(
+  a: MetadataCandidate,
+  b: MetadataCandidate,
+  normalizedParsedTitle: string,
   parsedYear?: number
-): readonly MetadataCandidate[] {
-  if (!parsedYear || candidates.length <= 1) {
-    return candidates;
+): number {
+  const yearA = computeYearTier(a.year, parsedYear);
+  const yearB = computeYearTier(b.year, parsedYear);
+  const titleA = computeTitleTier(a.title, normalizedParsedTitle);
+  const titleB = computeTitleTier(b.title, normalizedParsedTitle);
+  const mountTierA = a.presentInLibrary ? 0 : 1;
+  const mountTierB = b.presentInLibrary ? 0 : 1;
+
+  if (yearA <= 1 && yearB <= 1 && titleA !== titleB && (titleA === 0 || titleB === 0)) {
+    return titleA - titleB;
   }
-  return candidates.toSorted(
-    (a, b) => tvYearMatchScore(a.year, parsedYear) - tvYearMatchScore(b.year, parsedYear)
-  );
+  if (yearA !== yearB) {
+    return yearA - yearB;
+  }
+  if (titleA !== titleB) {
+    return titleA - titleB;
+  }
+  return mountTierA - mountTierB;
 }
 
 function annotateCandidateWithMount(
@@ -87,12 +127,15 @@ function annotateCandidateWithMount(
 function annotateAndPrioritizeCandidates(
   candidates: readonly MetadataCandidate[],
   mountLookup: MountLibraryLookup,
-  mediaKind: MediaKind,
+  parsedTitle?: string,
   parsedYear?: number
 ): MetadataCandidate[] {
   const annotated = candidates.map((cand) => annotateCandidateWithMount(cand, mountLookup));
-  const yearRanked = mediaKind === 'tv' ? rankTvCandidatesByYear(annotated, parsedYear) : annotated;
-  return yearRanked.toSorted((a, b) => (a.presentInLibrary ? 0 : 1) - (b.presentInLibrary ? 0 : 1));
+  if (annotated.length <= 1) {
+    return annotated;
+  }
+  const normalizedParsedTitle = parsedTitle ? normalizeTitleForCollision(parsedTitle) : '';
+  return annotated.toSorted((a, b) => compareCandidates(a, b, normalizedParsedTitle, parsedYear));
 }
 
 function annotateSelectedMetadata(
@@ -115,7 +158,7 @@ export async function annotateQueueItemsWithMounts(
     const candidates = annotateAndPrioritizeCandidates(
       item.candidates,
       mountLookup,
-      item.mediaKind,
+      item.parsedTitle,
       item.parsedYear
     );
     const selectedMetadata = annotateSelectedMetadata(item.selectedMetadata, mountLookup);
@@ -499,8 +542,10 @@ export async function searchMetadataCatalog(
     queryRef.tvmazeId;
 
   const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(config));
+  const isProviderIdQuery = Boolean(queryRef.imdbId || queryRef.tvdbId || queryRef.tvmazeId);
+  const searchTitle = isProviderIdQuery ? undefined : params.query;
   const finalizeSearch = (list: readonly MetadataCandidate[]): readonly MetadataCandidate[] =>
-    annotateAndPrioritizeCandidates(list, mountLookup, params.kind, params.year);
+    annotateAndPrioritizeCandidates(list, mountLookup, searchTitle, params.year);
 
   if (imdbRef && (params.kind === 'movie' || !params.query.trim())) {
     return finalizeSearch(await searchByImdbRef(imdbRef, config, params, lookupOptions));
@@ -592,7 +637,7 @@ async function resolveSingleItemMetadata(
       result = annotateAndPrioritizeCandidates(
         rawResult,
         mountLookup,
-        item.mediaKind,
+        item.parsedTitle,
         item.parsedYear
       );
       if (result.length > 0 || itemDiagnostics.length === 0) {
@@ -608,7 +653,7 @@ async function resolveSingleItemMetadata(
   const candidates = annotateAndPrioritizeCandidates(
     [...item.candidates, ...fetched],
     mountLookup,
-    item.mediaKind,
+    item.parsedTitle,
     item.parsedYear
   );
   const selectedMetadata = annotateSelectedMetadata(
@@ -725,6 +770,138 @@ async function autoDownloadMissingSpanishSubtitles(
   return result;
 }
 
+async function runScanAudioAnalysisPhase(
+  rawScanned: readonly ScannedItem[],
+  scanJobId: JobId,
+  options: ExecuteScanWorkflowOptions
+): Promise<readonly ScannedItem[]> {
+  const scanStartedAtMs = performance.now();
+  return enrichItemsWithAudioAnalysis(
+    [...rawScanned],
+    options.config.configDir,
+    async (filePath, streamOrder, durationSeconds, onProgress, itemId) => {
+      const tracker =
+        itemId !== undefined
+          ? options.createScanChildTracker(itemId)
+          : options.createChildTracker();
+      try {
+        return await analyzeAudioVolume(
+          filePath,
+          streamOrder,
+          durationSeconds,
+          onProgress,
+          tracker
+        );
+      } catch (err) {
+        if (itemId !== undefined && options.isItemSkipped(itemId)) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        options.onLog(
+          'warn',
+          `Audio analysis skipped for "${path.basename(filePath)}" (stream #${String(streamOrder)}): ${msg}`
+        );
+        throw err;
+      }
+    },
+    (completed, total, activeTasks, overallFraction, activeFraction): void => {
+      if (options.isCancelled()) {
+        return;
+      }
+      const effectiveFraction = overallFraction ?? (total > 0 ? completed / total : 1);
+      const etaFraction = activeFraction ?? effectiveFraction;
+      const percent = Math.min(PERCENT_MAX, Math.round(effectiveFraction * PERCENT_MAX));
+      const elapsedSec = (performance.now() - scanStartedAtMs) / MS_PER_SECOND;
+      const etaEstimate = options.etaPredictor?.getEstimate();
+      const etaSeconds = options.etaPredictor
+        ? etaEstimate?.etaSeconds
+        : computeLinearFallbackEta(etaFraction, completed, total, elapsedSec);
+      options.onProgress({
+        jobId: scanJobId,
+        activeTasks,
+        totalItems: total,
+        completedItems: completed,
+        percent,
+        stage: 'scanning',
+        stageLabel: `Analyzing audio (${String(completed)}/${String(total)})`,
+        etaSeconds,
+        etaState: etaEstimate?.etaState
+      });
+    },
+    options.isCancelled,
+    (stats): void => {
+      const prunedSuffix = stats.pruned > 0 ? `, ${String(stats.pruned)} expired pruned` : '';
+      options.onLog(
+        'info',
+        `Audio scan cache: ${String(stats.cacheHits)} cached, ${String(stats.analyzed)} analyzed${prunedSuffix}.`
+      );
+    },
+    options.isItemSkipped,
+    options.etaPredictor
+  );
+}
+
+async function runScanMetadataEnrichmentPhase(
+  scanned: readonly ScannedItem[],
+  scanJobId: JobId,
+  lookupCache: Map<string, readonly MetadataCandidate[]>,
+  options: ExecuteScanWorkflowOptions
+): Promise<ScannedItem[]> {
+  const enriched: ScannedItem[] = [];
+  const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
+  const reportedDiagnostics = new Set<string>();
+  options.onInitMetadataStage(scanned.length);
+
+  for (const item of scanned) {
+    if (options.isCancelled()) {
+      break;
+    }
+    const startPercent =
+      scanned.length > 0 ? Math.round((enriched.length / scanned.length) * PERCENT_MAX) : 0;
+    options.onProgress({
+      jobId: scanJobId,
+      activeTasks: [{ slot: 0, itemId: item.id, fileName: item.fileName }],
+      totalItems: scanned.length,
+      completedItems: enriched.length,
+      percent: startPercent,
+      stage: 'scanning',
+      stageLabel: `Fetching metadata (${String(enriched.length)}/${String(scanned.length)})`
+    });
+
+    const updatedItem = await resolveSingleItemMetadata(
+      item,
+      options.config,
+      options.preferredLanguages,
+      lookupCache,
+      mountLookup,
+      reportedDiagnostics,
+      options.onLog
+    );
+    if (options.isCancelled()) {
+      break;
+    }
+    enriched.push(updatedItem);
+
+    const donePercent =
+      scanned.length > 0
+        ? Math.round((enriched.length / scanned.length) * PERCENT_MAX)
+        : PERCENT_MAX;
+    options.onProgress({
+      jobId: scanJobId,
+      activeTasks:
+        enriched.length < scanned.length
+          ? [{ slot: 0, itemId: item.id, fileName: item.fileName }]
+          : [],
+      totalItems: scanned.length,
+      completedItems: enriched.length,
+      percent: donePercent,
+      stage: 'scanning',
+      stageLabel: `Fetching metadata (${String(enriched.length)}/${String(scanned.length)})`
+    });
+  }
+  return enriched;
+}
+
 export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): Promise<void> {
   const scanJobId = asJobId('scan');
   const lookupCache = new Map<string, readonly MetadataCandidate[]>();
@@ -766,128 +943,13 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
       options.onLog('info', options.etaPredictor.formatBaselineSummaryLog());
     }
 
-    const scanStartedAtMs = performance.now();
-    const scanned = await enrichItemsWithAudioAnalysis(
-      rawScanned,
-      options.config.configDir,
-      async (filePath, streamOrder, durationSeconds, onProgress, itemId) => {
-        const tracker =
-          itemId !== undefined
-            ? options.createScanChildTracker(itemId)
-            : options.createChildTracker();
-        try {
-          return await analyzeAudioVolume(
-            filePath,
-            streamOrder,
-            durationSeconds,
-            onProgress,
-            tracker
-          );
-        } catch (err) {
-          if (itemId !== undefined && options.isItemSkipped(itemId)) {
-            throw err;
-          }
-          const msg = err instanceof Error ? err.message : String(err);
-          options.onLog(
-            'warn',
-            `Audio analysis skipped for "${path.basename(filePath)}" (stream #${String(streamOrder)}): ${msg}`
-          );
-          throw err;
-        }
-      },
-      (completed, total, activeTasks, overallFraction, activeFraction): void => {
-        if (options.isCancelled()) {
-          return;
-        }
-        const effectiveFraction = overallFraction ?? (total > 0 ? completed / total : 1);
-        const etaFraction = activeFraction ?? effectiveFraction;
-        const percent = Math.min(PERCENT_MAX, Math.round(effectiveFraction * PERCENT_MAX));
-        const elapsedSec = (performance.now() - scanStartedAtMs) / MS_PER_SECOND;
-        const etaEstimate = options.etaPredictor?.getEstimate();
-        const etaSeconds = options.etaPredictor
-          ? etaEstimate?.etaSeconds
-          : computeLinearFallbackEta(etaFraction, completed, total, elapsedSec);
-        options.onProgress({
-          jobId: scanJobId,
-          activeTasks,
-          totalItems: total,
-          completedItems: completed,
-          percent,
-          stage: 'scanning',
-          stageLabel: `Analyzing audio (${String(completed)}/${String(total)})`,
-          etaSeconds,
-          etaState: etaEstimate?.etaState
-        });
-      },
-      options.isCancelled,
-      (stats): void => {
-        const prunedSuffix = stats.pruned > 0 ? `, ${String(stats.pruned)} expired pruned` : '';
-        options.onLog(
-          'info',
-          `Audio scan cache: ${String(stats.cacheHits)} cached, ${String(stats.analyzed)} analyzed${prunedSuffix}.`
-        );
-      },
-      options.isItemSkipped,
-      options.etaPredictor
-    );
+    const scanned = await runScanAudioAnalysisPhase(rawScanned, scanJobId, options);
     if (options.isCancelled()) {
       options.onCancelledItems(scanned);
       return;
     }
 
-    const enriched: ScannedItem[] = [];
-    const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
-    const reportedDiagnostics = new Set<string>();
-    options.onInitMetadataStage(scanned.length);
-
-    for (const item of scanned) {
-      if (options.isCancelled()) {
-        break;
-      }
-      const startPercent =
-        scanned.length > 0 ? Math.round((enriched.length / scanned.length) * PERCENT_MAX) : 0;
-      options.onProgress({
-        jobId: scanJobId,
-        activeTasks: [{ slot: 0, itemId: item.id, fileName: item.fileName }],
-        totalItems: scanned.length,
-        completedItems: enriched.length,
-        percent: startPercent,
-        stage: 'scanning',
-        stageLabel: `Fetching metadata (${String(enriched.length)}/${String(scanned.length)})`
-      });
-
-      const updatedItem = await resolveSingleItemMetadata(
-        item,
-        options.config,
-        options.preferredLanguages,
-        lookupCache,
-        mountLookup,
-        reportedDiagnostics,
-        options.onLog
-      );
-      if (options.isCancelled()) {
-        break;
-      }
-      enriched.push(updatedItem);
-
-      const donePercent =
-        scanned.length > 0
-          ? Math.round((enriched.length / scanned.length) * PERCENT_MAX)
-          : PERCENT_MAX;
-      options.onProgress({
-        jobId: scanJobId,
-        activeTasks:
-          enriched.length < scanned.length
-            ? [{ slot: 0, itemId: item.id, fileName: item.fileName }]
-            : [],
-        totalItems: scanned.length,
-        completedItems: enriched.length,
-        percent: donePercent,
-        stage: 'scanning',
-        stageLabel: `Fetching metadata (${String(enriched.length)}/${String(scanned.length)})`
-      });
-    }
-
+    const enriched = await runScanMetadataEnrichmentPhase(scanned, scanJobId, lookupCache, options);
     if (options.isCancelled()) {
       options.onCancelledItems(enriched);
       return;

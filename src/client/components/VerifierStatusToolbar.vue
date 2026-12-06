@@ -3,7 +3,10 @@ import { computed } from 'vue';
 
 import { OUTPUT_CATEGORIES } from '../../domain/constants.ts';
 import type { OutputCategory, VerifierState } from '../../domain/types.ts';
+import { animatePanelEnter, animatePanelLeave } from '../composables/useGsapMotion.ts';
 import { formatEta } from '../utils/formatters.ts';
+import { formatOverallBarLabel } from '../utils/progressDisplay.ts';
+import OverallProgressBar from './OverallProgressBar.vue';
 import ParallelTasksList from './ParallelTasksList.vue';
 import TableResetCount from './table/TableResetCount.vue';
 
@@ -38,6 +41,17 @@ const etaLabel = computed((): string =>
     ? formatEta(props.state.progress.etaSeconds, props.state.progress.etaState)
     : ''
 );
+
+const overallBarLabel = computed((): string => {
+  const progress = props.state.progress;
+  return formatOverallBarLabel({
+    percent: progress?.percent ?? 0,
+    completed: progress?.completed ?? 0,
+    total: progress?.total ?? 0,
+    stageLabel: progress?.stageLabel,
+    fallbackStage: 'Discovering libraries...'
+  });
+});
 </script>
 
 <template>
@@ -49,8 +63,8 @@ const etaLabel = computed((): string =>
     }"
     aria-live="polite"
   >
-    <template v-if="props.state.scanning || props.state.fixing">
-      <div class="vo-progress__stack">
+    <Transition :css="false" mode="out-in" @enter="animatePanelEnter" @leave="animatePanelLeave">
+      <div v-if="props.state.scanning || props.state.fixing" key="busy" class="vo-progress__stack">
         <div class="vo-progress__row">
           <div class="vo-progress__meta vo-mono">
             <template v-if="props.state.progress && props.state.progress.total > 0">
@@ -66,33 +80,39 @@ const etaLabel = computed((): string =>
             </template>
           </div>
         </div>
-        <ParallelTasksList v-if="props.state.progress" :tasks="props.state.progress.activeTasks" />
-        <progress
-          v-if="props.state.progress && props.state.progress.total > 0"
-          class="vo-progress__bar"
-          :value="props.state.progress.percent"
-          max="100"
+        <ParallelTasksList
+          v-if="props.state.progress"
+          :tasks="props.state.progress.activeTasks"
+          :stage-label="props.state.progress.stageLabel"
         />
-        <progress v-else class="vo-progress__bar" />
+        <OverallProgressBar
+          :label="overallBarLabel"
+          :percent="props.state.progress?.percent"
+          :indeterminate="!props.state.progress || props.state.progress.total <= 0"
+        />
       </div>
-    </template>
-    <template v-else-if="props.state.lastFixResult?.errors.length">
-      <span class="vo-status-bar__error" role="alert">
-        {{ props.state.lastFixResult.errors.join('; ') }}
-      </span>
-      <button type="button" class="vo-btn" @click="emit('dismiss-error')">
-        <span aria-hidden="true">✖️</span> Dismiss
-      </button>
-    </template>
-    <template v-else>
-      <span class="vo-status-bar__idle vo-mono">
-        <template v-if="props.state.summary">
-          Ready · {{ props.state.summary.issueCount }} non-compliant folder(s) across
-          {{ props.state.summary.librariesScanned }} libraries
-        </template>
-        <template v-else>Ready · Click Scan Libraries to verify Plex naming compliance</template>
-      </span>
-    </template>
+      <div
+        v-else-if="props.state.lastFixResult?.errors.length"
+        key="error"
+        class="vo-progress__row"
+      >
+        <span class="vo-status-bar__error" role="alert">
+          {{ props.state.lastFixResult.errors.join('; ') }}
+        </span>
+        <button type="button" class="vo-btn" @click="emit('dismiss-error')">
+          <span aria-hidden="true">✖️</span> Dismiss
+        </button>
+      </div>
+      <div v-else key="idle" class="vo-progress__row">
+        <span class="vo-status-bar__idle vo-mono">
+          <template v-if="props.state.summary">
+            Ready · {{ props.state.summary.issueCount }} non-compliant folder(s) across
+            {{ props.state.summary.librariesScanned }} libraries
+          </template>
+          <template v-else>Ready · Click Scan Libraries to verify Plex naming compliance</template>
+        </span>
+      </div>
+    </Transition>
   </section>
 
   <div class="vo-verifier__toolbar vo-panel">

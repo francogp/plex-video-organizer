@@ -42,13 +42,14 @@ export interface LibraryRootEntry {
 const EXTRA_SUFFIX_REGEX =
   /-(trailer|behindthescenes|deleted|featurette|interview|scene|short|other)\.[^.]+$/iu;
 
-function normalizeTitleForCollision(rawTitle: string): string {
+export function normalizeTitleForCollision(rawTitle: string): string {
   return rawTitle
     .normalize('NFKD')
     .replaceAll(/[\u0300-\u036f]/gu, '')
     .replaceAll(/\{[^}]*\}/gu, ' ')
     .replaceAll(/\[[^\]]*\]/gu, ' ')
     .replaceAll(/\(\d{4}\)/gu, ' ')
+    .replaceAll('&', ' and ')
     .toLowerCase()
     .replaceAll(/[^a-z0-9]+/gu, ' ')
     .trim();

@@ -149,16 +149,26 @@ export function useTableVirtualizer(options: UseTableVirtualizerOptions): TableV
     }
   }
 
-  const startIndex = computed((): number => {
-    void heightRevision.value;
+  function isTreeReadyForRead(): boolean {
+    if (heightRevision.value < 0) {
+      return false;
+    }
     syncTreeSize();
+    return true;
+  }
+
+  const startIndex = computed((): number => {
+    if (!isTreeReadyForRead()) {
+      return 0;
+    }
     const first = fenwick.findIndexForOffset(scrollTop.value);
     return Math.max(0, first - overscan);
   });
 
   const endIndex = computed((): number => {
-    void heightRevision.value;
-    syncTreeSize();
+    if (!isTreeReadyForRead()) {
+      return 0;
+    }
     const count = options.rowCount.value;
     if (count === 0) {
       return 0;
@@ -169,20 +179,23 @@ export function useTableVirtualizer(options: UseTableVirtualizerOptions): TableV
   });
 
   const topSpacerPx = computed(() => {
-    void heightRevision.value;
-    syncTreeSize();
+    if (!isTreeReadyForRead()) {
+      return 0;
+    }
     return fenwick.prefixSum(startIndex.value);
   });
 
   const totalHeightPx = computed(() => {
-    void heightRevision.value;
-    syncTreeSize();
+    if (!isTreeReadyForRead()) {
+      return 0;
+    }
     return fenwick.totalHeight;
   });
 
   const bottomSpacerPx = computed((): number => {
-    void heightRevision.value;
-    syncTreeSize();
+    if (!isTreeReadyForRead()) {
+      return 0;
+    }
     const renderedBottom = fenwick.prefixSum(endIndex.value);
     return Math.max(0, fenwick.totalHeight - renderedBottom);
   });

@@ -206,17 +206,12 @@ async function handleQueueItemRoutes(
   return false;
 }
 
-async function handleWorkflowAndVerifierRoutes(
+async function handleJobControlRoutes(
   runner: JobRunner,
-  method: string,
   pathname: string,
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<boolean> {
-  if (method !== 'POST') {
-    return false;
-  }
-
   if (pathname === '/api/metadata/search') {
     const clientId = requireClientId(req);
     const body = await readJsonBody<{
@@ -281,6 +276,15 @@ async function handleWorkflowAndVerifierRoutes(
     return true;
   }
 
+  return false;
+}
+
+async function handleSettingsAndVerifierRoutes(
+  runner: JobRunner,
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<boolean> {
   if (pathname === '/api/logs/clear') {
     const state = runner.clearLogs();
     sendJson(res, HTTP_OK, state);
@@ -343,7 +347,29 @@ async function handleWorkflowAndVerifierRoutes(
   return false;
 }
 
-function handleRouteError(runner: JobRunner, res: ServerResponse, err: unknown): void {
+async function handleWorkflowAndVerifierRoutes(
+  runner: JobRunner,
+  method: string,
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<boolean> {
+  if (method !== 'POST') {
+    return false;
+  }
+  if (await handleJobControlRoutes(runner, pathname, req, res)) {
+    return true;
+  }
+  return handleSettingsAndVerifierRoutes(runner, pathname, req, res);
+}
+
+function handleRouteError(
+  runner: JobRunner,
+  res: ServerResponse,
+  err: unknown,
+  method: string,
+  pathname: string
+): void {
   if (err instanceof ServerInitializingError) {
     sendJson(res, HTTP_CONFLICT, {
       error: 'SERVER_INITIALIZING',
@@ -374,6 +400,9 @@ function handleRouteError(runner: JobRunner, res: ServerResponse, err: unknown):
     message.includes('X-Client-Id') || message.includes('Unresolved conflict')
       ? HTTP_BAD_REQUEST
       : HTTP_INTERNAL_ERROR;
+  if (status === HTTP_INTERNAL_ERROR) {
+    runner.logServerEvent('error', `HTTP 500 on ${method} ${pathname}: ${message}`);
+  }
   sendJson(res, status, { error: message });
 }
 
@@ -482,7 +511,7 @@ export function createRequestHandler(runner: JobRunner, distDir: string) {
 
       await serveStaticDist(distDir, pathname, res);
     } catch (err) {
-      handleRouteError(runner, res, err);
+      handleRouteError(runner, res, err, method, pathname);
     }
   };
 }

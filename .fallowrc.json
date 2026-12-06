@@ -1,10 +1,10 @@
 {
   "$schema": "https://fallow.tools/schema/config.json",
-  "entry": ["src/index.ts", "src/client/main.ts"],
+  "entry": ["src/client/main.ts"],
   "ignorePatterns": ["tests/**", ".agents/**", ".auditor/**"],
   "duplicates": {
-    "nearMiss": false,
-    "mode": "mild"
+    "mode": "mild",
+    "near": false
   },
   "health": {
     "maxCrap": 0,

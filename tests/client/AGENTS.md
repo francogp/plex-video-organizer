@@ -20,6 +20,7 @@ QA Engineering Agents.
 - [organizerStore.test.ts](organizerStore.test.ts): Pinia store action and SSE event tests.
 - [StatusPanels.test.ts](StatusPanels.test.ts): AppHeader, OrganizerStatusBar, ParallelTasksList, and ServerLogsPanel tests.
 - [Modals.test.ts](Modals.test.ts): Modal components, `App.vue`, and `useGsapMotion` tests.
+- [useOrganizerWorkflow.test.ts](useOrganizerWorkflow.test.ts): Unit tests for `useOrganizerWorkflow` modal, bulk-action, subtitle picker, and verifier conflict workflows.
 
 ## Work Guidance
 

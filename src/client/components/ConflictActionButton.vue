@@ -19,9 +19,7 @@ withDefaults(
   }
 );
 
-const emit = defineEmits<{
-  (e: 'click'): void;
-}>();
+const emit = defineEmits<(e: 'click') => void>();
 </script>
 
 <template>

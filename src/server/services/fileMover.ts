@@ -323,7 +323,8 @@ async function moveFileToBackup(
   backupRootDir: string,
   relativePath: string,
   nowMs: number,
-  dedupIndex: BackupDedupIndex
+  dedupIndex: BackupDedupIndex,
+  onCopyProgress?: (percent: number) => void
 ): Promise<void> {
   const sourceStat = await fs.stat(sourcePath);
   const nowSeconds = nowMs / MS_PER_SECOND;
@@ -354,8 +355,15 @@ async function moveFileToBackup(
     if (code !== 'EXDEV') {
       throw err;
     }
-    await fs.copyFile(sourcePath, targetPath);
-    await fs.rm(sourcePath, { force: true });
+    const stagingPath = `${targetPath}.part.tmp`;
+    try {
+      await copyFileWithProgress(sourcePath, stagingPath, sourceStat.size, onCopyProgress);
+      await fs.rename(stagingPath, targetPath);
+      await fs.rm(sourcePath, { force: true });
+    } catch (copyErr) {
+      await fs.rm(stagingPath, { force: true });
+      throw copyErr;
+    }
   }
 
   await fs.utimes(targetPath, nowSeconds, nowSeconds);
@@ -393,9 +401,10 @@ export async function purgeExpiredBackups(
       }
       continue;
     }
+    const isOrphanBackupPart = entry.name.endsWith('.part.tmp');
     if (
       !entry.isFile() ||
-      isHiddenOrTempEntryName(entry.name) ||
+      (!isOrphanBackupPart && isHiddenOrTempEntryName(entry.name)) ||
       hasIgnoredAncestorSegment(resolvedBackupDir, entry.parentPath)
     ) {
       continue;
@@ -433,7 +442,8 @@ export async function backupAndCleanupAfterJob(
   movedItems: readonly ScannedItem[],
   inputDir: string,
   backupDir: string,
-  onProgress?: (completed: number, total: number, fileName: string) => void
+  onProgress?: (completed: number, total: number, fileName: string) => void,
+  onCopyProgress?: (fileName: string, percent: number) => void
 ): Promise<void> {
   const resolvedInputDir = path.resolve(inputDir);
   const resolvedBackupDir = path.resolve(backupDir);
@@ -449,7 +459,10 @@ export async function backupAndCleanupAfterJob(
       resolvedBackupDir,
       item.relativePath,
       nowMs,
-      dedupIndex
+      dedupIndex,
+      (percent) => {
+        onCopyProgress?.(item.fileName, percent);
+      }
     );
     candidateDirs.add(path.dirname(item.sourcePath));
 

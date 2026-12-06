@@ -22,7 +22,8 @@ export const JOB_PHASES = [
 /** Server startup initialization readiness states. */
 export const SERVER_INIT_STATUSES = ['initializing', 'ready'] as const;
 export const CONNECTION_STATUSES = ['connecting', 'ready'] as const;
-export const JOB_RETRY_ATTEMPTS = [1, 2] as const;
+export const JOB_RETRY_ATTEMPTS = [1, 2, 3] as const;
+export const MAX_JOB_RETRY_ATTEMPTS = JOB_RETRY_ATTEMPTS.length;
 
 /** Pre-flight conflict resolution decisions. */
 export const CONFLICT_DECISIONS = ['overwrite', 'ignore'] as const;

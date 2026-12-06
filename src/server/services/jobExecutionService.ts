@@ -4,7 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { runSlotWorkerPool } from '../../domain/concurrency.ts';
-import { PROCESS_JOB_CONCURRENCY } from '../../domain/constants.ts';
+import {
+  JOB_RETRY_ATTEMPTS,
+  MAX_JOB_RETRY_ATTEMPTS,
+  PROCESS_JOB_CONCURRENCY
+} from '../../domain/constants.ts';
 import {
   buildEtaAttemptTaskId,
   buildEtaStepId,
@@ -75,6 +79,9 @@ export interface ExecuteMoveJobOptions {
   readonly existingCollisionByItemId: Readonly<Partial<Record<ItemId, string>>>;
   readonly isCancelled: () => boolean;
   readonly isDraining?: () => boolean;
+  readonly initialAttemptsByItemId?: Readonly<Partial<Record<ItemId, number>>>;
+  readonly onItemAttemptStart?: (itemId: ItemId, attempt: JobRetryAttempt) => void;
+  readonly onItemAttemptEnd?: (itemId: ItemId) => void;
   readonly createChildTracker: () => (child: ChildProcess | null) => void;
   readonly etaPredictor?: EtaPredictor;
   readonly onLog: (level: LogLevel, message: string) => void;
@@ -550,7 +557,7 @@ async function processSingleJobItem(options: {
     await probeMedia(tempMkvPath);
 
     onProgress(
-      { slot, itemId: resolvedItem.id, fileName: `${destFileName} · Moving`, percent: 0 },
+      { slot, itemId: resolvedItem.id, fileName: `${destFileName} · Moving` },
       VERIFY_STAGE_FRACTION,
       'moving',
       'Moving'
@@ -606,6 +613,9 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
     existingCollisionByItemId,
     isCancelled,
     isDraining,
+    initialAttemptsByItemId,
+    onItemAttemptStart,
+    onItemAttemptEnd,
     createChildTracker,
     etaPredictor,
     onLog,
@@ -626,6 +636,18 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       onLog('info', etaPredictor.formatBaselineSummaryLog());
     }
 
+    const initialEta = etaPredictor?.getEstimate();
+    onProgress({
+      jobId,
+      activeTasks: [{ slot: 0, fileName: 'Purging expired backups...' }],
+      totalItems: toProcess.length,
+      completedItems: 0,
+      percent: 0,
+      stage: 'cleanup',
+      stageLabel: 'Purging expired backups',
+      etaSeconds: initialEta?.etaSeconds,
+      etaState: initialEta?.etaState
+    });
     const purged = await purgeExpiredBackups(config.backupDir);
     if (purged.removedFiles > 0) {
       onLog(
@@ -649,7 +671,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       fallbackStage: ProcessItemStage,
       fallbackLabel: string
     ): { readonly stage: ProcessItemStage; readonly stageLabel: string } => {
-      for (const candidate of ['remuxing', 'verifying', 'moving'] as const) {
+      for (const candidate of ['remuxing', 'verifying', 'moving', 'cleanup'] as const) {
         const activeSlot = slotStates.find(
           (state) => state.tasks.length > 0 && state.stage === candidate
         );
@@ -702,10 +724,40 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       });
     };
 
-    const enqueueItemFinalization = (completedItem: ScannedItem): Promise<void> => {
+    const emitSlotCleanupStage = (
+      slot: number,
+      targetItem: ScannedItem,
+      suffix: string,
+      stageLabel: string,
+      percent?: number
+    ): void => {
+      slotStates[slot] = {
+        tasks: [
+          {
+            slot,
+            itemId: targetItem.id,
+            fileName: `${targetItem.fileName} · ${suffix}`,
+            ...(percent === undefined ? {} : { percent })
+          }
+        ],
+        stage: 'cleanup',
+        stageLabel
+      };
+      emitJobProgress('cleanup', stageLabel);
+    };
+
+    const enqueueItemFinalization = (completedItem: ScannedItem, slot: number): Promise<void> => {
       const next = finalizeChain.then(async () => {
-        emitJobProgress('cleanup', 'Cleaning up', [{ slot: 0, fileName: completedItem.fileName }]);
-        await backupAndCleanupAfterJob([completedItem], config.inputDir, config.backupDir);
+        emitSlotCleanupStage(slot, completedItem, 'Backing up & cleaning up', 'Cleaning up');
+        await backupAndCleanupAfterJob(
+          [completedItem],
+          config.inputDir,
+          config.backupDir,
+          undefined,
+          (_fileName, copyPercent) => {
+            emitSlotCleanupStage(slot, completedItem, 'Backing up', 'Backing up', copyPercent);
+          }
+        );
         movedItems.push(completedItem);
         await onFinalizeMovedItems([completedItem]);
       });
@@ -716,16 +768,42 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
     };
 
     const attemptErrors: JobItemError[] = [];
-    const retryItems: ScannedItem[] = [];
+    const attemptsByItemId = new Map<ItemId, number>();
+    if (initialAttemptsByItemId) {
+      for (const item of toProcess) {
+        const prev = initialAttemptsByItemId[item.id];
+        if (typeof prev === 'number' && prev > 0) {
+          attemptsByItemId.set(item.id, prev);
+        }
+      }
+    }
     const itemIndexById = new Map<ItemId, number>(toProcess.map((it, index) => [it.id, index]));
+    let currentWave: ScannedItem[] = [...toProcess];
+    let nextWave: ScannedItem[] = [];
 
-    const runItemAttempt = async (
-      item: ScannedItem,
-      idx: number,
-      slot: number,
-      attempt: JobRetryAttempt
-    ): Promise<void> => {
+    const runItemAttempt = async (item: ScannedItem, idx: number, slot: number): Promise<void> => {
+      if (isCancelled() || isDraining?.()) {
+        return;
+      }
+      const prevAttempts = attemptsByItemId.get(item.id) ?? 0;
+      const attempt = JOB_RETRY_ATTEMPTS[prevAttempts];
+      if (attempt === undefined) {
+        etaPredictor?.markItemSkipped(item.id);
+        itemFractions[idx] = 1;
+        return;
+      }
+
+      attemptsByItemId.set(item.id, attempt);
+      onItemAttemptStart?.(item.id, attempt);
+      if (attempt > 1) {
+        onLog(
+          'info',
+          `[Attempt ${String(attempt)}/${String(MAX_JOB_RETRY_ATTEMPTS)}] Retrying ${item.fileName}...`
+        );
+      }
+
       const attemptFinalizeTaskId = buildEtaAttemptTaskId('finalize', item.id, attempt);
+      let movedToOutput = false;
       try {
         const destPath = projectedByItemId[item.id];
         if (!destPath) {
@@ -752,12 +830,15 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
             emitJobProgress(stage, stageLabel);
           }
         });
-        slotStates[slot] = { tasks: [] };
         if (!completedItem) {
+          slotStates[slot] = { tasks: [] };
           etaPredictor?.markItemSkipped(item.id);
           return;
         }
-        await enqueueItemFinalization(completedItem);
+        movedToOutput = true;
+        emitSlotCleanupStage(slot, completedItem, 'Waiting for backup/cleanup', 'Cleaning up');
+        await enqueueItemFinalization(completedItem, slot);
+        slotStates[slot] = { tasks: [] };
         etaPredictor?.completeTask(attemptFinalizeTaskId);
         etaPredictor?.markItemCompleted(item.id);
         itemFractions[idx] = 1;
@@ -781,34 +862,42 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
           message,
           timestamp: Temporal.Now.instant().toString()
         });
-        if (attempt === 1) {
+        if (movedToOutput) {
+          etaPredictor?.markItemCompleted(item.id);
+          itemFractions[idx] = 1;
+          onLog('error', `Backup/cleanup failed after moving ${item.fileName}: ${message}`);
+          return;
+        }
+        if (attempt < MAX_JOB_RETRY_ATTEMPTS) {
           etaPredictor?.resetItemForRetry(item.id);
-          retryItems.push(item);
+          nextWave.push(item);
           itemFractions[idx] = 0;
-          onLog('error', `[Attempt 1/2] ${item.fileName} failed: ${message} — deferred for retry.`);
+          onLog(
+            'error',
+            `[Attempt ${String(attempt)}/${String(MAX_JOB_RETRY_ATTEMPTS)}] ${item.fileName} failed: ${message} — deferred for retry (${String(attempt + 1)}/${String(MAX_JOB_RETRY_ATTEMPTS)}).`
+          );
         } else {
           etaPredictor?.markItemSkipped(item.id);
           itemFractions[idx] = 1;
-          onLog('error', `[Attempt 2/2] ${item.fileName} failed: ${message}`);
+          onLog(
+            'error',
+            `[Attempt ${String(attempt)}/${String(MAX_JOB_RETRY_ATTEMPTS)}] ${item.fileName} failed permanently: ${message} — max retries (${String(MAX_JOB_RETRY_ATTEMPTS)}) exhausted.`
+          );
         }
+      } finally {
+        onItemAttemptEnd?.(item.id);
       }
     };
 
-    await runSlotWorkerPool(
-      toProcess,
-      workerCount,
-      (item, idx, slot) => runItemAttempt(item, idx, slot, 1),
-      (): boolean => isCancelled() || Boolean(isDraining?.())
-    );
-
-    if (!isCancelled() && !isDraining?.() && retryItems.length > 0) {
-      onLog('info', `Retrying ${String(retryItems.length)} failed item(s) (attempt 2/2)...`);
+    while (currentWave.length > 0 && !isCancelled() && !isDraining?.()) {
+      nextWave = [];
       await runSlotWorkerPool(
-        retryItems,
+        currentWave,
         workerCount,
-        (item, _idx, slot) => runItemAttempt(item, itemIndexById.get(item.id) ?? 0, slot, 2),
+        (item, _idx, slot) => runItemAttempt(item, itemIndexById.get(item.id) ?? 0, slot),
         (): boolean => isCancelled() || Boolean(isDraining?.())
       );
+      currentWave = nextWave;
     }
 
     await finalizeChain;

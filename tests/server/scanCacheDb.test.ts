@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Database } from 'node:sqlite';
 
 import { describe, expect, it } from 'vite-plus/test';
 
@@ -8,6 +9,7 @@ import { SCAN_CACHE_RETENTION_MS } from '../../src/domain/constants.ts';
 import {
   asIso639_2Code,
   asItemId,
+  asJobId,
   type AudioTrackAnalysis,
   type MediaProbeSummary
 } from '../../src/domain/types.ts';
@@ -178,8 +180,8 @@ describe('scanCacheDb (node:sqlite)', () => {
   it('auto-migrates legacy queue.json, metadata-cache.json, and scan-cache.sqlite and supports queue/metadata CRUD', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-appdb-mig-'));
     try {
-      const { DatabaseSync } = await import('node:sqlite');
-      const prevSqlite = new DatabaseSync(path.join(tmpDir, 'scan-cache.sqlite'));
+      const { Database } = await import('node:sqlite');
+      const prevSqlite = new Database(path.join(tmpDir, 'scan-cache.sqlite'));
       prevSqlite.exec(`
         CREATE TABLE probe_cache (
           cache_key TEXT PRIMARY KEY,
@@ -298,8 +300,8 @@ describe('scanCacheDb (node:sqlite)', () => {
       ]);
       db.close();
 
-      const { DatabaseSync } = await import('node:sqlite');
-      const raw = new DatabaseSync(dbPath);
+      const { Database } = await import('node:sqlite');
+      const raw = new Database(dbPath);
       raw
         .prepare(
           'INSERT INTO eta_samples (host_key, work_type, profile, throughput, work_units, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -316,6 +318,61 @@ describe('scanCacheDb (node:sqlite)', () => {
         reopened.close();
       }
     } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists, reads, validates, and clears active_run state in system_config', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-active-run-'));
+    const db = await openScanCacheDb(tmpDir);
+    try {
+      expect(db.getActiveRun()).toBeNull();
+      db.saveActiveRun({
+        kind: 'job',
+        jobId: asJobId('abc12345'),
+        totalItems: 3,
+        startedAt: '2026-12-03T01:00:00Z',
+        itemAttempts: {
+          [asItemId('item-1')]: 2
+        }
+      });
+      expect(db.getActiveRun()).toEqual({
+        kind: 'job',
+        jobId: asJobId('abc12345'),
+        totalItems: 3,
+        startedAt: '2026-12-03T01:00:00Z',
+        itemAttempts: {
+          [asItemId('item-1')]: 2
+        }
+      });
+
+      const rawDb = new Database(path.join(tmpDir, 'plex-video-organizer.sqlite'));
+      try {
+        rawDb
+          .prepare("INSERT OR REPLACE INTO system_config (key, value) VALUES ('active_run', ?)")
+          .run(
+            JSON.stringify({
+              kind: 'job',
+              jobId: 'abc12345',
+              totalItems: 3,
+              startedAt: '2026-12-03T01:00:00Z',
+              itemAttempts: { 'item-1': 2, '': 1 }
+            })
+          );
+        expect(db.getActiveRun()?.itemAttempts).toEqual({ [asItemId('item-1')]: 2 });
+
+        rawDb
+          .prepare("INSERT OR REPLACE INTO system_config (key, value) VALUES ('active_run', ?)")
+          .run('{corrupt-json');
+      } finally {
+        rawDb.close();
+      }
+      expect(db.getActiveRun()).toBeNull();
+
+      db.clearActiveRun();
+      expect(db.getActiveRun()).toBeNull();
+    } finally {
+      db.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

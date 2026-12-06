@@ -46,6 +46,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
+      - name: Resolve latest mwader/static-ffmpeg digest
+        id: ffmpeg
+        run: |
+          DIGEST=$(curl -fsSL "https://hub.docker.com/v2/repositories/mwader/static-ffmpeg/tags/latest" | jq -r '.digest')
+          if [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ]; then
+            echo "Failed to resolve mwader/static-ffmpeg:latest digest" >&2
+            exit 1
+          fi
+          echo "image=mwader/static-ffmpeg@${DIGEST}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push runtime image
         uses: docker/build-push-action@v7
         with:
@@ -54,6 +64,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           pull: true
           push: true
+          build-args: |
+            FFMPEG_IMAGE=${{ steps.ffmpeg.outputs.image }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=runtime

@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.15.14-build.20261127-105052',
+  auditorVersion: '10.20.2-build.20261205-234144',
   paths: {
     enabled: true,
     srcRoots: ['src'],
@@ -86,7 +86,7 @@ export default defineAuditConfig({
   },
   fallow: {
     enabled: true,
-    entry: ['src/index.ts', 'src/client/main.ts'],
+    entry: ['src/client/main.ts'],
     ignoreDependencies: ['@vue/test-utils'],
     ignoreExports: [
       {
@@ -315,7 +315,17 @@ export default defineAuditConfig({
     enabled: true,
     language: 'en',
     chatLanguage: 'es',
-    skillsRoots: ['.agents/skills']
+    skillsRoots: ['.agents/skills'],
+    agentsSizeBudget: {
+      safeBytes: 18000,
+      maxBytes: 24000,
+      readFileMaxBytes: 46080,
+      recommendedMaxLines: 150,
+      readFileMaxLines: 800,
+      maxEstimatedTokens: 5000,
+      modularizationSectionBytes: 6000,
+      modularizationLongLineBytes: 1000
+    }
   },
   dox: {
     enabled: true,
@@ -381,5 +391,9 @@ export default defineAuditConfig({
       expectedMajor: 0,
       allowMajorUpgrade: false
     }
+  },
+  docker: {
+    enabled: true,
+    requireComposeHealthchecks: true
   }
 });
