@@ -26,7 +26,7 @@ FROM alpine:3.24 AS runtime
 
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
   apk update \
-  && apk add ca-certificates libstdc++ libgcc \
+  && apk add ca-certificates libatomic libstdc++ libgcc \
   && addgroup -g 1000 node \
   && adduser -u 1000 -G node -s /bin/sh -D node
 

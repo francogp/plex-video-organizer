@@ -111,4 +111,15 @@ describe('Dockerfile runtime dependencies', () => {
     const missing = [...requiredPackages].filter((pkg) => !copiedPackages.has(pkg));
     expect(missing).toEqual([]);
   });
+
+  it('installs all shared libraries required by the Node binary on bare alpine runtime', async () => {
+    const dockerfile = await fs.readFile(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
+    const runtimeStageMatch = dockerfile.split(/FROM\s+alpine:\S+\s+AS\s+runtime/i)[1];
+    if (!runtimeStageMatch) {
+      return;
+    }
+    expect(runtimeStageMatch).toMatch(/\bapk\s+add\b[\s\S]*\blibatomic\b/);
+    expect(runtimeStageMatch).toMatch(/\bapk\s+add\b[\s\S]*\blibstdc\+\+/);
+    expect(runtimeStageMatch).toMatch(/\bapk\s+add\b[\s\S]*\blibgcc\b/);
+  });
 });
