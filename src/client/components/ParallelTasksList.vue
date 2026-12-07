@@ -79,9 +79,7 @@ watch(
     const orderChanged = prevTaskOrderKey !== '' && nextOrderKey !== prevTaskOrderKey;
     prevTaskOrderKey = nextOrderKey;
     const el = orderChanged ? resolveListElement() : null;
-    const flipState = el
-      ? captureFlipState(Array.from(el.querySelectorAll('.vo-progress__file')))
-      : null;
+    const flipState = el ? captureFlipState('.vo-progress__file', el) : null;
     const activeIds = new Set(tasks.map((t) => t.itemId).filter((id): id is ItemId => Boolean(id)));
     if (skippingIds.value.size > 0) {
       const next = new Set<ItemId>();

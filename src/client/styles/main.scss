@@ -141,6 +141,12 @@ body {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .vo-btn {
+    transition: none;
+  }
+}
+
 .vo-btn--primary {
   background: var(--vo-accent-gradient);
   color: var(--vo-accent-contrast);
@@ -369,6 +375,30 @@ body {
   background-color: var(--vo-backdrop);
   inset: 0;
   place-items: center;
+}
+
+.vo-native-dialog {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: var(--vo-text);
+
+  &:not([open]) {
+    display: none;
+  }
+
+  &:modal {
+    overscroll-behavior: contain;
+  }
+
+  &::backdrop {
+    background: transparent;
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 }
 
 .vo-modal-card {

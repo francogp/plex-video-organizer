@@ -248,6 +248,74 @@ describe('StatusPanels', () => {
     expect(wrapper.findAll('.vo-logs__item')).toHaveLength(2);
   });
 
+  it('ServerLogsPanel starts scrolled to the last log entry on initial load and when transitioning from empty', async () => {
+    globalThis.localStorage.removeItem('vo_logs_auto_scroll_v1');
+    const logs = ref([
+      {
+        timestamp: '2026-11-14T12:00:00.000Z',
+        level: 'info' as const,
+        message: 'Oldest entry'
+      },
+      {
+        timestamp: '2026-11-14T12:00:01.000Z',
+        level: 'info' as const,
+        message: 'Newest entry'
+      }
+    ]);
+
+    const scrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        return 640;
+      }
+    });
+
+    try {
+      const Host = defineComponent({
+        setup: () => () => h(ServerLogsPanel, { logs: logs.value })
+      });
+      const mountedWithLogs = mount(Host);
+      await nextTick();
+      const mountedList = mountedWithLogs.find('.vo-logs__list').element as HTMLElement;
+      expect(mountedList.scrollTop).toBe(640);
+      mountedWithLogs.unmount();
+
+      // Simulate initial page load: mounts empty, then /api/state populates logs via <Transition mode="out-in">
+      const emptyFirstLogs = ref<typeof logs.value>([]);
+      const EmptyFirstHost = defineComponent({
+        setup: () => () => h(ServerLogsPanel, { logs: emptyFirstLogs.value })
+      });
+      const transitionWrapper = mount(EmptyFirstHost);
+      await nextTick();
+      expect(transitionWrapper.find('.vo-logs__empty').exists()).toBe(true);
+
+      emptyFirstLogs.value = logs.value;
+      await nextTick();
+      const { default: gsap } = await import('gsap');
+      gsap.globalTimeline.progress(1);
+      await nextTick();
+
+      const { vi } = await import('vite-plus/test');
+      await vi.waitFor(
+        () => {
+          gsap.globalTimeline.progress(1);
+          const listEl = transitionWrapper.find('.vo-logs__list');
+          expect(listEl.exists()).toBe(true);
+          expect((listEl.element as HTMLElement).scrollTop).toBe(640);
+        },
+        { timeout: 2000 }
+      );
+      transitionWrapper.unmount();
+    } finally {
+      if (scrollHeightDesc) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDesc);
+      } else {
+        delete (HTMLElement.prototype as { scrollHeight?: unknown }).scrollHeight;
+      }
+    }
+  });
+
   it('ServerLogsPanel reuses existing DOM nodes when SSE state sends cloned log objects', async () => {
     const initialLogs = Array.from({ length: 40 }, (_, idx) => ({
       timestamp: `2026-11-21T16:00:${String(idx).padStart(2, '0')}.000Z`,
@@ -348,6 +416,19 @@ describe('StatusPanels', () => {
     expect(wrapper.emitted('set-audio-preferred-languages')?.[2]).toEqual([
       ['eng', 'spa', 'zho', 'jpn', 'und', 'kor']
     ]);
+
+    // Re-open menu and verify Escape dismisses it cleanly, then toggle closed via + Add button
+    await addBtn.trigger('click');
+    expect(addBtn.attributes('aria-expanded')).toBe('true');
+    const reopenedSearch = audioBar.find('input[type="search"]');
+    expect(reopenedSearch.exists()).toBe(true);
+    await reopenedSearch.trigger('keydown.escape');
+    expect(addBtn.attributes('aria-expanded')).toBe('false');
+
+    await addBtn.trigger('click');
+    expect(addBtn.attributes('aria-expanded')).toBe('true');
+    await addBtn.trigger('click');
+    expect(addBtn.attributes('aria-expanded')).toBe('false');
   });
 
   it('AppHeader enforces cross-tab mutual exclusion on Scan Input and Verifier buttons', () => {
@@ -556,5 +637,46 @@ describe('StatusPanels', () => {
     });
     expect(indetBar.find('.vo-progress__bar-tag').text()).toBe('Overall · Discovering media files');
     expect(indetBar.find('progress').attributes('value')).toBeUndefined();
+  });
+
+  it('AppHeader exposes roving tabindex, aria-controls, mounts aria-expanded, and ArrowRight tab navigation', async () => {
+    const wrapper = mount(AppHeader, {
+      props: {
+        appSemver: '1.2.0',
+        phase: 'READY',
+        clientId: 'c1:t1',
+        activeTab: 'organizer',
+        queueCount: 1,
+        verifierCount: 2,
+        theme: 'dark',
+        isInitializing: false,
+        isLockedByOther: false,
+        isBusy: false,
+        canProcessQueue: true,
+        hasUnresolvedConflicts: false,
+        includedQueueCount: 1,
+        verifierScanning: false,
+        verifierFixing: false,
+        selectedVerifierCount: 0,
+        recalculateVerifierTags: false,
+        mountPaths: null,
+        preferredLanguages: ['eng', 'spa', 'native'],
+        audioPreferredLanguages: ['eng', 'spa', 'zho', 'jpn', 'und']
+      }
+    });
+
+    const orgTab = wrapper.find('#organizer-tab');
+    const verTab = wrapper.find('#verifier-tab');
+    expect(orgTab.attributes('tabindex')).toBe('0');
+    expect(orgTab.attributes('aria-controls')).toBe('organizer-panel');
+    expect(verTab.attributes('tabindex')).toBe('-1');
+    expect(verTab.attributes('aria-controls')).toBe('verifier-panel');
+
+    const mountsBtn = wrapper.find('button[aria-controls="header-mounts-drawer"]');
+    expect(mountsBtn.exists()).toBe(true);
+    expect(mountsBtn.attributes('aria-expanded')).toBe('false');
+
+    await orgTab.trigger('keydown', { key: 'ArrowRight' });
+    expect(wrapper.emitted('update:activeTab')?.[0]).toEqual(['verifier']);
   });
 });

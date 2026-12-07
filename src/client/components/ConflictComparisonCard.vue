@@ -322,6 +322,12 @@ const sides = computed<readonly ComparisonSideView[]>(() => {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .vo-decision-btn {
+    transition: none;
+  }
+}
+
 .vo-decision-btn--overwrite.is-active {
   background-color: color-mix(in oklch, var(--vo-warning) 18%, var(--vo-surface));
   color: var(--vo-warning);

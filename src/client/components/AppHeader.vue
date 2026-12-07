@@ -132,6 +132,33 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
     ? { icon: 'spinner', label: 'Scanning Libraries...' }
     : { icon: 'search', label: 'Scan Libraries' }
 );
+
+function onTabKeydown(evt: KeyboardEvent): void {
+  let nextTab: WorkspaceTab | undefined;
+  switch (evt.key) {
+    case 'ArrowRight':
+    case 'ArrowLeft':
+      nextTab = props.activeTab === 'organizer' ? 'verifier' : 'organizer';
+      break;
+    case 'Home':
+      nextTab = 'organizer';
+      break;
+    case 'End':
+      nextTab = 'verifier';
+      break;
+    default:
+      return;
+  }
+  evt.preventDefault();
+  if (nextTab !== props.activeTab) {
+    emit('update:activeTab', nextTab);
+  }
+  const targetId = nextTab === 'organizer' ? 'organizer-tab' : 'verifier-tab';
+  void nextTick().then((): void => {
+    const el = tabsRef.value?.querySelector<HTMLButtonElement>(`#${targetId}`);
+    el?.focus();
+  });
+}
 </script>
 
 <template>
@@ -167,12 +194,16 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
       </div>
       <nav ref="tabsRef" class="vo-tabs" role="tablist" aria-label="Workspace mode">
         <button
+          id="organizer-tab"
           type="button"
           role="tab"
           class="vo-tab"
+          aria-controls="organizer-panel"
+          :tabindex="props.activeTab === 'organizer' ? 0 : -1"
           :aria-selected="props.activeTab === 'organizer'"
           :data-active="props.activeTab === 'organizer'"
           @click="emit('update:activeTab', 'organizer')"
+          @keydown="onTabKeydown"
         >
           <span
             v-if="props.activeTab === 'organizer'"
@@ -186,12 +217,16 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
           </span>
         </button>
         <button
+          id="verifier-tab"
           type="button"
           role="tab"
           class="vo-tab"
+          aria-controls="verifier-panel"
+          :tabindex="props.activeTab === 'verifier' ? 0 : -1"
           :aria-selected="props.activeTab === 'verifier'"
           :data-active="props.activeTab === 'verifier'"
           @click="emit('update:activeTab', 'verifier')"
+          @keydown="onTabKeydown"
         >
           <span
             v-if="props.activeTab === 'verifier'"
@@ -210,7 +245,13 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
       </nav>
     </div>
     <div class="vo-header-actions">
-      <button type="button" class="vo-btn" @click="mountsExpanded = !mountsExpanded">
+      <button
+        type="button"
+        class="vo-btn"
+        :aria-expanded="mountsVisible"
+        aria-controls="header-mounts-drawer"
+        @click="mountsExpanded = !mountsExpanded"
+      >
         <UiIcon :name="mountsToggle.icon" />
         {{ mountsToggle.label }}
       </button>
@@ -287,7 +328,11 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
   </header>
 
   <Transition :css="false" @enter="animatePanelEnter" @leave="animatePanelLeave">
-    <section v-if="mountsVisible && props.mountPaths" class="vo-mounts vo-panel vo-mono">
+    <section
+      v-if="mountsVisible && props.mountPaths"
+      id="header-mounts-drawer"
+      class="vo-mounts vo-panel vo-mono"
+    >
       <div>config: {{ props.mountPaths.configDir }}</div>
       <div>input: {{ props.mountPaths.inputDir }}</div>
       <div>backup: {{ props.mountPaths.backupDir }}</div>

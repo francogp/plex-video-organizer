@@ -26,11 +26,16 @@ const emit = defineEmits<{
 }>();
 
 const searchInputId = useId();
+const anchorName = `--vo-lang-${searchInputId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+const menuId = `${searchInputId}-menu`;
+const supportsNativePopover =
+  typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
 const menuOpen = ref(false);
 const alignEnd = ref(false);
 const searchQuery = ref('');
 const chipsContainerRef = ref<HTMLElement | null>(null);
 const pickerRef = ref<HTMLElement | null>(null);
+const menuRef = ref<HTMLElement | null>(null);
 const searchInputRef = ref<HTMLInputElement | null>(null);
 
 watch(
@@ -39,10 +44,7 @@ watch(
     if (!chipsContainerRef.value || next.join(',') === prev.join(',')) {
       return;
     }
-    const chips = Array.from(
-      chipsContainerRef.value.querySelectorAll<HTMLElement>('.vo-lang-chip')
-    );
-    const state = captureFlipState(chips);
+    const state = captureFlipState('.vo-lang-chip', chipsContainerRef.value);
     await nextTick();
     playFlip(state);
   },
@@ -97,8 +99,26 @@ function removeLanguage(code: T): void {
 }
 
 function closeMenu(): void {
+  const menuEl = menuRef.value;
+  if (menuEl && typeof menuEl.hidePopover === 'function') {
+    try {
+      if (menuEl.matches(':popover-open')) {
+        menuEl.hidePopover();
+      }
+    } catch {
+      // Ignore in environments where :popover-open or hidePopover is partial
+    }
+  }
   menuOpen.value = false;
   searchQuery.value = '';
+}
+
+function onPopoverToggle(evt: Event): void {
+  const toggleEvt = evt as Event & { newState?: string };
+  if (toggleEvt.newState === 'closed' && menuOpen.value) {
+    menuOpen.value = false;
+    searchQuery.value = '';
+  }
 }
 
 async function toggleMenu(): Promise<void> {
@@ -110,12 +130,26 @@ async function toggleMenu(): Promise<void> {
     return;
   }
   searchQuery.value = '';
-  const rect = pickerRef.value?.getBoundingClientRect();
-  alignEnd.value = Boolean(
-    rect && typeof window !== 'undefined' && rect.left + MENU_MIN_WIDTH_PX > window.innerWidth
-  );
+  const supportsAnchor =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('anchor-name', '--a');
+  if (!supportsAnchor) {
+    const rect = pickerRef.value?.getBoundingClientRect();
+    alignEnd.value = Boolean(
+      rect && typeof window !== 'undefined' && rect.left + MENU_MIN_WIDTH_PX > window.innerWidth
+    );
+  }
   menuOpen.value = true;
   await nextTick();
+  const menuEl = menuRef.value;
+  if (menuEl && typeof menuEl.showPopover === 'function') {
+    try {
+      menuEl.showPopover();
+    } catch {
+      // Fallback to absolute positioning when top-layer popover is unavailable (e.g. happy-dom)
+    }
+  }
   searchInputRef.value?.focus();
 }
 
@@ -144,11 +178,15 @@ function handleOutsidePointerDown(evt: PointerEvent): void {
 }
 
 onMounted(() => {
-  document.addEventListener('pointerdown', handleOutsidePointerDown);
+  if (!supportsNativePopover) {
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+  }
 });
 
 onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', handleOutsidePointerDown);
+  if (!supportsNativePopover) {
+    document.removeEventListener('pointerdown', handleOutsidePointerDown);
+  }
 });
 </script>
 
@@ -201,8 +239,10 @@ onBeforeUnmount(() => {
           :id="`${searchInputId}-add-btn`"
           type="button"
           class="vo-lang-bar__add-btn"
+          :style="{ anchorName } as Record<string, string>"
           :aria-label="props.addAriaLabel"
           :aria-expanded="menuOpen"
+          :aria-controls="menuId"
           :disabled="props.disabled"
           @click="void toggleMenu()"
         >
@@ -211,8 +251,13 @@ onBeforeUnmount(() => {
         <Transition :css="false" @enter="animatePanelEnter" @leave="animatePanelLeave">
           <div
             v-if="menuOpen"
+            :id="menuId"
+            ref="menuRef"
+            popover="auto"
             class="vo-lang-picker__menu"
             :class="{ 'vo-lang-picker__menu--end': alignEnd }"
+            :style="{ positionAnchor: anchorName } as Record<string, string>"
+            @toggle="onPopoverToggle"
           >
             <label :for="searchInputId" class="vo-sr-only">Filter languages</label>
             <input
@@ -338,15 +383,28 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--vo-space-1);
+  margin: 0;
   padding: var(--vo-space-2);
   border: 1px solid var(--vo-border-highlight);
   border-radius: var(--vo-radius-md);
   background: var(--vo-surface-elevated);
+  color: var(--vo-text);
   inset-block-start: calc(100% + var(--vo-space-1));
   inset-inline-start: 0;
   min-inline-size: 220px;
   max-inline-size: calc(100dvw - 2rem);
   box-shadow: var(--vo-shadow-panel);
+}
+
+@supports (anchor-name: --vo-anchor) {
+  .vo-lang-picker__menu {
+    position: fixed;
+    inset: auto;
+    inset-block-start: anchor(bottom);
+    inset-inline-start: anchor(start);
+    margin-block-start: var(--vo-space-1);
+    position-try-fallbacks: flip-block flip-inline;
+  }
 }
 
 .vo-lang-picker__menu--end {

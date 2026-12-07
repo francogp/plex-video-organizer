@@ -819,16 +819,31 @@ describe('Client Modals & App', () => {
     expect(wrapper.find('#apply-series').exists()).toBe(false);
   });
 
-  it('BaseModalShell focuses dialog on open and emits close on Escape', async () => {
+  it('BaseModalShell focuses native dialog on open, emits close on Escape, and enforces safe light-dismiss', async () => {
     const wrapper = mount(BaseModalShell, {
       attachTo: document.body,
-      props: { open: true, title: 'Sample Modal' }
+      props: { open: true, title: 'Sample Modal' },
+      slots: { default: '<p>Modal body</p>' }
     });
     await nextTick();
-    const dialog = wrapper.find('[role="dialog"]');
+    const dialog = wrapper.find('dialog.vo-native-dialog');
+    expect(dialog.exists()).toBe(true);
+    expect(dialog.attributes('role')).toBeUndefined();
     expect(document.activeElement).toBe(dialog.element);
-    await dialog.trigger('keydown.esc');
+
+    // Dragging pointer from inside the card onto the backdrop must not close the modal
+    const card = wrapper.find('.vo-operator-modal');
+    await card.trigger('pointerdown');
+    await dialog.trigger('pointerup');
+    expect(wrapper.emitted('close')).toBeUndefined();
+
+    // Full outside press + release closes cleanly
+    await dialog.trigger('pointerdown');
+    await dialog.trigger('pointerup');
     expect(wrapper.emitted('close')).toHaveLength(1);
+
+    await dialog.trigger('keydown.esc');
+    expect(wrapper.emitted('close')).toHaveLength(2);
     wrapper.unmount();
   });
 
@@ -1203,6 +1218,37 @@ describe('Client Modals & App', () => {
     motionMod.smoothScrollToElement(panel);
     gsap.globalTimeline.progress(1);
     host.unmount();
+    root.remove();
+  });
+
+  it('useGsapMotion caps animateEntrance at MAX_STAGGER_ELEMENTS and reverts cleanly on unmount', async () => {
+    const { useGsapMotion } = await import('../../src/client/composables/useGsapMotion.ts');
+    const { default: gsap } = await import('gsap');
+    const root = document.createElement('div');
+    const rows = Array.from({ length: 25 }, () => {
+      const el = document.createElement('div');
+      el.className = 'vo-queue-row';
+      root.append(el);
+      return el;
+    });
+    document.body.append(root);
+
+    let animate!: (selector: string) => void;
+    const Host = {
+      template: '<div />',
+      setup() {
+        const motion = useGsapMotion({ value: root } as never);
+        animate = motion.animateEntrance;
+        return {};
+      }
+    };
+    const host = mount(Host);
+    animate('.vo-queue-row');
+    expect(gsap.getTweensOf(rows[0]!).length).toBeGreaterThan(0);
+    expect(gsap.getTweensOf(rows[24]!)).toHaveLength(0);
+
+    host.unmount();
+    expect(gsap.getTweensOf(rows[0]!)).toHaveLength(0);
     root.remove();
   });
 });

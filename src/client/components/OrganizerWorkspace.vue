@@ -222,7 +222,13 @@ const activeJobSummaryText = computed<string>(() => {
   </Transition>
 
   <Transition :css="false" mode="out-in" @enter="onTabEnter" @leave="onTabLeave">
-    <div :key="activeTab" class="vo-workspace-tab">
+    <div
+      :id="activeTab === 'organizer' ? 'organizer-panel' : 'verifier-panel'"
+      :key="activeTab"
+      class="vo-workspace-tab"
+      role="tabpanel"
+      :aria-labelledby="activeTab === 'organizer' ? 'organizer-tab' : 'verifier-tab'"
+    >
       <template v-if="activeTab === 'organizer'">
         <OrganizerStatusBar
           :is-busy="store.isBusy"

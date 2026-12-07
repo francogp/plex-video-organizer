@@ -62,21 +62,34 @@ async function scrollLogsToLatest(): Promise<void> {
 function onLogsContainerEnter(el: Element, done: () => void): void {
   animatePanelEnter(el, done);
   if (el instanceof HTMLElement && el.classList.contains('vo-logs__list')) {
+    if (autoScroll.value) {
+      smoothScrollToBottom(el, true);
+    }
     animateStaggerList(el, '.vo-logs__item', true);
   }
 }
 
 onMounted((): void => {
-  void scrollLogsToLatest().then((): void => {
-    animateStaggerList(resolveListElement(), '.vo-logs__item', true);
-  });
+  const listEl = resolveListElement();
+  if (autoScroll.value && props.logs.length > 0 && listEl) {
+    smoothScrollToBottom(listEl, true);
+  }
+  animateStaggerList(listEl, '.vo-logs__item', true);
 });
 
 watch(
-  (): readonly SseLogEvent[] => props.logs,
+  [
+    (): readonly SseLogEvent[] => props.logs,
+    (): number => props.logs.length,
+    (): SseLogEvent | undefined => props.logs.at(-1)
+  ],
   (): void => {
-    void scrollLogsToLatest();
-  }
+    if (!autoScroll.value || props.logs.length === 0) {
+      return;
+    }
+    smoothScrollToBottom(resolveListElement(), false);
+  },
+  { flush: 'post' }
 );
 
 watch(autoScroll, (enabled: boolean): void => {

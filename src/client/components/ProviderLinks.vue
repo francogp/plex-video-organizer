@@ -96,6 +96,12 @@ const props = defineProps<{
   cursor: pointer;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .vo-provider-link {
+    transition: none;
+  }
+}
+
 .vo-provider-link__icon {
   width: var(--vo-space-3);
   height: var(--vo-space-3);

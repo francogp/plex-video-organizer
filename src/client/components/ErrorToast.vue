@@ -18,7 +18,6 @@ const emit = defineEmits<{
       v-if="props.state.visible"
       class="vo-error-toast"
       role="alert"
-      aria-live="assertive"
       aria-label="Processing error notification"
     >
       <div class="vo-error-toast__body">
@@ -113,8 +112,8 @@ const emit = defineEmits<{
   color: var(--vo-text-muted);
   font-size: var(--vo-text-md);
   line-height: 1;
-  inline-size: 1.5rem;
-  block-size: 1.5rem;
+  min-inline-size: 2.375rem;
+  min-block-size: 2.375rem;
   cursor: pointer;
 
   &:hover {

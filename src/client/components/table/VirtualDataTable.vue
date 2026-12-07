@@ -353,6 +353,7 @@ defineExpose({
   width: 100%;
   max-height: 68dvh;
   overflow: auto;
+  overscroll-behavior: contain;
   will-change: scroll-position;
 }
 

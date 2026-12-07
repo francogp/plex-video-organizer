@@ -71,10 +71,7 @@ function mergeModeDescription(mode: SubtitleMergeMode): string {
 }
 
 async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
-  const flipTargets = extSubsListRef.value
-    ? Array.from(extSubsListRef.value.querySelectorAll<HTMLElement>('.vo-ext-row'))
-    : [];
-  const state = flipTargets.length > 0 ? captureFlipState(flipTargets) : null;
+  const state = extSubsListRef.value ? captureFlipState('.vo-ext-row', extSubsListRef.value) : null;
   emit('move-external', idx, delta);
   await nextTick();
   playFlip(state);

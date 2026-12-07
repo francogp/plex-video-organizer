@@ -862,6 +862,13 @@ function getRowTracksSummary(item: ScannedItem): TracksSummary {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .vo-switch,
+  .vo-switch::before {
+    transition: none;
+  }
+}
+
 .vo-sort-indicator::after {
   opacity: 0.4;
   content: '⇅';

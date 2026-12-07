@@ -25,37 +25,91 @@ const emit = defineEmits<{
 
 const modalBaseId = useId();
 const modalVars = useModalVars(props.zOffset ?? 0);
-const dialogRef = ref<HTMLElement | null>(null);
+const dialogRef = ref<HTMLDialogElement | null>(null);
+const cardRef = ref<HTMLElement | null>(null);
+let pressedOutside = false;
+
+function isOutsideCard(evt: PointerEvent): boolean {
+  const card = cardRef.value;
+  if (!card) {
+    return evt.target === dialogRef.value;
+  }
+  const rect = card.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    return evt.target === dialogRef.value;
+  }
+  return (
+    evt.clientX < rect.left ||
+    evt.clientX > rect.right ||
+    evt.clientY < rect.top ||
+    evt.clientY > rect.bottom
+  );
+}
+
+function onBackdropPointerDown(evt: PointerEvent): void {
+  pressedOutside = isOutsideCard(evt);
+}
+
+function onBackdropPointerUp(evt: PointerEvent): void {
+  if (pressedOutside && isOutsideCard(evt)) {
+    emit('close');
+  }
+  pressedOutside = false;
+}
+
+function onModalLeave(el: Element, done: () => void): void {
+  animateModalLeave(el, (): void => {
+    if (el instanceof HTMLDialogElement && el.open && typeof el.close === 'function') {
+      el.close();
+    }
+    done();
+  });
+}
 
 watch(
   () => props.open,
   async (isOpen) => {
     if (!isOpen) {
+      pressedOutside = false;
       return;
     }
     await nextTick();
-    dialogRef.value?.focus({ preventScroll: true });
+    const el = dialogRef.value;
+    if (!el) {
+      return;
+    }
+    if (typeof el.showModal === 'function' && !el.open) {
+      try {
+        el.showModal();
+      } catch {
+        el.setAttribute('open', '');
+      }
+    } else if (!el.hasAttribute('open')) {
+      el.setAttribute('open', '');
+    }
+    el.focus({ preventScroll: true });
   },
   { immediate: true }
 );
 </script>
 
 <template>
-  <Transition :css="false" @enter="animateModalEnter" @leave="animateModalLeave">
-    <div
+  <Transition :css="false" @enter="animateModalEnter" @leave="onModalLeave">
+    <dialog
       v-if="props.open"
       :id="`${modalBaseId}-dialog`"
       ref="dialogRef"
-      class="vo-modal-backdrop"
+      class="vo-modal-backdrop vo-native-dialog"
       :style="modalVars"
-      role="dialog"
-      aria-modal="true"
       :aria-label="props.ariaLabel ?? props.title"
       tabindex="-1"
-      @click.self="emit('close')"
-      @keydown.esc.stop="emit('close')"
+      @pointerdown="onBackdropPointerDown"
+      @pointerup="onBackdropPointerUp"
+      @cancel.prevent="emit('close')"
+      @keydown.esc.prevent.stop="emit('close')"
     >
       <div
+        ref="cardRef"
         class="vo-modal-card vo-operator-modal"
         :class="props.cardClass"
         :style="props.maxWidth ? { maxInlineSize: props.maxWidth } : undefined"
@@ -94,7 +148,7 @@ watch(
           <slot name="footer" />
         </footer>
       </div>
-    </div>
+    </dialog>
   </Transition>
 </template>
 
