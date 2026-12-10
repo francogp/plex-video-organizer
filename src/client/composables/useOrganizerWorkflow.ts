@@ -28,7 +28,7 @@ export interface WorkflowStorePort {
   readonly hasUnresolvedConflicts: boolean;
   readonly verifierState: VerifierState;
   patchItem(itemId: ItemId, patch: ItemPatch): Promise<void>;
-  patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch): Promise<void>;
+  patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch, label?: string): Promise<void>;
   applyTracksToItems(itemIds: readonly ItemId[], selection: TrackSelection): Promise<void>;
   applyTracksToSeries(sourceItem: ScannedItem): Promise<void>;
   searchMetadata(params: {
@@ -425,7 +425,8 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     if (bulkTargets && bulkTargets.length > 0) {
       await store.patchItemsBulk(
         bulkTargets.map((item) => item.id),
-        metadataPatch
+        metadataPatch,
+        'Applying metadata'
       );
       bulkSearchingItems.value = null;
       searchingItem.value = null;

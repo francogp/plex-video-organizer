@@ -154,6 +154,7 @@ const filePillLabel = computed<string>(() => {
     :badge="item?.mediaKind === 'tv' ? 'Series' : 'Movie'"
     :subtitle="filePillLabel"
     :z-offset="1"
+    :track-bulk-mutations="true"
     @close="emit('close')"
   >
     <template v-if="(bulkCount ?? 0) > 1" #header-meta>

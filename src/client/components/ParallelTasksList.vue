@@ -1,14 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch, type ComponentPublicInstance } from 'vue';
+import { onBeforeUnmount, ref, watch, type ComponentPublicInstance } from 'vue';
 
 import type { ActiveParallelTask, ItemId } from '../../domain/types.ts';
-import {
-  animateFadeEnter,
-  animatePanelLeave,
-  captureFlipState,
-  clearTargetMotion,
-  playFlip
-} from '../composables/useGsapMotion.ts';
 import { parseTaskDisplay, type ParsedTaskDisplay } from '../utils/progressDisplay.ts';
 
 const props = defineProps<{
@@ -70,63 +63,12 @@ onBeforeUnmount((): void => {
   resizeObserver = null;
 });
 
-function clearLeavingStyles(el: HTMLElement): void {
-  delete el.dataset.leaving;
-  el.style.removeProperty('box-sizing');
-  el.style.removeProperty('position');
-  el.style.removeProperty('top');
-  el.style.removeProperty('left');
-  el.style.removeProperty('width');
-  el.style.removeProperty('pointer-events');
-}
-
-function handleTaskLeave(el: Element, done: () => void): void {
-  if (!(el instanceof HTMLElement)) {
-    done();
-    return;
-  }
-  if (typeof document !== 'undefined' && document.hidden) {
-    clearLeavingStyles(el);
-    done();
-    return;
-  }
-  el.dataset.leaving = 'true';
-  el.style.boxSizing = 'border-box';
-  el.style.position = 'absolute';
-  el.style.top = `${String(el.offsetTop)}px`;
-  el.style.left = `${String(el.offsetLeft)}px`;
-  el.style.width = `${String(el.offsetWidth)}px`;
-  el.style.pointerEvents = 'none';
-  animatePanelLeave(el, (): void => {
-    clearLeavingStyles(el);
-    done();
-  });
-}
-
-function handleTaskEnterCancelled(el: Element): void {
-  if (el instanceof HTMLElement) {
-    clearTargetMotion(el);
-  }
-}
-
-function handleTaskLeaveCancelled(el: Element): void {
-  if (el instanceof HTMLElement) {
-    clearLeavingStyles(el);
-  }
-}
-
-let prevTaskOrderKey = '';
-
 watch(
   () => props.tasks,
-  async (tasks) => {
-    const nextOrderKey = tasks.map((t) => String(t.itemId ?? t.slot)).join('|');
-    const orderChanged = prevTaskOrderKey !== '' && nextOrderKey !== prevTaskOrderKey;
-    prevTaskOrderKey = nextOrderKey;
-    const el = orderChanged ? resolveListElement() : null;
-    const flipState = el
-      ? captureFlipState('.vo-progress__file:not([data-leaving="true"])', el)
-      : null;
+  (tasks) => {
+    if (tasks.length === 0) {
+      minHeightPx.value = 0;
+    }
     const activeIds = new Set(tasks.map((t) => t.itemId).filter((id): id is ItemId => Boolean(id)));
     if (skippingIds.value.size > 0) {
       const next = new Set<ItemId>();
@@ -136,10 +78,6 @@ watch(
         }
       }
       skippingIds.value = next;
-    }
-    await nextTick();
-    if (flipState) {
-      playFlip(flipState);
     }
     updateMinHeight();
   }
@@ -165,23 +103,16 @@ function formatTaskAriaLabel(task: ActiveParallelTask): string {
 </script>
 
 <template>
-  <TransitionGroup
-    v-if="props.tasks.length > 0 || minHeightPx > 0"
+  <div
+    v-if="props.tasks.length > 0"
     ref="listRef"
-    appear
-    tag="div"
     role="list"
-    :css="false"
     class="vo-progress__files vo-mono"
     :style="minHeightPx > 0 ? { minBlockSize: `${String(minHeightPx)}px` } : undefined"
-    @enter="animateFadeEnter"
-    @enter-cancelled="handleTaskEnterCancelled"
-    @leave="handleTaskLeave"
-    @leave-cancelled="handleTaskLeaveCancelled"
   >
     <div
       v-for="task in props.tasks"
-      :key="task.taskKey ?? task.itemId ?? task.slot"
+      :key="task.taskKey ?? `slot-${String(task.slot)}`"
       role="listitem"
       class="vo-progress__file"
     >
@@ -217,7 +148,7 @@ function formatTaskAriaLabel(task: ActiveParallelTask): string {
       />
       <progress v-else class="vo-progress__task-bar" :aria-label="formatTaskAriaLabel(task)" />
     </div>
-  </TransitionGroup>
+  </div>
 </template>
 
 <style scoped lang="scss">

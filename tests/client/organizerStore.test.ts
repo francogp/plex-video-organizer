@@ -914,17 +914,19 @@ describe('organizerStore', () => {
 
     expect(patchedPayloads).toHaveLength(1);
     const sent = patchedPayloads[0] as {
+      itemIds: string[];
       patch: {
-        trackSelection: {
+        trackSelectionTemplate: {
           audioTracks: { include: boolean; isDefault: boolean; language: string }[];
         };
       };
     };
-    expect(sent.patch.trackSelection.audioTracks).toEqual([
+    expect(sent.itemIds).toEqual([ep2.id]);
+    expect(sent.patch.trackSelectionTemplate.audioTracks).toEqual([
       { streamOrder: 1, include: false, language: 'jpn', isDefault: false },
-      { streamOrder: 2, include: true, language: 'spa', isDefault: true },
-      { streamOrder: 3, include: true, language: 'spa', isDefault: false }
+      { streamOrder: 2, include: true, language: 'spa', isDefault: true }
     ]);
+    expect(store.bulkMutationLabel).toBeNull();
     vi.unstubAllGlobals();
   });
 
@@ -1018,26 +1020,23 @@ describe('organizerStore', () => {
       ]
     });
 
-    expect(patchedPayloads).toHaveLength(2);
-    const secondPatch = patchedPayloads[1] as {
+    expect(patchedPayloads).toHaveLength(1);
+    const bulkPayload = patchedPayloads[0] as {
+      itemIds: string[];
       patch: {
-        trackSelection: {
-          audioFilterCustomized?: boolean;
+        trackSelectionTemplate: {
           subtitleMergeMode: string;
-          includedInternalSubtitles: number[];
-          externalSubtitleOrder: string[];
           audioTracks: { include: boolean; isDefault: boolean; language: string }[];
         };
       };
     };
-    expect(secondPatch.patch.trackSelection.audioFilterCustomized).toBe(true);
-    expect(secondPatch.patch.trackSelection.subtitleMergeMode).toBe('replace');
-    expect(secondPatch.patch.trackSelection.includedInternalSubtitles).toEqual([4, 5]);
-    expect(secondPatch.patch.trackSelection.externalSubtitleOrder).toEqual(['ep2.spa.srt']);
-    expect(secondPatch.patch.trackSelection.audioTracks).toEqual([
+    expect(bulkPayload.itemIds).toEqual([ep1.id, ep2.id]);
+    expect(bulkPayload.patch.trackSelectionTemplate.subtitleMergeMode).toBe('replace');
+    expect(bulkPayload.patch.trackSelectionTemplate.audioTracks).toEqual([
       { streamOrder: 1, include: false, language: 'eng', isDefault: false },
       { streamOrder: 2, include: true, language: 'spa', isDefault: true }
     ]);
+    expect(store.bulkMutationLabel).toBeNull();
     vi.unstubAllGlobals();
   });
 

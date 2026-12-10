@@ -272,11 +272,15 @@ describe('useOrganizerWorkflow', () => {
 
     wf.handleOpenBulkMetadata([item1, item2]);
     await wf.handleApplyMetadata(cand, 'aired', [cand]);
-    expect(store.patchItemsBulk).toHaveBeenCalledWith([item1.id, item2.id], {
-      selectedMetadata: cand,
-      episodeOrder: 'aired',
-      candidates: [cand]
-    });
+    expect(store.patchItemsBulk).toHaveBeenCalledWith(
+      [item1.id, item2.id],
+      {
+        selectedMetadata: cand,
+        episodeOrder: 'aired',
+        candidates: [cand]
+      },
+      'Applying metadata'
+    );
 
     await wf.handleBulkInclude([item1.id], false);
     await wf.handleBulkMediaKind([item1.id], 'movie');

@@ -96,30 +96,62 @@ ensure_env_file() {
   puid="$(read_env_value "${env_file}" "PUID" "1000")"
   pgid="$(read_env_value "${env_file}" "PGID" "1000")"
 
-  local path_keys=(
-    CONFIG_DIR
-    INPUT_DIR
-    BACKUP_DIR
-    OUTPUT_MOVIES_DIR
-    OUTPUT_ANIMATED_MOVIES_DIR
-    OUTPUT_TV_SHOWS_DIR
-    OUTPUT_ANIMATED_SERIES_DIR
+  local config_dir media_root
+  config_dir="$(read_env_value "${env_file}" "CONFIG_DIR")"
+  media_root="$(read_env_value "${env_file}" "MEDIA_ROOT")"
+  if [[ -z "${config_dir}" ]]; then
+    log_error "Missing required .env variable: CONFIG_DIR"
+    exit 1
+  fi
+  if [[ -z "${media_root}" ]]; then
+    local legacy_input
+    legacy_input="$(read_env_value "${env_file}" "INPUT_DIR")"
+    if [[ -n "${legacy_input}" ]]; then
+      log_error "Legacy .env detected (INPUT_DIR without MEDIA_ROOT). Migrate .env to MEDIA_ROOT + *_SUBDIR (see .env.example) so Docker mounts a single /data volume for atomic fs.rename()."
+    else
+      log_error "Missing required .env variable: MEDIA_ROOT"
+    fi
+    exit 1
+  fi
+
+  local resolved_config="${config_dir}"
+  if [[ "${config_dir}" != /* ]]; then
+    resolved_config="${repo_root}/${config_dir#./}"
+  fi
+  mkdir -p "${resolved_config}"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown -R "${puid}:${pgid}" "${resolved_config}" || true
+  fi
+
+  local resolved_media="${media_root}"
+  if [[ "${media_root}" != /* ]]; then
+    resolved_media="${repo_root}/${media_root#./}"
+  fi
+  mkdir -p "${resolved_media}"
+
+  local subdir_defs=(
+    "INPUT_SUBDIR:input"
+    "BACKUP_SUBDIR:backup"
+    "OUTPUT_MOVIES_SUBDIR:output/movies"
+    "OUTPUT_ANIMATED_MOVIES_SUBDIR:output/animated-movies"
+    "OUTPUT_TV_SHOWS_SUBDIR:output/tv-shows"
+    "OUTPUT_ANIMATED_SERIES_SUBDIR:output/animated-series"
   )
 
-  for key in "${path_keys[@]}"; do
-    local val
-    val="$(read_env_value "${env_file}" "${key}")"
-    if [[ -z "${val}" ]]; then
-      log_error "Missing required .env variable: ${key}"
-      exit 1
+  for spec in "${subdir_defs[@]}"; do
+    local key="${spec%%:*}"
+    local default_sub="${spec#*:}"
+    local sub_val
+    sub_val="$(read_env_value "${env_file}" "${key}" "${default_sub}")"
+    sub_val="${sub_val#/}"
+    local target_dir="${resolved_media}/${sub_val}"
+    local existed=0
+    if [[ -d "${target_dir}" ]]; then
+      existed=1
     fi
-    local resolved="${val}"
-    if [[ "${val}" != /* ]]; then
-      resolved="${repo_root}/${val#./}"
-    fi
-    mkdir -p "${resolved}"
-    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-      chown -R "${puid}:${pgid}" "${resolved}" || true
+    mkdir -p "${target_dir}"
+    if [[ "${existed}" -eq 0 && "${EUID:-$(id -u)}" -eq 0 ]]; then
+      chown -R "${puid}:${pgid}" "${target_dir}" || true
     fi
   done
 }

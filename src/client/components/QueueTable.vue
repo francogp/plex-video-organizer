@@ -6,6 +6,7 @@ import {
   OUTPUT_CATEGORIES,
   type AudioNormalizationMode
 } from '../../domain/constants.ts';
+import { needsSpanishSubtitles } from '../../domain/plexAudioTagExtractor.ts';
 import type {
   AudioNormalizationConfig,
   AudioTrackAnalysis,
@@ -488,10 +489,6 @@ function getTracksSummary(item: ScannedItem): TracksSummary {
     ? []
     : item.probe.subtitleStreams.filter((s): boolean => keptInternalIds.has(s.streamOrder));
 
-  const hasSpanishSubs =
-    addedSubs.some((s): boolean => s.language === 'spa') ||
-    keptInternal.some((s): boolean => s.language === 'spa');
-
   const totalAudio = item.trackSelection.audioTracks.length;
   const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
   const audioCountLabel =
@@ -518,7 +515,8 @@ function getTracksSummary(item: ScannedItem): TracksSummary {
     isReplace,
     hasConflict: item.trackSelection.needsUserPrompt,
     conflictText: item.trackSelection.promptReason ?? 'Resolve subtitle conflict',
-    missingSpanishSubs: !hasSpanishSubs
+    missingSpanishSubs: needsSpanishSubtitles(item),
+    skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles)
   };
 }
 

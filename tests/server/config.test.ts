@@ -5,7 +5,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  buildDisplayMountPathsMap,
   buildMountPathsMap,
+  inspectMountAtomicRenameCapability,
   loadConfig,
   resolveHostKey,
   resolvePortableInputPath,
@@ -142,5 +144,70 @@ describe('server config', () => {
     expect(resolveServerTag('***')).toMatch(/^srv-[a-f0-9]{8}$/);
     expect(resolveServerTag(undefined)).toMatch(/^hw-[a-f0-9]{8}$/);
     expect(resolveServerTag(undefined)).toBe(resolveServerTag('   '));
+  });
+
+  it('resolves MEDIA_ROOT + *_SUBDIR with explicit *_DIR precedence, traversal guard, and same-device inspection', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-media-root-'));
+    try {
+      const cfg = loadConfig({
+        CONFIG_DIR: path.join(tmpDir, 'config'),
+        MEDIA_ROOT: tmpDir,
+        INPUT_SUBDIR: '/ACOMODAR',
+        BACKUP_SUBDIR: 'ACOMODAR [backup]',
+        OUTPUT_TV_SHOWS_SUBDIR: 'TV Shows/Regular'
+      });
+      expect(cfg.inputDir).toBe(path.join(tmpDir, 'ACOMODAR'));
+      expect(cfg.backupDir).toBe(path.join(tmpDir, 'ACOMODAR [backup]'));
+      expect(cfg.outputTvShowsDir).toBe(path.join(tmpDir, 'TV Shows', 'Regular'));
+      expect(cfg.outputMoviesDir).toBe(path.join(tmpDir, 'output', 'movies'));
+
+      expect(() =>
+        loadConfig({
+          MEDIA_ROOT: tmpDir,
+          INPUT_SUBDIR: '../escape'
+        })
+      ).toThrow(/not allowed/i);
+
+      await fs.mkdir(cfg.inputDir, { recursive: true });
+      await fs.mkdir(cfg.backupDir, { recursive: true });
+      await fs.mkdir(cfg.outputMoviesDir, { recursive: true });
+      await fs.mkdir(cfg.outputAnimatedMoviesDir, { recursive: true });
+      await fs.mkdir(cfg.outputTvShowsDir, { recursive: true });
+      await fs.mkdir(cfg.outputAnimatedSeriesDir, { recursive: true });
+
+      const sameDev = await inspectMountAtomicRenameCapability(cfg);
+      expect(sameDev.allSameDevice).toBe(true);
+      expect(sameDev.crossDeviceTargets).toEqual([]);
+
+      const missingCfg = loadConfig({
+        MEDIA_ROOT: path.join(tmpDir, 'does-not-exist')
+      });
+      const missingReport = await inspectMountAtomicRenameCapability(missingCfg);
+      expect(missingReport.allSameDevice).toBe(false);
+      expect(missingReport.inaccessibleTargets.length).toBeGreaterThan(0);
+
+      const dockerDisplayCfg = loadConfig({
+        CONFIG_DIR: '/config',
+        HOST_CONFIG_DIR: '/share/Container/plex-video-organizer/config',
+        HOST_MEDIA_ROOT: '/share/Multimedia/',
+        INPUT_DIR: '/data/ACOMODAR',
+        BACKUP_DIR: '/data/ACOMODAR [backup]',
+        OUTPUT_MOVIES_DIR: '/data/Movies/Regular',
+        OUTPUT_ANIMATED_MOVIES_DIR: '/data/Movies/Animation',
+        OUTPUT_TV_SHOWS_DIR: '/data/TV Shows/Regular',
+        OUTPUT_ANIMATED_SERIES_DIR: '/data/TV Shows/Animation'
+      });
+      expect(buildDisplayMountPathsMap(dockerDisplayCfg)).toEqual({
+        configDir: '/share/Container/plex-video-organizer/config',
+        inputDir: '/share/Multimedia/ACOMODAR',
+        backupDir: '/share/Multimedia/ACOMODAR [backup]',
+        movies: '/share/Multimedia/Movies/Regular',
+        'animated-movies': '/share/Multimedia/Movies/Animation',
+        'tv-shows': '/share/Multimedia/TV Shows/Regular',
+        'animated-series': '/share/Multimedia/TV Shows/Animation'
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

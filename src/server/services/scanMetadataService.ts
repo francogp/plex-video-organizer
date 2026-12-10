@@ -3,8 +3,10 @@ import path from 'node:path';
 
 import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
+import { needsSpanishSubtitles } from '../../domain/plexAudioTagExtractor.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
+import { buildMergedTrackSelection } from '../../domain/trackSelection.ts';
 import {
   asJobId,
   asTvdbId,
@@ -46,16 +48,22 @@ import {
   lookupSeriesByTvdbId,
   searchTvShows
 } from './metadata/tvdbClient.ts';
+import {
+  formatAutoSubtitleCompositeKey,
+  type AutoDownloadedSubtitleKey,
+  type AutoDownloadedSubtitleRecord,
+  type ItemTrackOverride
+} from './scanCacheDb.ts';
 import { cleanTitleFromName, enrichItemsWithAudioAnalysis, scanInputDirectory } from './scanner.ts';
 import {
   downloadSubtitleCandidateForItem,
-  hasSpanishSubtitles,
   searchSpanishSubtitlesForItem
 } from './subtitles/subtitleService.ts';
 
 const PERCENT_MAX = 100;
 const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
+const PROGRESS_COALESCE_MS = 75;
 
 function computeYearTier(candidateYear: number | undefined, parsedYear?: number): number {
   if (parsedYear === undefined) {
@@ -221,15 +229,42 @@ function resolveCategoryFromMetadata(
   return currentCategory;
 }
 
+export function buildAutoSubtitleKey(
+  config: Pick<AppConfig, 'inputDir' | 'configDir'>,
+  sub: Pick<ExternalSubtitleFile, 'path' | 'relativePath'>
+): AutoDownloadedSubtitleKey {
+  const normalizedPath = sub.path.replace(/\\/g, '/');
+  const configSubsDir = `${path.resolve(config.configDir, 'subtitles').replace(/\\/g, '/')}/`;
+  if (
+    normalizedPath.startsWith(configSubsDir) ||
+    (normalizedPath.includes('/subtitles/') &&
+      normalizePosixRelativePath(sub.relativePath) === path.posix.basename(normalizedPath))
+  ) {
+    return {
+      storageScope: 'config',
+      relativePath: path.posix.basename(normalizedPath)
+    };
+  }
+  return {
+    storageScope: 'input',
+    relativePath: normalizePosixRelativePath(sub.relativePath || path.basename(sub.path))
+  };
+}
+
 export function attachDownloadedSubtitle(
   item: ScannedItem,
   downloaded: ExternalSubtitleFile,
-  candidate: SubtitleCandidate
+  candidate: SubtitleCandidate,
+  origin: 'auto' | 'manual' = 'auto'
 ): ScannedItem {
+  const downloadedWithOrigin: ExternalSubtitleFile = {
+    ...downloaded,
+    downloadOrigin: origin
+  };
   const filteredSubs = item.externalSubtitles.filter(
     (sub) => sub.path !== downloaded.path && !sub.downloadedFrom
   );
-  const nextExternalSubtitles = [...filteredSubs, downloaded];
+  const nextExternalSubtitles = [...filteredSubs, downloadedWithOrigin];
   const filteredOrder = item.trackSelection.externalSubtitleOrder.filter(
     (subPath) =>
       subPath !== downloaded.path &&
@@ -261,6 +296,15 @@ async function enrichEpisodeTitle(
   const epMap = await fetchEpisodeTitleMap(tvdbId, order, tvdbApiKey, fetch, options);
   const title = epMap.get(`${String(episode.seasonNumber)}:${String(episode.episodeStart)}`);
   return title ? { ...episode, episodeTitle: title } : episode;
+}
+
+/** Returns true when a patch modifies persisted track selection or audio normalization fields. */
+export function hasTrackOverridePatch(patch: ItemPatch): boolean {
+  return (
+    patch.trackSelection !== undefined ||
+    patch.trackSelectionTemplate !== undefined ||
+    patch.audioNormalization !== undefined
+  );
 }
 
 export async function applyPatchToItem(
@@ -302,17 +346,18 @@ export async function applyPatchToItem(
   const nextEdition =
     patch.edition !== undefined ? patch.edition.trim() || undefined : current.edition;
 
-  const nextTrackSelection = patch.trackSelection ?? current.trackSelection;
+  const nextTrackSelection = patch.trackSelectionTemplate
+    ? buildMergedTrackSelection(current.trackSelection, patch.trackSelectionTemplate)
+    : (patch.trackSelection ?? current.trackSelection);
   const updatedTrackSelection = patch.audioNormalization
     ? { ...nextTrackSelection, audioNormalization: patch.audioNormalization }
     : nextTrackSelection;
   const baseNoExt = path.basename(current.fileName, path.extname(current.fileName));
-  const nextTags =
-    patch.trackSelection !== undefined || patch.audioNormalization !== undefined
-      ? extractPlexTags(baseNoExt, current.probe, {
-          trackSelection: updatedTrackSelection
-        })
-      : current.tags;
+  const nextTags = hasTrackOverridePatch(patch)
+    ? extractPlexTags(baseNoExt, current.probe, {
+        trackSelection: updatedTrackSelection
+      })
+    : current.tags;
 
   const nextCategory =
     patch.category ??
@@ -603,6 +648,13 @@ export interface ExecuteScanWorkflowOptions {
   readonly onCompleted: (items: readonly ScannedItem[]) => Promise<void>;
   readonly onError: (message: string) => void;
   readonly etaPredictor?: EtaPredictor;
+  readonly previousItemsByPath?: ReadonlyMap<string, ScannedItem>;
+  readonly persistedTrackOverrides?: ReadonlyMap<string, ItemTrackOverride>;
+  readonly onTouchTrackOverrides?: (relativePaths: readonly string[]) => void;
+  readonly persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>;
+  readonly onRecordAutoDownloadedSubtitle?: (
+    entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>
+  ) => void;
 }
 
 async function cachedDirectLookup(
@@ -803,6 +855,7 @@ interface ParallelScanProgressEmitter {
     activeTasks: readonly ActiveParallelTask[]
   ) => void;
   readonly completeSubtitles: () => void;
+  readonly dispose: () => void;
 }
 
 function createParallelScanProgressEmitter(
@@ -830,17 +883,31 @@ function createParallelScanProgressEmitter(
     activeTasks: [] as readonly ActiveParallelTask[]
   };
 
-  const emit = (): void => {
-    if (options.isCancelled()) {
+  let lastEmitAtMs = 0;
+  let lastActiveTaskCount = 0;
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const clearPendingTimer = (): void => {
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+  };
+
+  const emitNow = (): void => {
+    clearPendingTimer();
+    if (disposed || options.isCancelled()) {
       return;
     }
+    lastEmitAtMs = performance.now();
     const audioRunning = audioState.active && !audioState.done && !options.isAudioCancelled?.();
     const networkRunning = networkState.active && !networkState.done;
 
     const audioTasks: ActiveParallelTask[] = audioRunning
       ? audioState.activeTasks.map((t) => ({
           ...t,
-          taskKey: `audio:${t.itemId ?? String(t.slot)}`,
+          taskKey: `audio:${String(t.slot)}`,
           canSkip: true,
           stageLabel: 'Analyzing audio'
         }))
@@ -884,6 +951,9 @@ function createParallelScanProgressEmitter(
       etaState = audioState.etaState;
     }
 
+    const totalActiveTasks = audioTasks.length + netTasks.length;
+    lastActiveTaskCount = totalActiveTasks;
+
     options.onProgress({
       jobId: scanJobId,
       activeTasks: [...audioTasks, ...netTasks],
@@ -899,6 +969,27 @@ function createParallelScanProgressEmitter(
     });
   };
 
+  const scheduleEmit = (currentActiveCount: number): void => {
+    if (disposed || options.isCancelled()) {
+      return;
+    }
+    const elapsed = performance.now() - lastEmitAtMs;
+    if (
+      lastEmitAtMs === 0 ||
+      (lastActiveTaskCount === 0 && currentActiveCount > 0) ||
+      elapsed >= PROGRESS_COALESCE_MS
+    ) {
+      emitNow();
+      return;
+    }
+    if (pendingTimer === null) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        emitNow();
+      }, PROGRESS_COALESCE_MS - elapsed);
+    }
+  };
+
   return {
     updateAudio: (params): void => {
       audioState.completed = params.completed;
@@ -907,12 +998,12 @@ function createParallelScanProgressEmitter(
       audioState.activeTasks = params.activeTasks;
       audioState.etaSeconds = params.etaSeconds;
       audioState.etaState = params.etaState;
-      emit();
+      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
     },
     completeAudio: (): void => {
       audioState.done = true;
       audioState.activeTasks = [];
-      emit();
+      emitNow();
     },
     updateMetadata: (completed, total, activeTasks): void => {
       networkState.stageKind = 'metadata';
@@ -921,14 +1012,14 @@ function createParallelScanProgressEmitter(
       networkState.percent =
         total > 0 ? Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)) : 0;
       networkState.activeTasks = activeTasks;
-      emit();
+      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
     },
     completeMetadata: (): void => {
       networkState.activeTasks = [];
       if (!options.autoDownloadSubtitles) {
         networkState.done = true;
       }
-      emit();
+      emitNow();
     },
     updateSubtitles: (completed, total, percent, activeTasks): void => {
       networkState.stageKind = 'subtitles';
@@ -936,12 +1027,16 @@ function createParallelScanProgressEmitter(
       networkState.total = total;
       networkState.percent = percent;
       networkState.activeTasks = activeTasks;
-      emit();
+      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
     },
     completeSubtitles: (): void => {
       networkState.done = true;
       networkState.activeTasks = [];
-      emit();
+      emitNow();
+    },
+    dispose: (): void => {
+      disposed = true;
+      clearPendingTimer();
     }
   };
 }
@@ -974,7 +1069,7 @@ async function autoDownloadMissingSpanishSubtitles(
   const missingIndices: number[] = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (item && !hasSpanishSubtitles(item)) {
+    if (item && needsSpanishSubtitles(item)) {
       missingIndices.push(i);
     }
   }
@@ -1010,7 +1105,12 @@ async function autoDownloadMissingSpanishSubtitles(
           return;
         }
         const downloaded = await options.downloadSubtitle(item, best, options.config);
-        result[idx] = attachDownloadedSubtitle(item, downloaded, best);
+        options.onRecordAutoDownloadedSubtitle?.({
+          ...buildAutoSubtitleKey(options.config, downloaded),
+          itemRelativePath: normalizePosixRelativePath(item.relativePath),
+          provider: best.provider
+        });
+        result[idx] = attachDownloadedSubtitle(item, downloaded, best, 'auto');
         options.onLog(
           'info',
           `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
@@ -1180,6 +1280,127 @@ async function runMetadataAndSubtitlesBranch(
   return autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter);
 }
 
+export function normalizePosixRelativePath(relPath: string): string {
+  return relPath.split(path.sep).join('/');
+}
+
+function hydrateAutoDownloadedSubtitles(
+  item: ScannedItem,
+  config: Pick<AppConfig, 'inputDir' | 'configDir'>,
+  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>
+): readonly ExternalSubtitleFile[] {
+  if (!persistedAutoSubtitles || persistedAutoSubtitles.size === 0) {
+    return item.externalSubtitles;
+  }
+  let changed = false;
+  const nextSubs = item.externalSubtitles.map((sub) => {
+    const key = buildAutoSubtitleKey(config, sub);
+    const record = persistedAutoSubtitles.get(
+      formatAutoSubtitleCompositeKey(key.storageScope, key.relativePath)
+    );
+    if (!record) {
+      return sub;
+    }
+    if (sub.downloadOrigin === 'auto' && sub.downloadedFrom === record.provider) {
+      return sub;
+    }
+    changed = true;
+    return {
+      ...sub,
+      downloadOrigin: 'auto' as const,
+      downloadedFrom: sub.downloadedFrom ?? record.provider
+    };
+  });
+  return changed ? nextSubs : item.externalSubtitles;
+}
+
+function preserveUserTrackSelectionsOnRescan(
+  items: readonly ScannedItem[],
+  config: Pick<AppConfig, 'inputDir' | 'configDir'>,
+  previousItemsByPath?: ReadonlyMap<string, ScannedItem>,
+  persistedTrackOverrides?: ReadonlyMap<string, ItemTrackOverride>,
+  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>
+): { readonly items: readonly ScannedItem[]; readonly touchedPaths: readonly string[] } {
+  if (
+    (!previousItemsByPath || previousItemsByPath.size === 0) &&
+    (!persistedTrackOverrides || persistedTrackOverrides.size === 0) &&
+    (!persistedAutoSubtitles || persistedAutoSubtitles.size === 0)
+  ) {
+    return { items, touchedPaths: [] };
+  }
+  const touchedPaths: string[] = [];
+  const nextItems = items.map((item) => {
+    const nextExternalSubtitles = hydrateAutoDownloadedSubtitles(
+      item,
+      config,
+      persistedAutoSubtitles
+    );
+    const relKey = normalizePosixRelativePath(item.relativePath);
+    const prev = previousItemsByPath?.get(relKey);
+    const dbOverride = persistedTrackOverrides?.get(relKey);
+    const validPrev =
+      prev && prev.probe.sizeBytes === item.probe.sizeBytes ? prev.trackSelection : undefined;
+    const validDb =
+      dbOverride && dbOverride.sizeBytes === item.probe.sizeBytes
+        ? dbOverride.trackSelection
+        : undefined;
+    const saved = validPrev ?? validDb;
+    if (!saved) {
+      return nextExternalSubtitles === item.externalSubtitles
+        ? item
+        : { ...item, externalSubtitles: nextExternalSubtitles };
+    }
+    if (validDb) {
+      touchedPaths.push(relKey);
+    }
+
+    let updatedTrackSelection = item.trackSelection;
+    if (saved.audioFilterCustomized) {
+      const merged = buildMergedTrackSelection(updatedTrackSelection, saved);
+      const validInternalOrders = new Set(item.probe.subtitleStreams.map((s) => s.streamOrder));
+      const validExternalNames = new Set(nextExternalSubtitles.map((s) => s.path));
+      updatedTrackSelection = {
+        ...merged,
+        includedInternalSubtitles: saved.includedInternalSubtitles.filter((ord) =>
+          validInternalOrders.has(ord)
+        ),
+        externalSubtitleOrder: saved.externalSubtitleOrder.filter((name) =>
+          validExternalNames.has(name)
+        )
+      };
+    } else if (saved.skipAutoSubtitles !== undefined) {
+      updatedTrackSelection = {
+        ...updatedTrackSelection,
+        skipAutoSubtitles: saved.skipAutoSubtitles
+      };
+    }
+    if (saved.audioNormalization) {
+      updatedTrackSelection = {
+        ...updatedTrackSelection,
+        audioNormalization: saved.audioNormalization
+      };
+    }
+    if (
+      updatedTrackSelection === item.trackSelection &&
+      nextExternalSubtitles === item.externalSubtitles
+    ) {
+      return item;
+    }
+
+    const baseNoExt = path.basename(item.fileName, path.extname(item.fileName));
+    const tags = extractPlexTags(baseNoExt, item.probe, {
+      trackSelection: updatedTrackSelection
+    });
+    return {
+      ...item,
+      externalSubtitles: nextExternalSubtitles,
+      trackSelection: updatedTrackSelection,
+      tags
+    };
+  });
+  return { items: nextItems, touchedPaths };
+}
+
 export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): Promise<void> {
   const scanJobId = asJobId('scan');
   const lookupCache = new Map<string, readonly MetadataCandidate[]>();
@@ -1213,19 +1434,35 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
         }
       }
     );
+    const { items: restoredScanned, touchedPaths } = preserveUserTrackSelectionsOnRescan(
+      rawScanned,
+      options.config,
+      options.previousItemsByPath,
+      options.persistedTrackOverrides,
+      options.persistedAutoSubtitles
+    );
+    if (touchedPaths.length > 0) {
+      options.onTouchTrackOverrides?.(touchedPaths);
+    }
     if (options.isCancelled()) {
-      options.onCancelledItems(rawScanned);
+      options.onCancelledItems(restoredScanned);
       return;
     }
     if (options.etaPredictor) {
       options.onLog('info', options.etaPredictor.formatBaselineSummaryLog());
     }
 
-    const emitter = createParallelScanProgressEmitter(scanJobId, rawScanned.length, options);
-    const [audioItems, metadataAndSubItems] = await Promise.all([
-      runScanAudioAnalysisPhase(rawScanned, options, emitter),
-      runMetadataAndSubtitlesBranch(rawScanned, lookupCache, options, emitter)
-    ]);
+    const emitter = createParallelScanProgressEmitter(scanJobId, restoredScanned.length, options);
+    let audioItems: readonly ScannedItem[];
+    let metadataAndSubItems: readonly ScannedItem[];
+    try {
+      [audioItems, metadataAndSubItems] = await Promise.all([
+        runScanAudioAnalysisPhase(restoredScanned, options, emitter),
+        runMetadataAndSubtitlesBranch(restoredScanned, lookupCache, options, emitter)
+      ]);
+    } finally {
+      emitter.dispose();
+    }
 
     if (options.isCancelled()) {
       options.onCancelledItems(
@@ -1234,7 +1471,7 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
       return;
     }
 
-    const merged = mergeAudioAndMetadataItems(rawScanned, audioItems, metadataAndSubItems);
+    const merged = mergeAudioAndMetadataItems(restoredScanned, audioItems, metadataAndSubItems);
     await options.onCompleted(merged);
   } catch (err) {
     if (options.isCancelled()) {

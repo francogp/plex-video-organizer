@@ -384,4 +384,30 @@ describe('libraryVerifier domain', () => {
       }
     ]);
   });
+
+  it('detects all standard non-MKV video extensions (including .mpg, .mpeg, .vob, .wtv, .rmvb) as NON_MKV_CONTAINER', () => {
+    const nonMkvExtensions = [
+      '.mpg',
+      '.mpeg',
+      '.vob',
+      '.asf',
+      '.ogv',
+      '.3gp',
+      '.divx',
+      '.mts',
+      '.wtv',
+      '.rmvb'
+    ];
+    for (const ext of nonMkvExtensions) {
+      const entry = buildMovieVerificationEntry({
+        category: 'movies',
+        currentRootName: 'Malcolm Sample (2000) {imdb-tt0000009}',
+        resolvedTitle: 'Malcolm Sample',
+        resolvedYear: 2000,
+        imdbId: asImdbId('tt0000009'),
+        files: [`Malcolm Sample (2000) {imdb-tt0000009}${ext}`]
+      });
+      expect(entry?.issues).toContain('NON_MKV_CONTAINER');
+    }
+  });
 });

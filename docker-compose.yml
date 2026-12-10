@@ -25,21 +25,18 @@ services:
       OPENSUBTITLES_USERNAME: '${OPENSUBTITLES_USERNAME:-}'
       OPENSUBTITLES_PASSWORD: '${OPENSUBTITLES_PASSWORD:-}'
       SUBDL_API_KEY: '${SUBDL_API_KEY:-}'
+      HOST_CONFIG_DIR: '${CONFIG_DIR}'
+      HOST_MEDIA_ROOT: '${MEDIA_ROOT}'
       CONFIG_DIR: /config
-      INPUT_DIR: /data/input
-      BACKUP_DIR: /data/backup
-      OUTPUT_MOVIES_DIR: /data/output/movies
-      OUTPUT_ANIMATED_MOVIES_DIR: /data/output/animated-movies
-      OUTPUT_TV_SHOWS_DIR: /data/output/tv-shows
-      OUTPUT_ANIMATED_SERIES_DIR: /data/output/animated-series
+      INPUT_DIR: '/data/${INPUT_SUBDIR:-input}'
+      BACKUP_DIR: '/data/${BACKUP_SUBDIR:-backup}'
+      OUTPUT_MOVIES_DIR: '/data/${OUTPUT_MOVIES_SUBDIR:-output/movies}'
+      OUTPUT_ANIMATED_MOVIES_DIR: '/data/${OUTPUT_ANIMATED_MOVIES_SUBDIR:-output/animated-movies}'
+      OUTPUT_TV_SHOWS_DIR: '/data/${OUTPUT_TV_SHOWS_SUBDIR:-output/tv-shows}'
+      OUTPUT_ANIMATED_SERIES_DIR: '/data/${OUTPUT_ANIMATED_SERIES_SUBDIR:-output/animated-series}'
     volumes:
       - '${CONFIG_DIR:?Set CONFIG_DIR in .env to a writable host directory}:/config'
-      - '${INPUT_DIR:?Set INPUT_DIR in .env to your staging host directory}:/data/input'
-      - '${BACKUP_DIR:?Set BACKUP_DIR in .env to your backup host directory}:/data/backup'
-      - '${OUTPUT_MOVIES_DIR:?Set OUTPUT_MOVIES_DIR in .env to your movies output host directory}:/data/output/movies'
-      - '${OUTPUT_ANIMATED_MOVIES_DIR:?Set OUTPUT_ANIMATED_MOVIES_DIR in .env to your animated movies output host directory}:/data/output/animated-movies'
-      - '${OUTPUT_TV_SHOWS_DIR:?Set OUTPUT_TV_SHOWS_DIR in .env to your TV shows output host directory}:/data/output/tv-shows'
-      - '${OUTPUT_ANIMATED_SERIES_DIR:?Set OUTPUT_ANIMATED_SERIES_DIR in .env to your animated series output host directory}:/data/output/animated-series'
+      - '${MEDIA_ROOT:?Set MEDIA_ROOT in .env to your shared media root directory}:/data'
     healthcheck:
       test:
         [

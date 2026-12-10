@@ -532,7 +532,17 @@ describe('Client Modals & App', () => {
         audioStreams: [],
         subtitleStreams: []
       },
-      externalSubtitles: [],
+      externalSubtitles: [
+        {
+          path: '/input/preview.spa.srt',
+          relativePath: 'preview.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
       candidates: [],
       trackSelection: {
         audioTracks: [],
@@ -609,6 +619,78 @@ describe('Client Modals & App', () => {
 
     await wrapper.find('button[aria-label="Close subtitle preview"]').trigger('click');
     expect(wrapper.vm.closeCount).toBe(1);
+    wrapper.unmount();
+  });
+
+  it('SubtitlePreviewModal supports plain Video Preview without external subtitles and BaseModalShell tracks bulk mutations opt-in only', async () => {
+    const plainItem: ScannedItem = {
+      id: asItemId('preview-plain'),
+      sourcePath: '/input/plain.mkv',
+      relativePath: 'plain.mkv',
+      fileName: 'plain.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      parsedTitle: 'Plain',
+      tags: [],
+      include: true,
+      episodeOrder: 'aired',
+      probe: {
+        sizeBytes: 1000,
+        formatName: 'matroska',
+        durationSeconds: 60,
+        bitrateBps: 1_000_000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const { useOrganizerStore } = await import('../../src/client/stores/organizerStore.ts');
+    const store = useOrganizerStore();
+    store.bulkMutationLabel = 'Applying tracks';
+
+    const previewWrapper = mount(SubtitlePreviewModal, {
+      props: { item: plainItem }
+    });
+    await nextTick();
+    expect(previewWrapper.find('h2').text()).toBe('Video Preview');
+    expect(previewWrapper.find('track').exists()).toBe(false);
+    expect(previewWrapper.find('#subtitle-preview-cc-btn').exists()).toBe(false);
+    // Unrelated modal without trackBulkMutations must NOT show bulk progress or block close
+    expect(previewWrapper.find('.vo-operator-modal__progress').exists()).toBe(false);
+    await previewWrapper.find('.vo-operator-modal__close').trigger('click');
+    expect(previewWrapper.emitted('close')).toHaveLength(1);
+    previewWrapper.unmount();
+
+    const closeSpy = vi.fn();
+    const bulkShell = mount(BaseModalShell, {
+      props: { open: true, title: 'Track Inspector', trackBulkMutations: true },
+      slots: { default: '<p>Body</p>', footer: '<button type="button">Save</button>' },
+      attrs: { onClose: closeSpy }
+    });
+    await nextTick();
+    expect(bulkShell.find('.vo-operator-modal__progress').text()).toContain('Applying tracks…');
+    expect(bulkShell.find('.vo-operator-modal__body').attributes('aria-busy')).toBe('true');
+    expect(bulkShell.find('.vo-operator-modal__close').attributes('disabled')).toBeDefined();
+    await bulkShell.find('.vo-operator-modal__close').trigger('click');
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    store.bulkMutationLabel = null;
+    await nextTick();
+    expect(bulkShell.find('.vo-operator-modal__progress').exists()).toBe(false);
+    await bulkShell.find('.vo-operator-modal__close').trigger('click');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    bulkShell.unmount();
   });
 
   it('SubtitlePickerModal renders >5 candidates, filters by release, and emits download and close', async () => {
@@ -1214,7 +1296,6 @@ describe('Client Modals & App', () => {
       },
       { timeout: 2500 }
     );
-    motionMod.playFlip(motionMod.captureFlipState(panel));
     motionMod.smoothScrollToElement(panel);
     gsap.globalTimeline.progress(1);
     host.unmount();
@@ -1250,5 +1331,70 @@ describe('Client Modals & App', () => {
     host.unmount();
     expect(gsap.getTweensOf(rows[0]!)).toHaveLength(0);
     root.remove();
+  });
+
+  it('TrackInspectorModal toggles skipAutoSubtitles and emits explicit boolean on save', async () => {
+    const item: ScannedItem = {
+      id: asItemId('skip-sub-modal-1'),
+      sourcePath: '/data/input/Gantz.mkv',
+      relativePath: 'Gantz.mkv',
+      fileName: 'Gantz.mkv',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      parsedTitle: 'Gantz',
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 1200,
+        sizeBytes: 1000,
+        bitrateBps: 1000,
+        videoStreams: [{ index: 0, codecName: 'h264', width: 1280, height: 720 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'mp3',
+            language: asIso639_2Code('und'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        skipAutoSubtitles: false
+      },
+      warnings: []
+    };
+
+    const wrapper = mount(TrackInspectorModal, { props: { item } });
+    const checkbox = wrapper.find('#sub-skip-auto-download');
+    expect(checkbox.exists()).toBe(true);
+    await checkbox.setValue(true);
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+
+    const firstSave = wrapper.emitted('save')?.[0];
+    expect((firstSave?.[0] as { skipAutoSubtitles?: boolean } | undefined)?.skipAutoSubtitles).toBe(
+      true
+    );
+
+    await checkbox.setValue(false);
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    const secondSave = wrapper.emitted('save')?.[1];
+    expect(
+      (secondSave?.[0] as { skipAutoSubtitles?: boolean } | undefined)?.skipAutoSubtitles
+    ).toBe(false);
+    wrapper.unmount();
   });
 });

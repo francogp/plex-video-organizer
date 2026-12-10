@@ -1,8 +1,21 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import { DEFAULT_AUDIO_PREFERRED_LANGUAGES } from '../../src/domain/constants.ts';
-import { buildFilteredAudioTracks } from '../../src/domain/trackSelection.ts';
-import { asIso639_2Code, type AudioStreamInfo } from '../../src/domain/types.ts';
+import {
+  hasEffectiveSpanishAudio,
+  needsSpanishSubtitles
+} from '../../src/domain/plexAudioTagExtractor.ts';
+import {
+  buildFilteredAudioTracks,
+  buildMergedTrackSelection
+} from '../../src/domain/trackSelection.ts';
+import {
+  asIso639_2Code,
+  asItemId,
+  type AudioStreamInfo,
+  type ScannedItem,
+  type TrackSelection
+} from '../../src/domain/types.ts';
 
 function makeAudioStream(
   streamOrder: number,
@@ -100,5 +113,119 @@ describe('buildFilteredAudioTracks', () => {
       { order: 3, include: true, def: false },
       { order: 4, include: true, def: true }
     ]);
+  });
+
+  it('merges template tracks by index and prioritizes customized tracks over Dual regex in needsSpanishSubtitles', () => {
+    const merged = buildMergedTrackSelection(
+      {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true },
+          { streamOrder: 1, include: true, language: asIso639_2Code('jpn'), isDefault: false }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [2],
+        externalSubtitleOrder: [],
+        needsUserPrompt: true
+      },
+      {
+        audioTracks: [
+          { streamOrder: 5, include: true, language: asIso639_2Code('spa'), isDefault: true }
+        ],
+        subtitleMergeMode: 'replace',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      }
+    );
+    expect(merged.audioFilterCustomized).toBe(true);
+    expect(merged.needsUserPrompt).toBe(false);
+    expect(merged.subtitleMergeMode).toBe('replace');
+    expect(merged.audioTracks[0]?.language).toBe(asIso639_2Code('spa'));
+
+    const dualEnglishItem: ScannedItem = {
+      id: asItemId('dual-1'),
+      sourcePath: '/input/Movie.Dual.mkv',
+      relativePath: 'Movie.Dual.mkv',
+      fileName: 'Movie.Dual.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      parsedTitle: 'Movie',
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 1024,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [makeAudioStream(0, 'eng', { isDefault: true })],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        audioFilterCustomized: true
+      },
+      warnings: []
+    };
+
+    expect(
+      hasEffectiveSpanishAudio(dualEnglishItem.fileName, dualEnglishItem.probe, {
+        trackSelection: dualEnglishItem.trackSelection
+      })
+    ).toBe(false);
+    expect(needsSpanishSubtitles(dualEnglishItem)).toBe(true);
+
+    const spaAudioItem: ScannedItem = {
+      ...dualEnglishItem,
+      trackSelection: {
+        ...dualEnglishItem.trackSelection,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('spa'), isDefault: true }
+        ]
+      }
+    };
+    expect(needsSpanishSubtitles(spaAudioItem)).toBe(false);
+
+    const skipSubsItem: ScannedItem = {
+      ...dualEnglishItem,
+      trackSelection: {
+        ...dualEnglishItem.trackSelection,
+        skipAutoSubtitles: true
+      }
+    };
+    expect(needsSpanishSubtitles(skipSubsItem)).toBe(false);
+  });
+
+  it('propagates skipAutoSubtitles in buildMergedTrackSelection without clobbering when omitted', () => {
+    const target: TrackSelection = {
+      audioTracks: [
+        { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+      ],
+      subtitleMergeMode: 'keep-and-add',
+      includedInternalSubtitles: [],
+      externalSubtitleOrder: [],
+      needsUserPrompt: false,
+      skipAutoSubtitles: true
+    };
+    const omitTemplate: TrackSelection = {
+      ...target,
+      skipAutoSubtitles: undefined
+    };
+    expect(buildMergedTrackSelection(target, omitTemplate).skipAutoSubtitles).toBe(true);
+
+    const clearTemplate: TrackSelection = {
+      ...target,
+      skipAutoSubtitles: false
+    };
+    expect(buildMergedTrackSelection(target, clearTemplate).skipAutoSubtitles).toBe(false);
   });
 });

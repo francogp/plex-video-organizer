@@ -58,6 +58,7 @@ vi.mock('../../src/server/services/metadata/imdbClient.ts', async (importOrigina
 });
 
 import { buildMovieVerificationEntry } from '../../src/domain/libraryVerifier.ts';
+import { needsSpanishSubtitles } from '../../src/domain/plexAudioTagExtractor.ts';
 import {
   asClientId,
   asImdbId,
@@ -92,7 +93,6 @@ import {
 } from '../../src/server/services/subtitles/subtitleScorer.ts';
 import {
   downloadSubtitleCandidateForItem,
-  hasSpanishSubtitles,
   searchSpanishSubtitlesForItem
 } from '../../src/server/services/subtitles/subtitleService.ts';
 import { computeOpenSubtitlesHash } from '../../src/server/services/subtitles/videoHash.ts';
@@ -282,7 +282,7 @@ describe('subtitles & verifier tag recalculation', () => {
         warnings: []
       };
 
-      expect(hasSpanishSubtitles(item)).toBe(false);
+      expect(needsSpanishSubtitles(item)).toBe(true);
 
       const mockFetch: typeof fetch = async (input) => {
         const url =

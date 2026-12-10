@@ -1,10 +1,4 @@
-import { ensureValidAudioTrackSelection } from '../../domain/trackSelection.ts';
-import type {
-  OrganizerStatePayload,
-  SseLogEvent,
-  SseProgressEvent,
-  TrackSelection
-} from '../../domain/types.ts';
+import type { OrganizerStatePayload, SseLogEvent, SseProgressEvent } from '../../domain/types.ts';
 
 export interface ApiErrorEnvelope {
   readonly error?: string;
@@ -88,28 +82,5 @@ export function createOrganizerSseSource(
       }
       source.close();
     }
-  };
-}
-
-export function buildMergedTrackSelection(
-  target: TrackSelection,
-  template: TrackSelection
-): TrackSelection {
-  return {
-    ...target,
-    subtitleMergeMode: template.subtitleMergeMode,
-    needsUserPrompt: false,
-    audioFilterCustomized: true,
-    audioTracks: ensureValidAudioTrackSelection(
-      target.audioTracks.map((t, idx) => {
-        const src = template.audioTracks[idx];
-        return {
-          ...t,
-          include: src?.include ?? t.include,
-          language: src?.language ?? t.language,
-          isDefault: src?.isDefault ?? t.isDefault
-        };
-      })
-    )
   };
 }

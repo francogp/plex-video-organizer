@@ -10,6 +10,7 @@ export interface TracksSummary {
   readonly hasConflict: boolean;
   readonly conflictText: string;
   readonly missingSpanishSubs: boolean;
+  readonly skipAutoSubtitles?: boolean;
 }
 
 defineProps<{
@@ -40,14 +41,21 @@ defineProps<{
       </div>
     </div>
     <div
-      v-if="summary.hasConflict || summary.addedCount > 0 || summary.missingSpanishSubs"
+      v-if="
+        summary.hasConflict ||
+        summary.addedCount > 0 ||
+        summary.missingSpanishSubs ||
+        summary.skipAutoSubtitles
+      "
       class="vo-tracks-inline-status"
       :title="
         summary.hasConflict
           ? summary.conflictText
-          : summary.missingSpanishSubs
-            ? 'No Spanish (spa) subtitles in external files or embedded streams'
-            : `Adding external subtitles: ${summary.addedText}`
+          : summary.skipAutoSubtitles
+            ? 'Automatic Spanish subtitle downloads disabled'
+            : summary.missingSpanishSubs
+              ? 'No Spanish (spa) subtitles in external files or embedded streams'
+              : `Adding external subtitles: ${summary.addedText}`
       "
     >
       <span v-if="summary.hasConflict" class="vo-audio-option vo-audio-option--bad">
@@ -71,6 +79,12 @@ defineProps<{
       <span v-if="summary.missingSpanishSubs" class="vo-audio-option vo-audio-option--warning">
         <span aria-hidden="true">⚠</span>
         <span>No spa</span>
+      </span>
+      <span
+        v-else-if="summary.skipAutoSubtitles && !summary.hasConflict"
+        class="vo-audio-option vo-audio-option--neutral"
+      >
+        <span>Subs off</span>
       </span>
     </div>
   </div>

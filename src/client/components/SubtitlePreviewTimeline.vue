@@ -1,17 +1,23 @@
 <script setup lang="ts">
-const props = defineProps<{
-  readonly clockText: string;
-  readonly totalDurationText: string;
-  readonly totalDurationSeconds: number;
-  readonly sliderValueSeconds: number;
-  readonly isBuffering: boolean;
-  readonly bufferingStatusLabel: string;
-  readonly isPlaying: boolean;
-  readonly quickSeekSteps: readonly number[];
-  readonly subtitlesEnabled: boolean;
-  readonly isMuted: boolean;
-  readonly fastMode: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    readonly clockText: string;
+    readonly totalDurationText: string;
+    readonly totalDurationSeconds: number;
+    readonly sliderValueSeconds: number;
+    readonly isBuffering: boolean;
+    readonly bufferingStatusLabel: string;
+    readonly isPlaying: boolean;
+    readonly quickSeekSteps: readonly number[];
+    readonly hasSubtitles?: boolean;
+    readonly subtitlesEnabled: boolean;
+    readonly isMuted: boolean;
+    readonly fastMode: boolean;
+  }>(),
+  {
+    hasSubtitles: true
+  }
+);
 
 const emit = defineEmits<{
   'scrubber-input': [event: Event];
@@ -72,6 +78,7 @@ const emit = defineEmits<{
       </button>
       <div class="vo-preview-timeline__spacer" />
       <button
+        v-if="props.hasSubtitles"
         id="subtitle-preview-cc-btn"
         type="button"
         class="vo-btn"

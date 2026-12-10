@@ -21,7 +21,7 @@ Backend Maintainers.
 
 ## Key Files
 
-- [config.ts](config.ts): Valibot `.env` validation, `resolveHostKey` (`SERVER_ID` or hardware fingerprint for ETA isolation), `resolveServerTag` (per-server temp file isolation), `resolvePortableInputPath`, and container mount path mapping.
+- [config.ts](config.ts): Valibot `.env` validation (supporting both explicit `*_DIR` overrides and `MEDIA_ROOT` + `*_SUBDIR` resolution with traversal guards), `buildDisplayMountPathsMap` (`HOST_CONFIG_DIR` / `HOST_MEDIA_ROOT` for Docker UI mount display), `inspectMountAtomicRenameCapability` (`fs.stat().dev` cross-device diagnostics), `resolveHostKey`, `resolveServerTag`, `resolvePortableInputPath`, and container mount path mapping.
 - [routes.ts](routes.ts): Native `node:http` router for `/api/*`, SSE `/api/events`, and static `dist/`.
 - [index.ts](index.ts): Server entrypoint.
 

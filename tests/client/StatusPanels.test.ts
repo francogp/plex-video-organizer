@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vite-plus/test';
-import { defineComponent, h, nextTick, ref, TransitionGroup } from 'vue';
+import { defineComponent, h, nextTick, ref } from 'vue';
 
 import AppHeader from '../../src/client/components/AppHeader.vue';
 import OrganizerStatusBar from '../../src/client/components/OrganizerStatusBar.vue';
@@ -13,7 +13,7 @@ import {
   getPhaseFallbackStage,
   parseTaskDisplay
 } from '../../src/client/utils/progressDisplay.ts';
-import { asItemId, asJobId } from '../../src/domain/types.ts';
+import { asItemId, asJobId, type ActiveParallelTask } from '../../src/domain/types.ts';
 
 describe('StatusPanels', () => {
   it('ParallelTasksList renders nothing when empty and renders task rows with percentages', () => {
@@ -680,21 +680,9 @@ describe('StatusPanels', () => {
     expect(wrapper.emitted('update:activeTab')?.[0]).toEqual(['verifier']);
   });
 
-  it('ParallelTasksList bypasses leaving animations when document.hidden is true and pins leaving cards out of grid flow when visible', async () => {
-    let hidden = true;
-    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
-    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
-      this: HTMLElement
-    ) {
-      if (this.classList.contains('vo-progress__files')) {
-        const count = this.querySelectorAll('.vo-progress__file').length;
-        return count * 60;
-      }
-      return 60;
-    });
-
+  it('ParallelTasksList reuses slot DOM nodes across fast updates and resets minHeight when drained', async () => {
     try {
-      const tasks = ref([
+      const tasks = ref<ActiveParallelTask[]>([
         { slot: 0, itemId: asItemId('h-0'), fileName: 'A0.mkv', percent: 10 },
         { slot: 1, itemId: asItemId('h-1'), fileName: 'B0.mkv', percent: 20 }
       ]);
@@ -703,16 +691,10 @@ describe('StatusPanels', () => {
           return () => h(ParallelTasksList, { tasks: tasks.value });
         }
       });
-      const wrapper = mount(Host, {
-        global: {
-          stubs: {
-            'transition-group': false
-          }
-        },
-        attachTo: document.body
-      });
+      const wrapper = mount(Host, { attachTo: document.body });
       await nextTick();
 
+      const firstSlotNode = wrapper.findAll('.vo-progress__file')[0]?.element;
       for (let i = 1; i <= 10; i += 1) {
         tasks.value = [
           {
@@ -732,38 +714,18 @@ describe('StatusPanels', () => {
       }
 
       expect(wrapper.findAll('.vo-progress__file')).toHaveLength(2);
-      expect(wrapper.findAll('.vo-progress__file[data-leaving="true"]')).toHaveLength(0);
-      const listEl = wrapper.find('.vo-progress__files').element as HTMLElement;
-      expect(Number.parseFloat(listEl.style.minBlockSize)).toBeLessThanOrEqual(120);
+      expect(wrapper.findAll('.vo-progress__file')[0]?.element).toBe(firstSlotNode);
 
-      // Now switch to visible tab and remove one task: leaving card must leave grid flow immediately
-      hidden = false;
-      tasks.value = [{ slot: 1, itemId: asItemId('h-b-10'), fileName: 'B10.mkv', percent: 50 }];
+      tasks.value = [];
       await nextTick();
-
-      const leaving = wrapper.find('.vo-progress__file[data-leaving="true"]');
-      expect(leaving.exists()).toBe(true);
-      const leavingEl = leaving.element as HTMLElement;
-      expect(leavingEl.style.position).toBe('absolute');
-      expect(leavingEl.style.boxSizing).toBe('border-box');
-      expect(leavingEl.style.pointerEvents).toBe('none');
-      expect(leavingEl.style.top).toMatch(/^\d+px$/);
-      expect(leavingEl.style.left).toMatch(/^\d+px$/);
-      expect(leavingEl.style.width).toMatch(/^\d+px$/);
-
-      // Invoke @leave-cancelled directly to verify cleanup of leaving styles
-      wrapper.findComponent(TransitionGroup).vm.$emit('leave-cancelled', leavingEl);
-      await nextTick();
-      expect(wrapper.findAll('.vo-progress__file[data-leaving="true"]')).toHaveLength(0);
-      expect(leavingEl.style.position).toBe('');
-      expect(leavingEl.style.top).toBe('');
+      expect(wrapper.find('.vo-progress__files').exists()).toBe(false);
       wrapper.unmount();
     } finally {
       vi.restoreAllMocks();
     }
   });
 
-  it('ParallelTasksList hides Skip when canSkip is false, uses taskKey, and clears motion on enter-cancelled', async () => {
+  it('ParallelTasksList hides Skip when canSkip is false and uses stable slot taskKey', () => {
     const wrapper = mount(ParallelTasksList, {
       props: {
         canSkip: true,
@@ -771,7 +733,7 @@ describe('StatusPanels', () => {
           {
             slot: 0,
             itemId: asItemId('audio-1'),
-            taskKey: 'audio:audio-1',
+            taskKey: 'audio:0',
             canSkip: true,
             fileName: 'Audio.mkv',
             percent: 40,
@@ -792,12 +754,6 @@ describe('StatusPanels', () => {
     expect(wrapper.findAll('.vo-progress__file')).toHaveLength(2);
     expect(wrapper.find('#parallel-task-skip-audio-1').exists()).toBe(true);
     expect(wrapper.find('#parallel-task-skip-meta-1').exists()).toBe(false);
-
-    const cardEl = wrapper.find('.vo-progress__file').element as HTMLElement;
-    cardEl.style.opacity = '0.35';
-    wrapper.findComponent(TransitionGroup).vm.$emit('enter-cancelled', cardEl);
-    await nextTick();
-    expect(cardEl.style.opacity).toBe('');
     wrapper.unmount();
   });
 

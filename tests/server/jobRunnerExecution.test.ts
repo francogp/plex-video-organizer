@@ -2047,4 +2047,241 @@ describe('JobRunner execution pipeline', () => {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it('persists bulk trackSelectionTemplate overrides across reload+rescan and skips Spanish subtitle download when audio is spa', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-exec-track-persist-'));
+    const subsMod = await import('../../src/server/services/subtitles/subtitleService.ts');
+    const searchSubsSpy = vi.spyOn(subsMod, 'searchSpanishSubtitlesForItem').mockResolvedValue([]);
+
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const movieOutDir = path.join(tmpDir, 'movies');
+      const tvOutDir = path.join(tmpDir, 'tv');
+      const configDir = path.join(tmpDir, 'config');
+      await Promise.all([
+        fs.mkdir(inputDir, { recursive: true }),
+        fs.mkdir(movieOutDir, { recursive: true }),
+        fs.mkdir(tvOutDir, { recursive: true }),
+        fs.mkdir(configDir, { recursive: true })
+      ]);
+
+      await fs.writeFile(path.join(inputDir, 'Show - s01e01.mp4'), 'ep1');
+      await fs.writeFile(path.join(inputDir, 'Show - s01e02.mp4'), 'ep2');
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: movieOutDir,
+        OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: movieOutDir,
+        OUTPUT_TV_SHOWS_DIR: tvOutDir,
+        OUTPUT_ANIMATED_SERIES_DIR: tvOutDir,
+        AUTO_DOWNLOAD_SUBTITLES: 'true'
+      });
+
+      const runner1 = new JobRunner(cfg);
+      await runner1.init();
+      const clientId = asClientId('c1:persist-tracks');
+      runner1.startScan(clientId);
+      await vi.waitFor(() => {
+        expect(runner1.getState().phase).toBe('READY');
+      });
+
+      const initialItems = runner1.getState().items;
+      expect(initialItems).toHaveLength(2);
+      const rev = runner1.getState().revision;
+
+      await runner1.patchItemsBulk(
+        clientId,
+        rev,
+        initialItems.map((i) => i.id),
+        {
+          trackSelectionTemplate: {
+            audioTracks: [
+              { streamOrder: 0, include: true, language: asIso639_2Code('spa'), isDefault: true }
+            ],
+            subtitleMergeMode: 'keep-and-add',
+            includedInternalSubtitles: [],
+            externalSubtitleOrder: [],
+            needsUserPrompt: false,
+            audioFilterCustomized: true
+          }
+        }
+      );
+
+      // Simulate server restart / page reload with fresh JobRunner + rescan
+      searchSubsSpy.mockClear();
+      const runner2 = new JobRunner(cfg);
+      await runner2.init();
+      runner2.startScan(asClientId('c2:rescan'));
+      await vi.waitFor(() => {
+        expect(runner2.getState().phase).toBe('READY');
+      });
+
+      const rescanned = runner2.getState().items;
+      expect(rescanned).toHaveLength(2);
+      expect(
+        rescanned.every((i) => i.trackSelection.audioTracks[0]?.language === asIso639_2Code('spa'))
+      ).toBe(true);
+      expect(rescanned.every((i) => i.trackSelection.audioFilterCustomized === true)).toBe(true);
+      expect(rescanned.every((i) => i.tags.includes('Spanish Audio'))).toBe(true);
+      expect(searchSubsSpy).not.toHaveBeenCalled();
+    } finally {
+      searchSubsSpy.mockRestore();
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('persists skipAutoSubtitles across rescans and deletes only auto-downloaded subtitles (never user or manual)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-skip-subs-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const outputDir = path.join(tmpDir, 'output');
+    const configDir = path.join(tmpDir, 'config');
+    const showDir = path.join(inputDir, 'Gantz (2004)', 'Season 01');
+    await fs.mkdir(showDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    const autoFile = path.join(showDir, 'Gantz (2004) - s01e01.mkv');
+    const userFile = path.join(showDir, 'Gantz (2004) - s01e02.mkv');
+    const manualFile = path.join(showDir, 'Gantz (2004) - s01e03.mkv');
+    const spaAudioFile = path.join(showDir, 'Gantz (2004) - s01e04.mkv');
+    const userSrtPath = path.join(showDir, 'Gantz (2004) - s01e02.spa.srt');
+    await fs.writeFile(autoFile, 'v1');
+    await fs.writeFile(userFile, 'v2');
+    await fs.writeFile(manualFile, 'v3');
+    await fs.writeFile(spaAudioFile, 'v4');
+    await fs.writeFile(userSrtPath, '1\n00:00:00,000 --> 00:00:01,000\nUser sub\n');
+
+    const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+    vi.mocked(ffmpegMod.probeMedia).mockResolvedValue(MOCK_PROBE);
+    const searchSubsSpy = vi.fn(async () => [
+      {
+        id: 'cand-1',
+        provider: 'gestdown' as const,
+        language: asIso639_2Code('spa'),
+        variant: 'neutral' as const,
+        releaseName: 'Gantz.WEB',
+        downloadUrl: 'https://example.com/sub.srt',
+        hashMatch: true,
+        score: 900
+      }
+    ]);
+    const downloadSubSpy = vi.fn(async (item: { fileName: string; sourcePath: string }) => {
+      const stem = path.basename(item.fileName, path.extname(item.fileName));
+      const targetPath = path.join(path.dirname(item.sourcePath), `${stem}.spa.srt`);
+      await fs.writeFile(targetPath, '1\n00:00:00,000 --> 00:00:01,000\nApp sub\n');
+      return {
+        path: targetPath,
+        relativePath: path.relative(inputDir, targetPath),
+        extension: '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false,
+        downloadedFrom: 'gestdown' as const
+      };
+    });
+
+    const { JobRunner } = await import('../../src/server/services/jobRunner.ts');
+    try {
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: outputDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: outputDir,
+        OUTPUT_TV_SHOWS_DIR: outputDir,
+        OUTPUT_ANIMATED_SERIES_DIR: outputDir
+      });
+
+      const runner1 = new JobRunner(cfg, {
+        autoDownloadSubtitles: true,
+        searchSubtitles: searchSubsSpy,
+        downloadSubtitle: downloadSubSpy
+      });
+      await runner1.init();
+      const clientId = asClientId('c1:skip-subs');
+      runner1.startScan(clientId);
+      await vi.waitFor(() => {
+        expect(runner1.getState().phase).toBe('READY');
+      });
+
+      const findByName = (items: readonly { fileName: string }[], name: string) =>
+        items.find(
+          (i) => i.fileName === name
+        )! as (typeof runner1.getState)['arguments'] extends never
+          ? never
+          : ReturnType<typeof runner1.getState>['items'][number];
+
+      const items1 = runner1.getState().items;
+      const itemAuto = findByName(items1, 'Gantz (2004) - s01e01.mkv');
+      const itemUser = findByName(items1, 'Gantz (2004) - s01e02.mkv');
+      const itemManual = findByName(items1, 'Gantz (2004) - s01e03.mkv');
+      const itemSpaAudio = findByName(items1, 'Gantz (2004) - s01e04.mkv');
+
+      const autoSrtPath = path.join(showDir, 'Gantz (2004) - s01e01.spa.srt');
+      const spaAudioSrtPath = path.join(showDir, 'Gantz (2004) - s01e04.spa.srt');
+      expect(searchSubsSpy).toHaveBeenCalled();
+      expect(downloadSubSpy).toHaveBeenCalled();
+      await expect(fs.access(autoSrtPath)).resolves.toBeUndefined();
+      await expect(fs.access(spaAudioSrtPath)).resolves.toBeUndefined();
+
+      // Re-download s01e03 manually via downloadItemSubtitle so its provenance becomes 'manual'
+      await runner1.downloadItemSubtitle(clientId, runner1.getState().revision, itemManual.id);
+      const manualSrtPath = path.join(showDir, 'Gantz (2004) - s01e03.spa.srt');
+      await expect(fs.access(manualSrtPath)).resolves.toBeUndefined();
+
+      // Enable skipAutoSubtitles on s01e01 (auto), s01e02 (user), and s01e03 (manual)
+      await runner1.patchItemsBulk(
+        clientId,
+        runner1.getState().revision,
+        [itemAuto.id, itemUser.id, itemManual.id],
+        {
+          trackSelectionTemplate: {
+            ...itemAuto.trackSelection,
+            skipAutoSubtitles: true
+          }
+        }
+      );
+
+      // Switch s01e04 audio to Spanish ('spa') -> should also delete its auto-downloaded .spa.srt
+      await runner1.patchItem(clientId, runner1.getState().revision, itemSpaAudio.id, {
+        trackSelection: {
+          ...itemSpaAudio.trackSelection,
+          audioFilterCustomized: true,
+          audioTracks: [
+            { streamOrder: 0, include: true, language: asIso639_2Code('spa'), isDefault: true }
+          ]
+        }
+      });
+
+      // Auto-downloaded subtitles for s01e01 and s01e04 must be deleted from disk
+      await expect(fs.access(autoSrtPath)).rejects.toThrow(/ENOENT/i);
+      await expect(fs.access(spaAudioSrtPath)).rejects.toThrow(/ENOENT/i);
+      // User-created (s01e02) and manually picked (s01e03) subtitles must remain on disk
+      await expect(fs.access(userSrtPath)).resolves.toBeUndefined();
+      await expect(fs.access(manualSrtPath)).resolves.toBeUndefined();
+
+      // Restart and rescan -> skipAutoSubtitles must persist and not re-download s01e01 or s01e04
+      searchSubsSpy.mockClear();
+      downloadSubSpy.mockClear();
+      const runner2 = new JobRunner(cfg, {
+        autoDownloadSubtitles: true,
+        searchSubtitles: searchSubsSpy,
+        downloadSubtitle: downloadSubSpy
+      });
+      await runner2.init();
+      runner2.startScan(asClientId('c2:skip-rescan'));
+      await vi.waitFor(() => {
+        expect(runner2.getState().phase).toBe('READY');
+      });
+
+      const rescannedAuto = findByName(runner2.getState().items, 'Gantz (2004) - s01e01.mkv');
+      expect(rescannedAuto.trackSelection.skipAutoSubtitles).toBe(true);
+      expect(searchSubsSpy).not.toHaveBeenCalled();
+      expect(downloadSubSpy).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

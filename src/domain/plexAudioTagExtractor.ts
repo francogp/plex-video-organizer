@@ -1,4 +1,10 @@
-import type { AudioStreamInfo, MediaProbeSummary, PlexTagContext } from './types.ts';
+import type {
+  AudioStreamInfo,
+  MediaProbeSummary,
+  PlexTagContext,
+  ScannedItem,
+  TrackSelection
+} from './types.ts';
 
 const SPANISH_AUDIO_REGEX = /\b(latino|espa[nñ]ol|castellano|spanish[\s._-]*audio|dual)\b/i;
 
@@ -104,18 +110,44 @@ export function extractPrimaryAudioTag(
   return `${codecLabel} ${formatAudioChannelLayout(effectiveChannels)}`;
 }
 
+function hasIncludedSpanishTrack(audioTracks: TrackSelection['audioTracks'] | undefined): boolean {
+  return Boolean(audioTracks?.some((track) => track.include && track.language === 'spa'));
+}
+
 /** Returns true when Spanish audio is indicated by filename tokens or effective included audio tracks. */
 export function hasEffectiveSpanishAudio(
   rawName: string,
   probe?: MediaProbeSummary,
   context?: PlexTagContext
 ): boolean {
+  const selectedTracks = context?.trackSelection?.audioTracks;
+  if (
+    context?.trackSelection?.audioFilterCustomized &&
+    selectedTracks &&
+    selectedTracks.length > 0
+  ) {
+    return hasIncludedSpanishTrack(selectedTracks);
+  }
   if (SPANISH_AUDIO_REGEX.test(rawName)) {
     return true;
   }
-  const selectedTracks = context?.trackSelection?.audioTracks;
   if (selectedTracks && selectedTracks.length > 0) {
-    return selectedTracks.some((track) => track.include && track.language === 'spa');
+    return hasIncludedSpanishTrack(selectedTracks);
   }
   return (probe?.audioStreams ?? []).some((stream) => stream.language === 'spa');
+}
+
+/** Returns true when an item has neither Spanish subtitles nor effective Spanish audio. */
+export function needsSpanishSubtitles(item: ScannedItem): boolean {
+  if (item.trackSelection.skipAutoSubtitles) {
+    return false;
+  }
+  const hasInternalSpa = item.probe.subtitleStreams.some((s) => s.language === 'spa');
+  const hasExternalSpa = item.externalSubtitles.some((s) => s.language === 'spa');
+  if (hasInternalSpa || hasExternalSpa) {
+    return false;
+  }
+  return !hasEffectiveSpanishAudio(item.fileName, item.probe, {
+    trackSelection: item.trackSelection
+  });
 }

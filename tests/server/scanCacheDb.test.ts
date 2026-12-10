@@ -52,7 +52,7 @@ describe('scanCacheDb (node:sqlite)', () => {
   it('initializes versioned STRICT tables in-memory, supports upsert/touch, and prunes expired rows', async () => {
     const db = await openScanCacheDb('', ':memory:');
     try {
-      expect(db.getDbVersion()).toBe('20261117201500_add_server_logs_table');
+      expect(db.getDbVersion()).toBe('20261210230000_add_auto_downloaded_subtitles_table');
 
       const t0 = 1_700_000_000_000;
       db.setProbe(
@@ -78,6 +78,39 @@ describe('scanCacheDb (node:sqlite)', () => {
       expect(pruned).toEqual({ probeDeleted: 0, audioDeleted: 1 });
       expect(db.getProbe('Movie.mkv::1024::1000', t15Days)).toBeDefined();
       expect(db.getAudio('Movie.mkv::1024::1000', t15Days)).toBeUndefined();
+
+      db.upsertItemTrackOverrides(
+        [
+          {
+            relativePath: 'Show/ep1.mp4',
+            sizeBytes: 2048,
+            trackSelection: {
+              audioTracks: [
+                {
+                  streamOrder: 0,
+                  include: true,
+                  language: 'spa' as ReturnType<
+                    typeof import('../../src/domain/types.ts').asIso639_2Code
+                  >,
+                  isDefault: true
+                }
+              ],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false,
+              audioFilterCustomized: true
+            }
+          }
+        ],
+        t0
+      );
+      expect(db.getAllItemTrackOverrides().get('Show/ep1.mp4')?.sizeBytes).toBe(2048);
+      db.touchItemTrackOverrides(['Show/ep1.mp4'], t10Days);
+      db.pruneExpired(SCAN_CACHE_RETENTION_MS, t15Days);
+      expect(db.getAllItemTrackOverrides().has('Show/ep1.mp4')).toBe(true);
+      db.deleteItemTrackOverrides(['Show/ep1.mp4']);
+      expect(db.getAllItemTrackOverrides().has('Show/ep1.mp4')).toBe(false);
     } finally {
       db.close();
     }
@@ -372,6 +405,32 @@ describe('scanCacheDb (node:sqlite)', () => {
 
       db.clearActiveRun();
       expect(db.getActiveRun()).toBeNull();
+
+      db.upsertAutoDownloadedSubtitle({
+        storageScope: 'input',
+        relativePath: 'Show/Season 01/Show - s01e01.spa.srt',
+        itemRelativePath: 'Show/Season 01/Show - s01e01.mkv',
+        provider: 'gestdown'
+      });
+      db.upsertAutoDownloadedSubtitle({
+        storageScope: 'config',
+        relativePath: 'item-2.spa.srt',
+        itemRelativePath: 'Movie.mkv',
+        provider: 'yify'
+      });
+      expect(db.getAllAutoDownloadedSubtitles().size).toBe(2);
+
+      // pruneExpired must NOT remove active auto-downloaded subtitle provenance records
+      db.pruneExpired(0, Temporal.Now.instant().epochMilliseconds + 10_000_000);
+      expect(db.getAllAutoDownloadedSubtitles().size).toBe(2);
+
+      db.deleteAutoDownloadedSubtitlesByKeys([
+        { storageScope: 'config', relativePath: 'item-2.spa.srt' }
+      ]);
+      expect(db.getAllAutoDownloadedSubtitles().size).toBe(1);
+
+      db.deleteAutoDownloadedSubtitlesByItems(['Show/Season 01/Show - s01e01.mkv']);
+      expect(db.getAllAutoDownloadedSubtitles().size).toBe(0);
     } finally {
       db.close();
       await fs.rm(tmpDir, { recursive: true, force: true });

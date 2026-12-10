@@ -1,27 +1,49 @@
 <script setup lang="ts">
-import { nextTick, ref, useId, watch } from 'vue';
+import { getActivePinia } from 'pinia';
+import { computed, nextTick, ref, useId, watch } from 'vue';
 
 import {
   animateModalEnter,
   animateModalLeave,
   useModalVars
 } from '../composables/useGsapMotion.ts';
+import { useOrganizerStore } from '../stores/organizerStore.ts';
+import OverallProgressBar from './OverallProgressBar.vue';
 
-const props = defineProps<{
-  readonly open: boolean;
-  readonly title: string;
-  readonly badge?: string;
-  readonly subtitle?: string;
-  readonly ariaLabel?: string;
-  readonly closeAriaLabel?: string;
-  readonly cardClass?: string;
-  readonly maxWidth?: string;
-  readonly zOffset?: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    readonly open: boolean;
+    readonly title: string;
+    readonly badge?: string;
+    readonly subtitle?: string;
+    readonly ariaLabel?: string;
+    readonly closeAriaLabel?: string;
+    readonly cardClass?: string;
+    readonly maxWidth?: string;
+    readonly zOffset?: number;
+    readonly trackBulkMutations?: boolean;
+  }>(),
+  {
+    trackBulkMutations: false
+  }
+);
 
 const emit = defineEmits<{
   close: [];
 }>();
+
+const organizerStore = getActivePinia() ? useOrganizerStore() : null;
+const activeBulkLabel = computed<string | null>(() =>
+  props.open && props.trackBulkMutations ? (organizerStore?.bulkMutationLabel ?? null) : null
+);
+const isModalBusy = computed<boolean>(() => activeBulkLabel.value !== null);
+
+function requestClose(): void {
+  if (isModalBusy.value) {
+    return;
+  }
+  emit('close');
+}
 
 const modalBaseId = useId();
 const modalVars = useModalVars(props.zOffset ?? 0);
@@ -52,7 +74,7 @@ function onBackdropPointerDown(evt: PointerEvent): void {
 
 function onBackdropPointerUp(evt: PointerEvent): void {
   if (pressedOutside && isOutsideCard(evt)) {
-    emit('close');
+    requestClose();
   }
   pressedOutside = false;
 }
@@ -105,8 +127,8 @@ watch(
       tabindex="-1"
       @pointerdown="onBackdropPointerDown"
       @pointerup="onBackdropPointerUp"
-      @cancel.prevent="emit('close')"
-      @keydown.esc.prevent.stop="emit('close')"
+      @cancel.prevent="requestClose"
+      @keydown.esc.prevent.stop="requestClose"
     >
       <div
         ref="cardRef"
@@ -125,26 +147,52 @@ watch(
               {{ props.subtitle }}
             </p>
           </div>
-          <div class="vo-operator-modal__header-actions">
+          <div
+            class="vo-operator-modal__header-actions"
+            :class="{ 'vo-operator-modal__section--busy': isModalBusy }"
+            :inert="isModalBusy"
+            :aria-busy="isModalBusy"
+          >
             <slot name="header-actions" />
             <button
               :id="`${modalBaseId}-close`"
               type="button"
               class="vo-btn vo-operator-modal__close"
               :aria-label="props.closeAriaLabel ?? `Close ${props.title}`"
+              :disabled="isModalBusy"
               title="Close (Esc)"
-              @click="emit('close')"
+              @click="requestClose"
             >
               <span aria-hidden="true">✕</span>
             </button>
           </div>
         </header>
 
-        <div class="vo-operator-modal__body">
+        <div
+          class="vo-operator-modal__body"
+          :class="{ 'vo-operator-modal__section--busy': isModalBusy }"
+          :inert="isModalBusy"
+          :aria-busy="isModalBusy"
+        >
           <slot />
         </div>
 
-        <footer v-if="$slots.footer" class="vo-modal-footer vo-operator-modal__footer">
+        <div
+          v-if="activeBulkLabel"
+          class="vo-operator-modal__progress"
+          role="status"
+          aria-live="polite"
+        >
+          <OverallProgressBar :label="`${activeBulkLabel}…`" :indeterminate="true" />
+        </div>
+
+        <footer
+          v-if="$slots.footer"
+          class="vo-modal-footer vo-operator-modal__footer"
+          :class="{ 'vo-operator-modal__section--busy': isModalBusy }"
+          :inert="isModalBusy"
+          :aria-busy="isModalBusy"
+        >
           <slot name="footer" />
         </footer>
       </div>
@@ -156,7 +204,7 @@ watch(
 .vo-operator-modal {
   display: grid;
   gap: 0;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   padding: 0;
   overflow: hidden;
 }
@@ -230,6 +278,17 @@ watch(
   scrollbar-gutter: stable;
 }
 
+.vo-operator-modal__progress {
+  padding: var(--vo-space-2) var(--vo-space-4);
+  background-color: var(--vo-surface-elevated);
+  border-block-start: 1px solid var(--vo-border);
+}
+
+.vo-operator-modal__section--busy {
+  opacity: 0.65;
+  pointer-events: none;
+}
+
 .vo-operator-modal__footer {
   display: flex;
   flex-wrap: wrap;
@@ -244,6 +303,7 @@ watch(
 @media (width <= 600px) {
   .vo-operator-modal__header,
   .vo-operator-modal__body,
+  .vo-operator-modal__progress,
   .vo-operator-modal__footer {
     padding-inline: var(--vo-space-3);
   }

@@ -34,12 +34,21 @@ const EnvSchema = v.object({
   PUID: PortSchema,
   PGID: PortSchema,
   CONFIG_DIR: v.optional(v.string()),
+  HOST_CONFIG_DIR: v.optional(v.string()),
+  MEDIA_ROOT: v.optional(v.string()),
+  HOST_MEDIA_ROOT: v.optional(v.string()),
   INPUT_DIR: v.optional(v.string()),
+  INPUT_SUBDIR: v.optional(v.string()),
   BACKUP_DIR: v.optional(v.string()),
+  BACKUP_SUBDIR: v.optional(v.string()),
   OUTPUT_MOVIES_DIR: v.optional(v.string()),
+  OUTPUT_MOVIES_SUBDIR: v.optional(v.string()),
   OUTPUT_ANIMATED_MOVIES_DIR: v.optional(v.string()),
+  OUTPUT_ANIMATED_MOVIES_SUBDIR: v.optional(v.string()),
   OUTPUT_TV_SHOWS_DIR: v.optional(v.string()),
+  OUTPUT_TV_SHOWS_SUBDIR: v.optional(v.string()),
   OUTPUT_ANIMATED_SERIES_DIR: v.optional(v.string()),
+  OUTPUT_ANIMATED_SERIES_SUBDIR: v.optional(v.string()),
   OMDB_API_KEY: v.optional(v.string()),
   TVDB_API_KEY: v.optional(v.string()),
   OPENSUBTITLES_API_KEY: v.optional(v.string()),
@@ -55,6 +64,8 @@ export interface AppConfig {
   readonly puid: number;
   readonly pgid: number;
   readonly configDir: string;
+  readonly hostConfigDir?: string;
+  readonly hostMediaRoot?: string;
   readonly inputDir: string;
   readonly backupDir: string;
   readonly outputMoviesDir: string;
@@ -69,25 +80,96 @@ export interface AppConfig {
   readonly subdlApiKey?: string;
 }
 
+function resolveMediaSubdir(
+  mediaRoot: string,
+  rawSubdir: string | undefined,
+  defaultSubdir: string
+): string {
+  const cleaned = (rawSubdir?.trim() || defaultSubdir).replace(/^[/\\]+/, '');
+  const segments = cleaned.split(/[/\\]+/).filter(Boolean);
+  if (segments.includes('..')) {
+    throw new Error(`Invalid media subdir "${rawSubdir ?? defaultSubdir}": ".." is not allowed.`);
+  }
+  const resolvedRoot = path.resolve(mediaRoot);
+  const resolved = path.resolve(resolvedRoot, ...segments);
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  if (resolved !== resolvedRoot && !resolved.startsWith(rootPrefix)) {
+    throw new Error(`Media subdir "${cleaned}" escapes MEDIA_ROOT (${resolvedRoot}).`);
+  }
+  return resolved;
+}
+
+function resolveMountPath(
+  explicitDir: string | undefined,
+  mediaRoot: string | undefined,
+  rawSubdir: string | undefined,
+  defaultSubdir: string,
+  fallbackContainerDir: string
+): string {
+  const trimmedExplicit = explicitDir?.trim();
+  if (trimmedExplicit) {
+    return path.resolve(trimmedExplicit);
+  }
+  if (mediaRoot) {
+    return resolveMediaSubdir(mediaRoot, rawSubdir, defaultSubdir);
+  }
+  return path.resolve(fallbackContainerDir);
+}
+
 /** Parses and validates environment variables into canonical server configuration. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = v.parse(EnvSchema, env);
+  const mediaRoot = parsed.MEDIA_ROOT?.trim() || undefined;
   return {
     serverId: parsed.SERVER_ID?.trim() || undefined,
     appPort: parsed.APP_PORT ?? DEFAULT_APP_PORT,
     devClientPort: parsed.DEV_CLIENT_PORT ?? DEFAULT_DEV_CLIENT_PORT,
     puid: parsed.PUID ?? DEFAULT_PUID,
     pgid: parsed.PGID ?? DEFAULT_PGID,
-    configDir: path.resolve(parsed.CONFIG_DIR || '/config'),
-    inputDir: path.resolve(parsed.INPUT_DIR || '/data/input'),
-    backupDir: path.resolve(parsed.BACKUP_DIR || '/data/backup'),
-    outputMoviesDir: path.resolve(parsed.OUTPUT_MOVIES_DIR || '/data/output/movies'),
-    outputAnimatedMoviesDir: path.resolve(
-      parsed.OUTPUT_ANIMATED_MOVIES_DIR || '/data/output/animated-movies'
+    configDir: path.resolve(parsed.CONFIG_DIR?.trim() || '/config'),
+    hostConfigDir: parsed.HOST_CONFIG_DIR?.trim() || undefined,
+    hostMediaRoot: parsed.HOST_MEDIA_ROOT?.trim() || undefined,
+    inputDir: resolveMountPath(
+      parsed.INPUT_DIR,
+      mediaRoot,
+      parsed.INPUT_SUBDIR,
+      'input',
+      '/data/input'
     ),
-    outputTvShowsDir: path.resolve(parsed.OUTPUT_TV_SHOWS_DIR || '/data/output/tv-shows'),
-    outputAnimatedSeriesDir: path.resolve(
-      parsed.OUTPUT_ANIMATED_SERIES_DIR || '/data/output/animated-series'
+    backupDir: resolveMountPath(
+      parsed.BACKUP_DIR,
+      mediaRoot,
+      parsed.BACKUP_SUBDIR,
+      'backup',
+      '/data/backup'
+    ),
+    outputMoviesDir: resolveMountPath(
+      parsed.OUTPUT_MOVIES_DIR,
+      mediaRoot,
+      parsed.OUTPUT_MOVIES_SUBDIR,
+      'output/movies',
+      '/data/output/movies'
+    ),
+    outputAnimatedMoviesDir: resolveMountPath(
+      parsed.OUTPUT_ANIMATED_MOVIES_DIR,
+      mediaRoot,
+      parsed.OUTPUT_ANIMATED_MOVIES_SUBDIR,
+      'output/animated-movies',
+      '/data/output/animated-movies'
+    ),
+    outputTvShowsDir: resolveMountPath(
+      parsed.OUTPUT_TV_SHOWS_DIR,
+      mediaRoot,
+      parsed.OUTPUT_TV_SHOWS_SUBDIR,
+      'output/tv-shows',
+      '/data/output/tv-shows'
+    ),
+    outputAnimatedSeriesDir: resolveMountPath(
+      parsed.OUTPUT_ANIMATED_SERIES_DIR,
+      mediaRoot,
+      parsed.OUTPUT_ANIMATED_SERIES_SUBDIR,
+      'output/animated-series',
+      '/data/output/animated-series'
     ),
     omdbApiKey: parsed.OMDB_API_KEY?.trim() || undefined,
     tvdbApiKey: parsed.TVDB_API_KEY?.trim() || undefined,
@@ -108,6 +190,47 @@ export function buildMountPathsMap(config: AppConfig): MountPathsMap {
     'animated-movies': config.outputAnimatedMoviesDir,
     'tv-shows': config.outputTvShowsDir,
     'animated-series': config.outputAnimatedSeriesDir
+  };
+}
+
+function projectDisplayMediaPath(containerPath: string, hostMediaRoot?: string): string {
+  if (!hostMediaRoot) {
+    return containerPath;
+  }
+  const normalizedContainer = containerPath.replace(/\\/g, '/');
+  const dataMarkerIdx = normalizedContainer.indexOf('/data');
+  if (dataMarkerIdx < 0) {
+    return containerPath;
+  }
+  const afterData = normalizedContainer.slice(dataMarkerIdx + '/data'.length);
+  if (afterData !== '' && !afterData.startsWith('/')) {
+    return containerPath;
+  }
+  const sep = hostMediaRoot.includes('\\') && !hostMediaRoot.includes('/') ? '\\' : '/';
+  const trimmedRoot = hostMediaRoot.replace(/[/\\]+$/, '');
+  const sub = afterData.replace(/^\/+/, '');
+  if (!sub) {
+    return trimmedRoot || hostMediaRoot;
+  }
+  return `${trimmedRoot}${sep}${sub.split('/').join(sep)}`;
+}
+
+/**
+ * Projects configured roots for UI display (`Mounts` drawer), substituting Docker container
+ * `/config` and `/data/*` paths with `HOST_CONFIG_DIR` and `HOST_MEDIA_ROOT` when set.
+ */
+export function buildDisplayMountPathsMap(config: AppConfig): MountPathsMap {
+  return {
+    configDir: config.hostConfigDir ?? config.configDir,
+    inputDir: projectDisplayMediaPath(config.inputDir, config.hostMediaRoot),
+    backupDir: projectDisplayMediaPath(config.backupDir, config.hostMediaRoot),
+    movies: projectDisplayMediaPath(config.outputMoviesDir, config.hostMediaRoot),
+    'animated-movies': projectDisplayMediaPath(
+      config.outputAnimatedMoviesDir,
+      config.hostMediaRoot
+    ),
+    'tv-shows': projectDisplayMediaPath(config.outputTvShowsDir, config.hostMediaRoot),
+    'animated-series': projectDisplayMediaPath(config.outputAnimatedSeriesDir, config.hostMediaRoot)
   };
 }
 
@@ -138,6 +261,66 @@ export async function validateMountDirectories(config: AppConfig): Promise<reado
     }
   }
   return errors;
+}
+
+export interface MountAtomicRenameReport {
+  readonly allSameDevice: boolean;
+  readonly sameDeviceTargets: readonly string[];
+  readonly crossDeviceTargets: readonly string[];
+  readonly inaccessibleTargets: readonly string[];
+}
+
+/**
+ * Inspects `fs.stat().dev` across `inputDir`, `backupDir`, and all output mounts so startup logs
+ * confirm same-device atomic `fs.rename()` or warn about `EXDEV` cross-device boundaries.
+ */
+export async function inspectMountAtomicRenameCapability(
+  config: AppConfig
+): Promise<MountAtomicRenameReport> {
+  const mounts = buildMountPathsMap(config);
+  let inputDev: number | bigint;
+  try {
+    inputDev = (await fs.stat(mounts.inputDir)).dev;
+  } catch {
+    return {
+      allSameDevice: false,
+      sameDeviceTargets: [],
+      crossDeviceTargets: [],
+      inaccessibleTargets: [`inputDir (${mounts.inputDir})`]
+    };
+  }
+
+  const targets: readonly (readonly [string, string])[] = [
+    ['backupDir', mounts.backupDir],
+    ['movies', mounts.movies],
+    ['animated-movies', mounts['animated-movies']],
+    ['tv-shows', mounts['tv-shows']],
+    ['animated-series', mounts['animated-series']]
+  ];
+
+  const sameDeviceTargets: string[] = [];
+  const crossDeviceTargets: string[] = [];
+  const inaccessibleTargets: string[] = [];
+
+  for (const [label, dirPath] of targets) {
+    try {
+      const targetDev = (await fs.stat(dirPath)).dev;
+      if (targetDev === inputDev) {
+        sameDeviceTargets.push(label);
+      } else {
+        crossDeviceTargets.push(`${label} (${dirPath})`);
+      }
+    } catch {
+      inaccessibleTargets.push(`${label} (${dirPath})`);
+    }
+  }
+
+  return {
+    allSameDevice: crossDeviceTargets.length === 0 && inaccessibleTargets.length === 0,
+    sameDeviceTargets,
+    crossDeviceTargets,
+    inaccessibleTargets
+  };
 }
 
 /** Resolves a stored file path across host boundaries (e.g. Docker `/data/input` vs Windows `inputDir`). */

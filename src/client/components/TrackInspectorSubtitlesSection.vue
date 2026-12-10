@@ -22,12 +22,14 @@ const props = defineProps<{
   readonly subtitleMergeMode: SubtitleMergeMode;
   readonly includedInternalSubtitles: readonly number[];
   readonly externalSubtitleOrder: readonly string[];
+  readonly skipAutoSubtitles: boolean;
 }>();
 
 const emit = defineEmits<{
   'set-merge-mode': [mode: SubtitleMergeMode];
   'toggle-internal': [streamOrder: number, checked: boolean];
   'move-external': [idx: number, delta: -1 | 1];
+  'toggle-skip-auto-subtitles': [skip: boolean];
 }>();
 
 const internalStreamsExpanded = ref(false);
@@ -147,6 +149,25 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           </select>
         </div>
         <p class="vo-hint">{{ mergeModeDescription(props.subtitleMergeMode) }}</p>
+      </div>
+
+      <div class="vo-operator-row vo-sub-merge-top">
+        <label class="vo-control-label">
+          <input
+            id="sub-skip-auto-download"
+            type="checkbox"
+            aria-label="Skip automatic Spanish subtitle downloads (hardcoded subtitles)"
+            :checked="props.skipAutoSubtitles"
+            @change="
+              emit('toggle-skip-auto-subtitles', ($event.target as HTMLInputElement).checked)
+            "
+          />
+          <span>Skip automatic Spanish subtitle downloads (hardcoded subtitles)</span>
+        </label>
+        <p class="vo-hint">
+          Prevents future scans from auto-downloading Spanish subtitles and removes any previously
+          auto-downloaded subtitle (preserves user-created and manually downloaded files).
+        </p>
       </div>
 
       <div

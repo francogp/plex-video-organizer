@@ -12,7 +12,7 @@ import {
   MAX_JOB_RETRY_ATTEMPTS,
   MAX_SERVER_LOG_ENTRIES
 } from '../../domain/constants.ts';
-import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
+import { hasEffectiveSpanishAudio } from '../../domain/plexAudioTagExtractor.ts';
 import { reapplyAudioFilterToItem } from '../../domain/trackSelection.ts';
 import {
   AudioLanguageCodeSchema,
@@ -48,7 +48,9 @@ import {
   type VerifierState
 } from '../../domain/types.ts';
 import {
+  buildDisplayMountPathsMap,
   buildMountPathsMap,
+  inspectMountAtomicRenameCapability,
   resolvePortableInputPath,
   resolveServerTag,
   type AppConfig
@@ -64,13 +66,24 @@ import { initVerifierFixEtaStage } from './libraryVerifierService.ts';
 import { detectFfmpegVersion, probeMedia } from './media/ffmpegRunner.ts';
 import { configureMetadataCache } from './metadata/metadataCache.ts';
 import { runPreflightCheck, type PreflightReport } from './preflight.ts';
-import { openScanCacheDb, withAppDbPathSync, type PersistedActiveRun } from './scanCacheDb.ts';
+import {
+  formatAutoSubtitleCompositeKey,
+  openScanCacheDb,
+  withAppDbPathSync,
+  type AutoDownloadedSubtitleKey,
+  type AutoDownloadedSubtitleRecord,
+  type ItemTrackOverride,
+  type PersistedActiveRun
+} from './scanCacheDb.ts';
 import {
   annotateQueueItemsWithMounts,
   applyBulkPatchToItems,
   applyPatchToItem,
   attachDownloadedSubtitle,
+  buildAutoSubtitleKey,
   executeScanWorkflow,
+  hasTrackOverridePatch,
+  normalizePosixRelativePath,
   searchMetadataCatalog
 } from './scanMetadataService.ts';
 import {
@@ -224,6 +237,18 @@ export class JobRunner {
     }
 
     this.#ffmpegVersion = await detectFfmpegVersion();
+    const atomicReport = await inspectMountAtomicRenameCapability(this.#config);
+    if (atomicReport.allSameDevice) {
+      this.#emitLog(
+        'info',
+        `Atomic rename ready: inputDir shares filesystem device with ${atomicReport.sameDeviceTargets.join(', ')}.`
+      );
+    } else if (atomicReport.crossDeviceTargets.length > 0) {
+      this.#emitLog(
+        'warn',
+        `Cross-device mounts detected (${atomicReport.crossDeviceTargets.join(', ')}) — moves will fall back to copy+unlink (EXDEV). Share a single MEDIA_ROOT:/data bind mount on the same filesystem/dataset (nested ZFS datasets or Btrfs subvolumes also trigger EXDEV).`
+      );
+    }
     if (this.#items.length > 0) {
       this.#items = await annotateQueueItemsWithMounts(this.#items, this.#config);
       this.#phase = 'READY';
@@ -269,7 +294,7 @@ export class JobRunner {
       ffmpegVersion: this.#ffmpegVersion,
       revision: this.#revision,
       lockOwnerClientId: this.#lockOwnerClientId,
-      mountPaths: buildMountPathsMap(this.#config),
+      mountPaths: buildDisplayMountPathsMap(this.#config),
       items: this.#items,
       activeJob: this.#activeJob,
       lastError: this.#lastError,
@@ -622,8 +647,139 @@ export class JobRunner {
     }
   }
 
+  #persistItemTrackOverrides(items: readonly ScannedItem[]): void {
+    const entries = items
+      .filter((item) => Boolean(item.relativePath))
+      .map((item) => ({
+        relativePath: normalizePosixRelativePath(item.relativePath),
+        sizeBytes: item.probe.sizeBytes,
+        trackSelection: item.trackSelection
+      }));
+    this.#withLogDb((db) => {
+      db.upsertItemTrackOverrides(entries);
+    }, 'persist item track overrides');
+  }
+
+  #deleteItemTrackOverrides(items: readonly ScannedItem[]): void {
+    const relPaths = items
+      .map((item) => item.relativePath)
+      .filter((rel): rel is string => Boolean(rel))
+      .map((rel) => normalizePosixRelativePath(rel));
+    this.#withLogDb((db) => {
+      db.deleteItemTrackOverrides(relPaths);
+      db.deleteAutoDownloadedSubtitlesByItems(relPaths);
+    }, 'delete item track overrides');
+  }
+
+  async #tryDeleteAutoSubtitleFile(diskPath: string): Promise<boolean> {
+    try {
+      await fs.unlink(diskPath);
+      return true;
+    } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : '';
+      if (code === 'ENOENT') {
+        return true;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#emitLog('warn', `Could not remove auto-downloaded subtitle (${diskPath}): ${msg}`);
+      return false;
+    }
+  }
+
+  async #cleanupItemAutoSubtitles(
+    item: ScannedItem,
+    autoSubMap: ReadonlyMap<string, AutoDownloadedSubtitleRecord>,
+    keysToDelete: AutoDownloadedSubtitleKey[]
+  ): Promise<{ readonly item: ScannedItem; readonly removedCount: number }> {
+    const shouldClean =
+      Boolean(item.trackSelection.skipAutoSubtitles) ||
+      hasEffectiveSpanishAudio(item.fileName, item.probe, {
+        trackSelection: item.trackSelection
+      });
+    if (!shouldClean || item.externalSubtitles.length === 0) {
+      return { item, removedCount: 0 };
+    }
+
+    const removedPaths = new Set<string>();
+    for (const sub of item.externalSubtitles) {
+      if (sub.downloadOrigin === 'manual') {
+        continue;
+      }
+      const key = buildAutoSubtitleKey(this.#config, sub);
+      const composite = formatAutoSubtitleCompositeKey(key.storageScope, key.relativePath);
+      if (!autoSubMap.has(composite) && sub.downloadOrigin !== 'auto') {
+        continue;
+      }
+      const diskPath =
+        key.storageScope === 'config'
+          ? path.join(this.#config.configDir, 'subtitles', path.basename(key.relativePath))
+          : await resolvePortableInputPath(this.#config, sub.path, sub.relativePath);
+      if (!(await this.#tryDeleteAutoSubtitleFile(diskPath))) {
+        continue;
+      }
+      removedPaths.add(sub.path);
+      keysToDelete.push(key);
+    }
+
+    if (removedPaths.size === 0) {
+      return { item, removedCount: 0 };
+    }
+
+    const nextExternalSubtitles = item.externalSubtitles.filter(
+      (sub) => !removedPaths.has(sub.path)
+    );
+    const hasRemainingDownloaded = nextExternalSubtitles.some((sub) => Boolean(sub.downloadedFrom));
+    return {
+      removedCount: removedPaths.size,
+      item: {
+        ...item,
+        externalSubtitles: nextExternalSubtitles,
+        trackSelection: {
+          ...item.trackSelection,
+          externalSubtitleOrder: item.trackSelection.externalSubtitleOrder.filter(
+            (subPath) => !removedPaths.has(subPath)
+          )
+        },
+        subtitleStatus: hasRemainingDownloaded ? item.subtitleStatus : undefined
+      }
+    };
+  }
+
+  async #cleanupAutoDownloadedSubtitlesIfUnneeded(
+    items: readonly ScannedItem[]
+  ): Promise<readonly ScannedItem[]> {
+    let autoSubMap = new Map<string, AutoDownloadedSubtitleRecord>();
+    this.#withLogDb((db) => {
+      autoSubMap = db.getAllAutoDownloadedSubtitles();
+    }, 'load auto-downloaded subtitles');
+
+    const keysToDelete: AutoDownloadedSubtitleKey[] = [];
+    const nextItems: ScannedItem[] = [];
+    let removedCount = 0;
+
+    for (const item of items) {
+      const cleaned = await this.#cleanupItemAutoSubtitles(item, autoSubMap, keysToDelete);
+      nextItems.push(cleaned.item);
+      removedCount += cleaned.removedCount;
+    }
+
+    if (keysToDelete.length > 0) {
+      this.#withLogDb((db) => {
+        db.deleteAutoDownloadedSubtitlesByKeys(keysToDelete);
+      }, 'delete cleaned auto-downloaded subtitle records');
+    }
+    if (removedCount > 0) {
+      this.#emitLog(
+        'info',
+        `Removed ${String(removedCount)} auto-downloaded subtitle file(s) no longer needed.`
+      );
+    }
+    return nextItems;
+  }
+
   async #finalizeMovedItems(movedItems: readonly ScannedItem[]): Promise<void> {
     this.#removeMovedItems(movedItems);
+    this.#deleteItemTrackOverrides(movedItems);
     await this.#pruneConflictResolutionsToCurrentItems();
     this.#revision += 1;
     await this.#persistQueue();
@@ -810,27 +966,18 @@ export class JobRunner {
     };
   }
 
-  #preserveAudioNormalizationOnRescan(
-    items: readonly ScannedItem[],
-    previousByPath: ReadonlyMap<string, ScannedItem>
-  ): ScannedItem[] {
-    return items.map((item) => {
-      const prev = previousByPath.get(item.sourcePath);
-      const savedNorm = prev?.trackSelection.audioNormalization;
-      if (!prev || prev.probe.sizeBytes !== item.probe.sizeBytes || !savedNorm) {
-        return item;
-      }
-      const updatedTrackSelection = { ...item.trackSelection, audioNormalization: savedNorm };
-      const baseNoExt = path.basename(item.fileName, path.extname(item.fileName));
-      const tags = extractPlexTags(baseNoExt, item.probe, {
-        trackSelection: updatedTrackSelection
-      });
-      return { ...item, trackSelection: updatedTrackSelection, tags };
-    });
-  }
-
   async #executeScan(): Promise<void> {
-    const previousByPath = new Map(this.#items.map((item) => [item.sourcePath, item]));
+    const previousByPath = new Map(
+      this.#items
+        .filter((item) => Boolean(item.relativePath))
+        .map((item) => [normalizePosixRelativePath(item.relativePath), item])
+    );
+    let persistedTrackOverrides = new Map<string, ItemTrackOverride>();
+    let persistedAutoSubtitles = new Map<string, AutoDownloadedSubtitleRecord>();
+    this.#withLogDb((db) => {
+      persistedTrackOverrides = db.getAllItemTrackOverrides();
+      persistedAutoSubtitles = db.getAllAutoDownloadedSubtitles();
+    }, 'load persisted track and subtitle overrides');
     const session = await this.#createEtaPredictorSession();
     this.#activeEtaPredictor = session.etaPredictor;
     try {
@@ -840,6 +987,19 @@ export class JobRunner {
         audioPreferredLanguages: this.#audioPreferredLanguages,
         autoDownloadSubtitles: this.#autoDownloadSubtitles,
         etaPredictor: session.etaPredictor,
+        previousItemsByPath: previousByPath,
+        persistedTrackOverrides,
+        persistedAutoSubtitles,
+        onTouchTrackOverrides: (relativePaths) => {
+          this.#withLogDb((db) => {
+            db.touchItemTrackOverrides(relativePaths);
+          }, 'touch item track overrides');
+        },
+        onRecordAutoDownloadedSubtitle: (entry) => {
+          this.#withLogDb((db) => {
+            db.upsertAutoDownloadedSubtitle(entry);
+          }, 'record auto-downloaded subtitle');
+        },
         isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isAudioCancelled: () => this.#audioAnalysisCancelled,
         isItemSkipped: (itemId) => this.#skippedScanItemIds.has(itemId),
@@ -854,12 +1014,12 @@ export class JobRunner {
           this.#updateProgress(progress);
         },
         onCancelledItems: (items) => {
-          this.#items = this.#preserveAudioNormalizationOnRescan(items, previousByPath);
+          this.#items = [...items];
         },
         onCompleted: async (withSubtitles) => {
           this.#activeJob = null;
           this.#lastError = null;
-          this.#items = this.#preserveAudioNormalizationOnRescan(withSubtitles, previousByPath);
+          this.#items = [...withSubtitles];
           await this.#pruneConflictResolutionsToCurrentItems();
           this.#phase = withSubtitles.length > 0 ? 'READY' : 'IDLE';
           if (withSubtitles.length === 0) {
@@ -942,6 +1102,7 @@ export class JobRunner {
     }
     if (missingItems.length > 0) {
       this.#removeMovedItems(missingItems);
+      this.#deleteItemTrackOverrides(missingItems);
       await this.#pruneConflictResolutionsToCurrentItems();
       this.#revision += 1;
       await this.#persistQueue();
@@ -1184,7 +1345,16 @@ export class JobRunner {
     this.#requireIdleItemIndex(revision, itemId);
     const downloaded = await this.#downloadSubtitle(item, chosen, this.#config);
     const targetIdx = this.#requireIdleItemIndex(revision, itemId);
-    this.#items[targetIdx] = attachDownloadedSubtitle(this.#items[targetIdx]!, downloaded, chosen);
+    this.#items[targetIdx] = attachDownloadedSubtitle(
+      this.#items[targetIdx]!,
+      downloaded,
+      chosen,
+      'manual'
+    );
+    const manualKey = buildAutoSubtitleKey(this.#config, downloaded);
+    this.#withLogDb((db) => {
+      db.deleteAutoDownloadedSubtitlesByKeys([manualKey]);
+    }, 'untrack manual subtitle download');
     this.#revision += 1;
     await this.#persistQueue();
     this.#emitLog(
@@ -1205,12 +1375,19 @@ export class JobRunner {
     this.#assertLockOwner(clientId);
     const idx = this.#requireIdleItemIndex(revision, itemId);
 
-    const updatedItem = await applyPatchToItem(this.#items[idx]!, patch, this.#config.tvdbApiKey);
+    let updatedItem = await applyPatchToItem(this.#items[idx]!, patch, this.#config.tvdbApiKey);
+    if (hasTrackOverridePatch(patch)) {
+      const [cleanedItem] = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded([updatedItem]);
+      updatedItem = cleanedItem ?? updatedItem;
+    }
     const targetIdx = this.#requireIdleItemIndex(revision, itemId);
     this.#items[targetIdx] = updatedItem;
 
     if (this.#phase === 'PREFLIGHT_BLOCKED') {
       this.#phase = 'READY';
+    }
+    if (hasTrackOverridePatch(patch)) {
+      this.#persistItemTrackOverrides([updatedItem]);
     }
     this.#revision += 1;
     await this.#persistQueue();
@@ -1237,7 +1414,20 @@ export class JobRunner {
     );
     this.#assertIdleRevision(revision);
 
-    this.#items = nextItems;
+    let finalItems = nextItems;
+    const isTrackPatch = hasTrackOverridePatch(patch);
+    if (isTrackPatch) {
+      const idSet = new Set(itemIds);
+      const affected = nextItems.filter((item) => idSet.has(item.id));
+      const cleanedAffected = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded(affected);
+      const cleanedById = new Map(cleanedAffected.map((item) => [item.id, item]));
+      finalItems = nextItems.map((item) => cleanedById.get(item.id) ?? item);
+      this.#assertIdleRevision(revision);
+      this.#items = finalItems;
+      this.#persistItemTrackOverrides(cleanedAffected);
+    } else {
+      this.#items = finalItems;
+    }
     if (this.#phase === 'PREFLIGHT_BLOCKED') {
       this.#phase = 'READY';
     }

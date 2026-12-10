@@ -29,6 +29,10 @@ const subtitlesEnabled = ref(true);
 const fastMode = ref(false);
 const streamError = ref<string | null>(null);
 
+const hasExternalSubtitles = computed(
+  (): boolean => (props.item?.externalSubtitles.length ?? 0) > 0
+);
+
 const totalDurationSeconds = computed((): number => {
   const raw = props.item?.probe.durationSeconds ?? 0;
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
@@ -261,10 +265,10 @@ onBeforeUnmount(() => {
 <template>
   <BaseModalShell
     :open="Boolean(props.item)"
-    title="Subtitle Sync Preview"
+    :title="hasExternalSubtitles ? 'Subtitle Sync Preview' : 'Video Preview'"
     :subtitle="props.item?.fileName"
-    aria-label="Subtitle Sync Preview"
-    close-aria-label="Close subtitle preview"
+    :aria-label="hasExternalSubtitles ? 'Subtitle Sync Preview' : 'Video Preview'"
+    :close-aria-label="hasExternalSubtitles ? 'Close subtitle preview' : 'Close video preview'"
     max-width="min(900px, 95dvw)"
     :z-offset="1"
     @close="emit('close')"
@@ -295,6 +299,7 @@ onBeforeUnmount(() => {
           @error="handleVideoError"
         >
           <track
+            v-if="hasExternalSubtitles"
             :key="vttSrc"
             kind="subtitles"
             srclang="es"
@@ -313,6 +318,7 @@ onBeforeUnmount(() => {
           :buffering-status-label="bufferingStatusLabel"
           :is-playing="isPlaying"
           :quick-seek-steps="QUICK_SEEK_STEPS"
+          :has-subtitles="hasExternalSubtitles"
           :subtitles-enabled="subtitlesEnabled"
           :is-muted="isMuted"
           :fast-mode="fastMode"

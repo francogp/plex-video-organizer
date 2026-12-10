@@ -296,7 +296,31 @@ const VIDEO_EXTENSIONS = [
   '.m2ts',
   '.wmv',
   '.flv',
-  '.webm'
+  '.webm',
+  '.mpg',
+  '.mpeg',
+  '.mpe',
+  '.mpv',
+  '.m2v',
+  '.m2p',
+  '.vob',
+  '.mts',
+  '.trp',
+  '.tp',
+  '.qt',
+  '.asf',
+  '.f4v',
+  '.ogv',
+  '.ogm',
+  '.3gp',
+  '.3g2',
+  '.divx',
+  '.rm',
+  '.rmvb',
+  '.mxf',
+  '.wtv',
+  '.dvr-ms',
+  '.m4p'
 ] as const;
 
 export type VideoExtension = (typeof VIDEO_EXTENSIONS)[number];

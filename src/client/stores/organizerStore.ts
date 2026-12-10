@@ -34,7 +34,6 @@ import type {
 } from '../../domain/types.ts';
 import type { ErrorToastState } from '../types.ts';
 import {
-  buildMergedTrackSelection,
   createOrganizerSseSource,
   executeJsonFetch,
   type ApiErrorEnvelope,
@@ -91,6 +90,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const items = ref<ScannedItem[]>([]);
   const activeJob = ref<ActiveJobProgress | null>(null);
   const isCancellingAudio = ref<boolean>(false);
+  const bulkMutationLabel = ref<string | null>(null);
   const logs = ref<SseLogEvent[]>([]);
   const preflightConflicts = ref<ConflictComparison[]>([]);
   const preflightDiskSpace = ref<DiskSpaceCheck[]>([]);
@@ -636,55 +636,65 @@ export const useOrganizerStore = defineStore('organizer', () => {
     });
   }
 
-  async function patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch): Promise<void> {
+  async function patchItemsBulk(
+    itemIds: readonly ItemId[],
+    patch: ItemPatch,
+    label?: string
+  ): Promise<void> {
     if (itemIds.length === 0) {
       return;
     }
     await enqueueMutation(async () => {
-      clearConflictResolutions();
-      const next = await requestRevisionMutation<OrganizerStatePayload>(
-        '/api/queue/items/bulk',
-        () => ({
-          method: 'PATCH',
-          body: JSON.stringify({ revision: revision.value, itemIds, patch })
-        })
-      );
-      applyServerState(next);
+      bulkMutationLabel.value = label ?? 'Applying changes';
+      try {
+        clearConflictResolutions();
+        const next = await requestRevisionMutation<OrganizerStatePayload>(
+          '/api/queue/items/bulk',
+          () => ({
+            method: 'PATCH',
+            body: JSON.stringify({ revision: revision.value, itemIds, patch })
+          })
+        );
+        applyServerState(next);
+      } finally {
+        bulkMutationLabel.value = null;
+      }
     });
   }
 
   async function applyTracksToSeries(sourceItem: ScannedItem): Promise<void> {
     const seriesTitle = sourceItem.parsedTitle;
-    for (const item of items.value) {
-      if (
-        item.mediaKind === 'tv' &&
-        item.parsedTitle === seriesTitle &&
-        item.id !== sourceItem.id
-      ) {
-        await patchItem(item.id, {
-          category: sourceItem.category,
-          edition: sourceItem.edition,
-          selectedMetadata: sourceItem.selectedMetadata,
-          episodeOrder: sourceItem.episodeOrder,
-          trackSelection: buildMergedTrackSelection(item.trackSelection, sourceItem.trackSelection)
-        });
-      }
+    const targetIds = items.value
+      .filter(
+        (item) =>
+          item.mediaKind === 'tv' && item.parsedTitle === seriesTitle && item.id !== sourceItem.id
+      )
+      .map((item) => item.id);
+    if (targetIds.length === 0) {
+      return;
     }
+    await patchItemsBulk(
+      targetIds,
+      {
+        category: sourceItem.category,
+        edition: sourceItem.edition,
+        selectedMetadata: sourceItem.selectedMetadata,
+        episodeOrder: sourceItem.episodeOrder,
+        trackSelectionTemplate: sourceItem.trackSelection
+      },
+      'Applying series tracks'
+    );
   }
 
   async function applyTracksToItems(
     targetIds: readonly ItemId[],
     templateSelection: TrackSelection
   ): Promise<void> {
-    const idSet = new Set(targetIds);
-    for (const item of items.value) {
-      if (!idSet.has(item.id)) {
-        continue;
-      }
-      await patchItem(item.id, {
-        trackSelection: buildMergedTrackSelection(item.trackSelection, templateSelection)
-      });
-    }
+    await patchItemsBulk(
+      targetIds,
+      { trackSelectionTemplate: templateSelection },
+      'Applying tracks'
+    );
   }
 
   async function searchMetadata(params: {
@@ -798,6 +808,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     items,
     activeJob,
     isCancellingAudio,
+    bulkMutationLabel,
     logs,
     preflightConflicts,
     preflightDiskSpace,

@@ -30,7 +30,9 @@ import {
   type MediaProbeSummary,
   type MetadataLanguageCode,
   type ScannedItem,
-  type SseLogEvent
+  type SseLogEvent,
+  type SubtitleProviderId,
+  type TrackSelection
 } from '../../domain/types.ts';
 import { isDirUnwritable } from './fileMover.ts';
 
@@ -111,8 +113,38 @@ export interface EtaHostSampleGroup {
   readonly samples: readonly number[];
 }
 
+export interface ItemTrackOverride {
+  readonly relativePath: string;
+  readonly sizeBytes: number;
+  readonly trackSelection: TrackSelection;
+  readonly updatedAt: number;
+}
+
+export type AutoDownloadedSubtitleScope = 'input' | 'config';
+
+export interface AutoDownloadedSubtitleKey {
+  readonly storageScope: AutoDownloadedSubtitleScope;
+  readonly relativePath: string;
+}
+
+export interface AutoDownloadedSubtitleRecord extends AutoDownloadedSubtitleKey {
+  readonly itemRelativePath: string;
+  readonly provider: SubtitleProviderId;
+  readonly createdAt: number;
+}
+
+/** Builds the canonical composite map key for an `auto_downloaded_subtitles` record. */
+export function formatAutoSubtitleCompositeKey(
+  storageScope: AutoDownloadedSubtitleScope,
+  relativePath: string
+): string {
+  return `${storageScope}:${relativePath}`;
+}
+
 const MIGRATION_ETA_SAMPLES = '20261116195000_add_eta_samples_table';
 const MIGRATION_SERVER_LOGS = '20261117201500_add_server_logs_table';
+const MIGRATION_ITEM_TRACK_OVERRIDES = '20261210220000_add_item_track_overrides_table';
+const MIGRATION_AUTO_DOWNLOADED_SUBTITLES = '20261210230000_add_auto_downloaded_subtitles_table';
 
 interface MigrationSpec {
   readonly id: string;
@@ -194,6 +226,34 @@ const MIGRATIONS: readonly MigrationSpec[] = [
         timestamp TEXT NOT NULL
       ) STRICT;
     `
+  },
+  {
+    id: MIGRATION_ITEM_TRACK_OVERRIDES,
+    upSql: `
+      CREATE TABLE IF NOT EXISTS item_track_overrides (
+        relative_path TEXT PRIMARY KEY,
+        size_bytes INTEGER NOT NULL,
+        track_selection_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_item_track_overrides_updated_at
+        ON item_track_overrides(updated_at);
+    `
+  },
+  {
+    id: MIGRATION_AUTO_DOWNLOADED_SUBTITLES,
+    upSql: `
+      CREATE TABLE IF NOT EXISTS auto_downloaded_subtitles (
+        storage_scope TEXT NOT NULL CHECK (storage_scope IN ('input', 'config')),
+        relative_path TEXT NOT NULL,
+        item_relative_path TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (storage_scope, relative_path)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_auto_downloaded_subtitles_item
+        ON auto_downloaded_subtitles(item_relative_path);
+    `
   }
 ];
 
@@ -262,6 +322,15 @@ export class ScanCacheDb {
   readonly #pruneServerLogsStmt: Statement;
   readonly #loadServerLogsStmt: Statement;
   readonly #clearServerLogsStmt: Statement;
+  readonly #getAllTrackOverridesStmt: Statement;
+  readonly #upsertTrackOverrideStmt: Statement;
+  readonly #touchTrackOverrideStmt: Statement;
+  readonly #deleteTrackOverrideStmt: Statement;
+  readonly #pruneTrackOverridesStmt: Statement;
+  readonly #getAllAutoSubtitlesStmt: Statement;
+  readonly #upsertAutoSubtitleStmt: Statement;
+  readonly #deleteAutoSubtitleByKeyStmt: Statement;
+  readonly #deleteAutoSubtitlesByItemStmt: Statement;
   #closed = false;
 
   public constructor(db: Database, dbPath = ':memory:') {
@@ -352,6 +421,43 @@ export class ScanCacheDb {
       'SELECT level, message, timestamp FROM server_logs ORDER BY id DESC LIMIT ?'
     );
     this.#clearServerLogsStmt = this.#db.prepare('DELETE FROM server_logs');
+    this.#getAllTrackOverridesStmt = this.#db.prepare(
+      'SELECT relative_path, size_bytes, track_selection_json, updated_at FROM item_track_overrides'
+    );
+    this.#upsertTrackOverrideStmt = this.#db.prepare(`
+      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(relative_path) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        track_selection_json = excluded.track_selection_json,
+        updated_at = excluded.updated_at
+    `);
+    this.#touchTrackOverrideStmt = this.#db.prepare(
+      'UPDATE item_track_overrides SET updated_at = ? WHERE relative_path = ?'
+    );
+    this.#deleteTrackOverrideStmt = this.#db.prepare(
+      'DELETE FROM item_track_overrides WHERE relative_path = ?'
+    );
+    this.#pruneTrackOverridesStmt = this.#db.prepare(
+      'DELETE FROM item_track_overrides WHERE updated_at < ?'
+    );
+    this.#getAllAutoSubtitlesStmt = this.#db.prepare(
+      'SELECT storage_scope, relative_path, item_relative_path, provider, created_at FROM auto_downloaded_subtitles'
+    );
+    this.#upsertAutoSubtitleStmt = this.#db.prepare(`
+      INSERT INTO auto_downloaded_subtitles (storage_scope, relative_path, item_relative_path, provider, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(storage_scope, relative_path) DO UPDATE SET
+        item_relative_path = excluded.item_relative_path,
+        provider = excluded.provider,
+        created_at = excluded.created_at
+    `);
+    this.#deleteAutoSubtitleByKeyStmt = this.#db.prepare(
+      'DELETE FROM auto_downloaded_subtitles WHERE storage_scope = ? AND relative_path = ?'
+    );
+    this.#deleteAutoSubtitlesByItemStmt = this.#db.prepare(
+      'DELETE FROM auto_downloaded_subtitles WHERE item_relative_path = ?'
+    );
     this.#getConflictResolutionsStmt = this.#db.prepare(
       "SELECT value FROM system_config WHERE key = 'conflict_resolutions'"
     );
@@ -490,6 +596,7 @@ export class ScanCacheDb {
       const probeRes = this.#pruneProbeStmt.run(cutoff);
       const audioRes = this.#pruneAudioStmt.run(cutoff);
       this.#pruneMetadataStmt.run(nowMs);
+      this.#pruneTrackOverridesStmt.run(cutoff);
       this.#db.exec('COMMIT');
       return {
         probeDeleted: Number(probeRes.changes),
@@ -1064,6 +1171,147 @@ export class ScanCacheDb {
       return;
     }
     this.#clearServerLogsStmt.run();
+  }
+
+  /** Returns all persisted per-item track selection overrides keyed by POSIX relative path. */
+  public getAllItemTrackOverrides(): Map<string, ItemTrackOverride> {
+    const out = new Map<string, ItemTrackOverride>();
+    if (this.#closed) {
+      return out;
+    }
+    const rows = this.#getAllTrackOverridesStmt.all() as Array<{
+      readonly relative_path: string;
+      readonly size_bytes: number;
+      readonly track_selection_json: string;
+      readonly updated_at: number;
+    }>;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.track_selection_json) as TrackSelection;
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.audioTracks)) {
+          out.set(row.relative_path, {
+            relativePath: row.relative_path,
+            sizeBytes: row.size_bytes,
+            trackSelection: parsed,
+            updatedAt: row.updated_at
+          });
+        }
+      } catch {
+        // Ignore corrupt override row without breaking scan startup.
+      }
+    }
+    return out;
+  }
+
+  #runWriteBatch<T>(items: readonly T[], fn: (item: T) => void): void {
+    if (this.#closed || items.length === 0) {
+      return;
+    }
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of items) {
+        fn(item);
+      }
+      this.#db.exec('COMMIT');
+    } catch (err) {
+      this.#db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Persists per-item track selection overrides inside a single transaction. */
+  public upsertItemTrackOverrides(
+    entries: readonly Omit<ItemTrackOverride, 'updatedAt'>[],
+    nowMs: number = nowEpochMs()
+  ): void {
+    this.#runWriteBatch(entries, (entry) => {
+      this.#upsertTrackOverrideStmt.run(
+        entry.relativePath,
+        entry.sizeBytes,
+        JSON.stringify(entry.trackSelection),
+        nowMs
+      );
+    });
+  }
+
+  /** Refreshes updated_at for matched track overrides during rescan so active files are not pruned. */
+  public touchItemTrackOverrides(
+    relativePaths: readonly string[],
+    nowMs: number = nowEpochMs()
+  ): void {
+    this.#runWriteBatch(relativePaths, (relPath) => {
+      this.#touchTrackOverrideStmt.run(nowMs, relPath);
+    });
+  }
+
+  /** Deletes persisted track overrides when files are moved out of INPUT_DIR or removed. */
+  public deleteItemTrackOverrides(relativePaths: readonly string[]): void {
+    this.#runWriteBatch(relativePaths, (relPath) => {
+      this.#deleteTrackOverrideStmt.run(relPath);
+    });
+  }
+
+  /** Loads all tracked auto-downloaded subtitles keyed by `storageScope:relativePath`. */
+  public getAllAutoDownloadedSubtitles(): Map<string, AutoDownloadedSubtitleRecord> {
+    const out = new Map<string, AutoDownloadedSubtitleRecord>();
+    if (this.#closed) {
+      return out;
+    }
+    const rows = this.#getAllAutoSubtitlesStmt.all();
+    for (const row of rows) {
+      const scope = row.storage_scope;
+      const relPath = row.relative_path;
+      const itemRelPath = row.item_relative_path;
+      const provider = row.provider;
+      const createdAt = row.created_at;
+      if (
+        (scope !== 'input' && scope !== 'config') ||
+        typeof relPath !== 'string' ||
+        typeof itemRelPath !== 'string' ||
+        typeof provider !== 'string' ||
+        typeof createdAt !== 'number'
+      ) {
+        continue;
+      }
+      out.set(formatAutoSubtitleCompositeKey(scope, relPath), {
+        storageScope: scope,
+        relativePath: relPath,
+        itemRelativePath: itemRelPath,
+        provider: provider as SubtitleProviderId,
+        createdAt
+      });
+    }
+    return out;
+  }
+
+  /** Records an auto-downloaded subtitle so future cleanup can safely identify app-owned files. */
+  public upsertAutoDownloadedSubtitle(
+    entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>,
+    nowMs: number = nowEpochMs()
+  ): void {
+    this.#runWriteBatch([entry], (item) => {
+      this.#upsertAutoSubtitleStmt.run(
+        item.storageScope,
+        item.relativePath,
+        item.itemRelativePath,
+        item.provider,
+        nowMs
+      );
+    });
+  }
+
+  /** Deletes auto-downloaded subtitle provenance records by their portable composite keys. */
+  public deleteAutoDownloadedSubtitlesByKeys(keys: readonly AutoDownloadedSubtitleKey[]): void {
+    this.#runWriteBatch(keys, (key) => {
+      this.#deleteAutoSubtitleByKeyStmt.run(key.storageScope, key.relativePath);
+    });
+  }
+
+  /** Deletes auto-downloaded subtitle records associated with moved or missing queue items. */
+  public deleteAutoDownloadedSubtitlesByItems(itemRelativePaths: readonly string[]): void {
+    this.#runWriteBatch(itemRelativePaths, (relPath) => {
+      this.#deleteAutoSubtitlesByItemStmt.run(relPath);
+    });
   }
 
   public close(): void {

@@ -844,4 +844,62 @@ describe('QueueTable', () => {
     await wrapper.find('.vo-edition-toggle').trigger('click');
     expect(wrapper.find(`input#ed-${errorItem.id}`).exists()).toBe(true);
   });
+
+  it('always renders preview button even without external subtitles and hides No spa when audio is Spanish', () => {
+    const spaAudioNoSubs: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('spa-audio-only'),
+      externalSubtitles: [],
+      probe: {
+        ...SAMPLE_ITEM.probe,
+        subtitleStreams: []
+      },
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        audioFilterCustomized: true,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('spa'), isDefault: true }
+        ]
+      }
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [spaAudioNoSubs],
+        disabled: false
+      }
+    });
+
+    const previewBtn = wrapper.find(`#tracks-sub-preview-${spaAudioNoSubs.id}`);
+    expect(previewBtn.exists()).toBe(true);
+    expect(previewBtn.attributes('aria-label')).toBe('Preview video');
+    expect(wrapper.text()).not.toContain('No spa');
+  });
+
+  it('displays Subs off badge and hides No spa when skipAutoSubtitles is enabled', () => {
+    const skippedItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('skip-subs-row'),
+      externalSubtitles: [],
+      probe: {
+        ...SAMPLE_ITEM.probe,
+        subtitleStreams: []
+      },
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        needsUserPrompt: false,
+        skipAutoSubtitles: true
+      }
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [skippedItem],
+        disabled: false
+      }
+    });
+
+    expect(wrapper.text()).toContain('Subs off');
+    expect(wrapper.text()).not.toContain('No spa');
+  });
 });

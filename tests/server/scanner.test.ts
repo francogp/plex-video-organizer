@@ -1038,4 +1038,21 @@ describe('scanner', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('scans .mpg and other newly supported non-MKV video extensions', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-ext-'));
+    try {
+      await fs.writeFile(path.join(tmpDir, 'Malcolm - s04e03 - Family Reunion.mpg'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Clip.vob'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Archive.wtv'), 'v');
+      const items = await scanInputDirectory(tmpDir, async () => MOCK_PROBE);
+      expect(items.map((i) => i.fileName).toSorted()).toEqual([
+        'Archive.wtv',
+        'Clip.vob',
+        'Malcolm - s04e03 - Family Reunion.mpg'
+      ]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

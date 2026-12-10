@@ -216,6 +216,7 @@ export interface ExternalSubtitleFile {
   readonly idxPairPath?: string;
   readonly missingIdxWarning?: string;
   readonly downloadedFrom?: SubtitleProviderId;
+  readonly downloadOrigin?: 'auto' | 'manual';
 }
 
 const SubtitleProviderIdSchema = v.picklist(SUBTITLE_PROVIDER_IDS);
@@ -275,6 +276,7 @@ export interface ItemPatch {
   readonly candidates?: readonly MetadataCandidate[];
   readonly episodeOrder?: EpisodeOrderMode;
   readonly trackSelection?: TrackSelection;
+  readonly trackSelectionTemplate?: TrackSelection;
   readonly audioNormalization?: AudioNormalizationConfig;
 }
 
@@ -301,6 +303,7 @@ export interface TrackSelection {
   readonly promptReason?: string;
   readonly audioNormalization?: AudioNormalizationConfig;
   readonly audioFilterCustomized?: boolean;
+  readonly skipAutoSubtitles?: boolean;
 }
 
 export interface ScannedItem {

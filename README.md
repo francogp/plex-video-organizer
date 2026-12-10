@@ -29,26 +29,27 @@ cp .env.example .env
 
 ### Environment Variables
 
-| Variable                     | Default / Requirement  | Description                                                                                                                                                                       |
-| :--------------------------- | :--------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_PORT`                   | `3000`                 | HTTP port exposed by the backend server and Docker container.                                                                                                                     |
-| `DEV_CLIENT_PORT`            | `5173`                 | Vite development server port (used by `npm run dev`).                                                                                                                             |
-| `PUID`                       | `1000`                 | Host user ID mapped inside the Docker container (`"${PUID}:${PGID}"`). On Windows (Docker Desktop), set `0` so NTFS bind mounts inherit your Windows user ownership.              |
-| `PGID`                       | `1000`                 | Host group ID mapped inside the Docker container (`"${PUID}:${PGID}"`). On Windows (Docker Desktop), set `0` to avoid Administrator prompts when deleting files.                  |
-| `CONFIG_DIR`                 | **Required in `.env`** | Writable host path mounted to `/config` in Docker (`plex-video-organizer.sqlite`).                                                                                                |
-| `INPUT_DIR`                  | **Required in `.env`** | Host staging path mounted to `/data/input` in Docker.                                                                                                                             |
-| `BACKUP_DIR`                 | **Required in `.env`** | Host retention backup path (7-day cleanup) mounted to `/data/backup` in Docker.                                                                                                   |
-| `OUTPUT_MOVIES_DIR`          | **Required in `.env`** | Host path mounted to `/data/output/movies` for standard movies.                                                                                                                   |
-| `OUTPUT_ANIMATED_MOVIES_DIR` | **Required in `.env`** | Host path mounted to `/data/output/animated-movies` for animated movies.                                                                                                          |
-| `OUTPUT_TV_SHOWS_DIR`        | **Required in `.env`** | Host path mounted to `/data/output/tv-shows` for standard TV shows.                                                                                                               |
-| `OUTPUT_ANIMATED_SERIES_DIR` | **Required in `.env`** | Host path mounted to `/data/output/animated-series` for animated series.                                                                                                          |
-| `OMDB_API_KEY`               | `""`                   | Optional OMDb API key for movie/series lookup.                                                                                                                                    |
-| `TVDB_API_KEY`               | `""`                   | Optional TVDb v4 API key for series and episode lookup (IMDb Suggestions and TVmaze work without keys).                                                                           |
-| `OPENSUBTITLES_API_KEY`      | `""`                   | Optional OpenSubtitles REST API key for automated Spanish subtitle search/download.                                                                                               |
-| `OPENSUBTITLES_USERNAME`     | `""`                   | Optional OpenSubtitles account username paired with `OPENSUBTITLES_API_KEY` / `OPENSUBTITLES_PASSWORD`.                                                                           |
-| `OPENSUBTITLES_PASSWORD`     | `""`                   | Optional OpenSubtitles account password.                                                                                                                                          |
-| `SUBDL_API_KEY`              | `""`                   | Optional SubDL API key for additional subtitle discovery.                                                                                                                         |
-| `SERVER_ID`                  | `""`                   | Optional host identifier partitioning SQLite ETA baselines (`eta_samples`) and temp files across NAS and local dev machines (falls back to a deterministic hardware fingerprint). |
+| Variable                        | Default / Requirement    | Description                                                                                                                                                                       |
+| :------------------------------ | :----------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_PORT`                      | `3000`                   | HTTP port exposed by the backend server and Docker container.                                                                                                                     |
+| `DEV_CLIENT_PORT`               | `5173`                   | Vite development server port (used by `npm run dev`).                                                                                                                             |
+| `PUID`                          | `1000`                   | Host user ID mapped inside the Docker container (`"${PUID}:${PGID}"`). On Windows (Docker Desktop), set `0` so NTFS bind mounts inherit your Windows user ownership.              |
+| `PGID`                          | `1000`                   | Host group ID mapped inside the Docker container (`"${PUID}:${PGID}"`). On Windows (Docker Desktop), set `0` to avoid Administrator prompts when deleting files.                  |
+| `CONFIG_DIR`                    | **Required in `.env`**   | Writable host path mounted to `/config` in Docker (`plex-video-organizer.sqlite`).                                                                                                |
+| `MEDIA_ROOT`                    | **Required in `.env`**   | Shared host media root mounted once to `/data` in Docker so input, backup, and outputs share one filesystem for atomic `fs.rename()` without `EXDEV` copies.                      |
+| `INPUT_SUBDIR`                  | `input`                  | Relative subdirectory under `MEDIA_ROOT` for staging media (`INPUT_DIR=/data/${INPUT_SUBDIR}`).                                                                                   |
+| `BACKUP_SUBDIR`                 | `backup`                 | Relative subdirectory under `MEDIA_ROOT` for 7-day retention backups (`BACKUP_DIR=/data/${BACKUP_SUBDIR}`).                                                                       |
+| `OUTPUT_MOVIES_SUBDIR`          | `output/movies`          | Relative subdirectory under `MEDIA_ROOT` for standard movies.                                                                                                                     |
+| `OUTPUT_ANIMATED_MOVIES_SUBDIR` | `output/animated-movies` | Relative subdirectory under `MEDIA_ROOT` for animated movies.                                                                                                                     |
+| `OUTPUT_TV_SHOWS_SUBDIR`        | `output/tv-shows`        | Relative subdirectory under `MEDIA_ROOT` for standard TV shows.                                                                                                                   |
+| `OUTPUT_ANIMATED_SERIES_SUBDIR` | `output/animated-series` | Relative subdirectory under `MEDIA_ROOT` for animated series.                                                                                                                     |
+| `OMDB_API_KEY`                  | `""`                     | Optional OMDb API key for movie/series lookup.                                                                                                                                    |
+| `TVDB_API_KEY`                  | `""`                     | Optional TVDb v4 API key for series and episode lookup (IMDb Suggestions and TVmaze work without keys).                                                                           |
+| `OPENSUBTITLES_API_KEY`         | `""`                     | Optional OpenSubtitles REST API key for automated Spanish subtitle search/download.                                                                                               |
+| `OPENSUBTITLES_USERNAME`        | `""`                     | Optional OpenSubtitles account username paired with `OPENSUBTITLES_API_KEY` / `OPENSUBTITLES_PASSWORD`.                                                                           |
+| `OPENSUBTITLES_PASSWORD`        | `""`                     | Optional OpenSubtitles account password.                                                                                                                                          |
+| `SUBDL_API_KEY`                 | `""`                     | Optional SubDL API key for additional subtitle discovery.                                                                                                                         |
+| `SERVER_ID`                     | `""`                     | Optional host identifier partitioning SQLite ETA baselines (`eta_samples`) and temp files across NAS and local dev machines (falls back to a deterministic hardware fingerprint). |
 
 ### NAS & Host File Permissions (`PUID` / `PGID`)
 
@@ -63,7 +64,7 @@ The container runs as `"${PUID}:${PGID}"`. If these values do not match the owne
 | **Unraid**                     | `99`               | `100`              | Standard Unraid share permissions (`nobody:users`).                                                                                                                                                                                                                       |
 | **TrueNAS SCALE**              | `568`              | `568`              | Default `apps:apps` user/group, or match the UID/GID owning your media dataset.                                                                                                                                                                                           |
 
-### Example NAS `.env`
+### Example NAS `.env` (Single Shared `MEDIA_ROOT` for Atomic Moves)
 
 ```dotenv
 APP_PORT=3000
@@ -72,12 +73,13 @@ PUID=1000
 PGID=1000
 
 CONFIG_DIR=/mnt/user/appdata/plex-video-organizer
-INPUT_DIR=/mnt/user/downloads/staging
-BACKUP_DIR=/mnt/user/downloads/backup
-OUTPUT_MOVIES_DIR=/mnt/user/media/Movies
-OUTPUT_ANIMATED_MOVIES_DIR=/mnt/user/media/Animated Movies
-OUTPUT_TV_SHOWS_DIR=/mnt/user/media/TV Shows
-OUTPUT_ANIMATED_SERIES_DIR=/mnt/user/media/Animated Series
+MEDIA_ROOT=/mnt/user/data
+INPUT_SUBDIR=staging
+BACKUP_SUBDIR=staging-backup
+OUTPUT_MOVIES_SUBDIR=media/Movies
+OUTPUT_ANIMATED_MOVIES_SUBDIR=media/Animated Movies
+OUTPUT_TV_SHOWS_SUBDIR=media/TV Shows
+OUTPUT_ANIMATED_SERIES_SUBDIR=media/Animated Series
 
 OMDB_API_KEY=your_omdb_key
 TVDB_API_KEY=your_tvdb_key
@@ -120,21 +122,18 @@ services:
       OPENSUBTITLES_USERNAME: '${OPENSUBTITLES_USERNAME:-}'
       OPENSUBTITLES_PASSWORD: '${OPENSUBTITLES_PASSWORD:-}'
       SUBDL_API_KEY: '${SUBDL_API_KEY:-}'
+      HOST_CONFIG_DIR: '${CONFIG_DIR}'
+      HOST_MEDIA_ROOT: '${MEDIA_ROOT}'
       CONFIG_DIR: /config
-      INPUT_DIR: /data/input
-      BACKUP_DIR: /data/backup
-      OUTPUT_MOVIES_DIR: /data/output/movies
-      OUTPUT_ANIMATED_MOVIES_DIR: /data/output/animated-movies
-      OUTPUT_TV_SHOWS_DIR: /data/output/tv-shows
-      OUTPUT_ANIMATED_SERIES_DIR: /data/output/animated-series
+      INPUT_DIR: '/data/${INPUT_SUBDIR:-input}'
+      BACKUP_DIR: '/data/${BACKUP_SUBDIR:-backup}'
+      OUTPUT_MOVIES_DIR: '/data/${OUTPUT_MOVIES_SUBDIR:-output/movies}'
+      OUTPUT_ANIMATED_MOVIES_DIR: '/data/${OUTPUT_ANIMATED_MOVIES_SUBDIR:-output/animated-movies}'
+      OUTPUT_TV_SHOWS_DIR: '/data/${OUTPUT_TV_SHOWS_SUBDIR:-output/tv-shows}'
+      OUTPUT_ANIMATED_SERIES_DIR: '/data/${OUTPUT_ANIMATED_SERIES_SUBDIR:-output/animated-series}'
     volumes:
       - '${CONFIG_DIR:?Set CONFIG_DIR in .env to a writable host directory}:/config'
-      - '${INPUT_DIR:?Set INPUT_DIR in .env to your staging host directory}:/data/input'
-      - '${BACKUP_DIR:?Set BACKUP_DIR in .env to your backup host directory}:/data/backup'
-      - '${OUTPUT_MOVIES_DIR:?Set OUTPUT_MOVIES_DIR in .env to your movies output host directory}:/data/output/movies'
-      - '${OUTPUT_ANIMATED_MOVIES_DIR:?Set OUTPUT_ANIMATED_MOVIES_DIR in .env to your animated movies output host directory}:/data/output/animated-movies'
-      - '${OUTPUT_TV_SHOWS_DIR:?Set OUTPUT_TV_SHOWS_DIR in .env to your TV shows output host directory}:/data/output/tv-shows'
-      - '${OUTPUT_ANIMATED_SERIES_DIR:?Set OUTPUT_ANIMATED_SERIES_DIR in .env to your animated series output host directory}:/data/output/animated-series'
+      - '${MEDIA_ROOT:?Set MEDIA_ROOT in .env to your shared media root directory}:/data'
     healthcheck:
       test:
         [
@@ -156,14 +155,16 @@ APP_PORT=3000
 PUID=1000
 PGID=100
 
-# Host folders (QNAP /share/... paths)
+# Shared host media root (QNAP /share/Multimedia -> /data in Docker)
+# Keeps INPUT, BACKUP, and OUTPUT on one mount so fs.rename() is atomic without EXDEV copies.
 CONFIG_DIR=/share/Container/plex-video-organizer/config
-INPUT_DIR=/share/Download/Staging
-BACKUP_DIR=/share/Download/Staging [backup]
-OUTPUT_MOVIES_DIR=/share/Multimedia/Movies/Regular
-OUTPUT_ANIMATED_MOVIES_DIR=/share/Multimedia/Movies/Animation
-OUTPUT_TV_SHOWS_DIR=/share/Multimedia/TV Shows/Regular
-OUTPUT_ANIMATED_SERIES_DIR=/share/Multimedia/TV Shows/Animation
+MEDIA_ROOT=/share/Multimedia
+INPUT_SUBDIR=ACOMODAR
+BACKUP_SUBDIR=ACOMODAR [backup]
+OUTPUT_MOVIES_SUBDIR=Movies/Regular
+OUTPUT_ANIMATED_MOVIES_SUBDIR=Movies/Animation
+OUTPUT_TV_SHOWS_SUBDIR=TV Shows/Regular
+OUTPUT_ANIMATED_SERIES_SUBDIR=TV Shows/Animation
 
 # Optional Metadata API Keys (IMDb Suggestions and TVmaze work without keys)
 OMDB_API_KEY=
@@ -238,13 +239,15 @@ Keep app configuration on your Container/SSD share and keep staging, backup, and
 ├── app/                   # Optional git clone (if building locally)
 └── config/                # CONFIG_DIR (plex-video-organizer.sqlite)
 
-/share/Media/
-├── Staging/               # INPUT_DIR (incoming downloads to organize)
-├── Backup/                # BACKUP_DIR (7-day retention backups)
-├── Movies/                # OUTPUT_MOVIES_DIR
-├── Animated Movies/       # OUTPUT_ANIMATED_MOVIES_DIR
-├── TV Shows/              # OUTPUT_TV_SHOWS_DIR
-└── Animated Series/       # OUTPUT_ANIMATED_SERIES_DIR
+/share/Multimedia/          # MEDIA_ROOT (single bind mount -> /data for atomic fs.rename)
+├── ACOMODAR/              # INPUT_SUBDIR (incoming downloads to organize)
+├── ACOMODAR [backup]/     # BACKUP_SUBDIR (7-day retention backups)
+├── Movies/
+│   ├── Regular/           # OUTPUT_MOVIES_SUBDIR
+│   └── Animation/         # OUTPUT_ANIMATED_MOVIES_SUBDIR
+└── TV Shows/
+    ├── Regular/           # OUTPUT_TV_SHOWS_SUBDIR
+    └── Animation/         # OUTPUT_ANIMATED_SERIES_SUBDIR
 ```
 
 ### 3. Configuring User, `PUID` / `PGID`, and Folder Permissions
@@ -279,12 +282,13 @@ PUID=1000
 PGID=100
 
 CONFIG_DIR=/share/Container/plex-video-organizer/config
-INPUT_DIR=/share/Download/Staging
-BACKUP_DIR=/share/Download/Staging [backup]
-OUTPUT_MOVIES_DIR=/share/Multimedia/Movies/Regular
-OUTPUT_ANIMATED_MOVIES_DIR=/share/Multimedia/Movies/Animation
-OUTPUT_TV_SHOWS_DIR=/share/Multimedia/TV Shows/Regular
-OUTPUT_ANIMATED_SERIES_DIR=/share/Multimedia/TV Shows/Animation
+MEDIA_ROOT=/share/Multimedia
+INPUT_SUBDIR=ACOMODAR
+BACKUP_SUBDIR=ACOMODAR [backup]
+OUTPUT_MOVIES_SUBDIR=Movies/Regular
+OUTPUT_ANIMATED_MOVIES_SUBDIR=Movies/Animation
+OUTPUT_TV_SHOWS_SUBDIR=TV Shows/Regular
+OUTPUT_ANIMATED_SERIES_SUBDIR=TV Shows/Animation
 
 OMDB_API_KEY=your_omdb_key
 TVDB_API_KEY=your_tvdb_key

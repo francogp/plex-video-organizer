@@ -74,13 +74,18 @@ const isPickerLoading = computed<boolean>(
         }}</span>
       </button>
       <button
-        v-if="props.item.externalSubtitles.length > 0"
         :id="`tracks-sub-preview-${props.item.id}`"
         type="button"
         class="vo-btn"
         :disabled="props.disabled"
-        title="Open in-browser subtitle sync preview with live audio & seek"
-        aria-label="Preview subtitle sync"
+        :title="
+          props.item.externalSubtitles.length > 0
+            ? 'Open in-browser subtitle sync preview with live audio & seek'
+            : 'Open in-browser video preview with live audio & seek'
+        "
+        :aria-label="
+          props.item.externalSubtitles.length > 0 ? 'Preview subtitle sync' : 'Preview video'
+        "
         @click="emit('preview-subtitle')"
       >
         <span aria-hidden="true">▶</span>

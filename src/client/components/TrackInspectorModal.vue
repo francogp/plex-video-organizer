@@ -84,6 +84,13 @@ function setMergeMode(mode: SubtitleMergeMode): void {
   draft.value = { ...draft.value, subtitleMergeMode: mode, needsUserPrompt: false };
 }
 
+function setSkipAutoSubtitles(skip: boolean): void {
+  if (!draft.value) {
+    return;
+  }
+  draft.value = { ...draft.value, skipAutoSubtitles: skip };
+}
+
 function toggleInternalSubtitle(streamOrder: number, checked: boolean): void {
   if (!draft.value) {
     return;
@@ -121,7 +128,12 @@ function handleSave(): void {
   }
   emit(
     'save',
-    { ...draft.value, needsUserPrompt: false, audioFilterCustomized: true },
+    {
+      ...draft.value,
+      needsUserPrompt: false,
+      audioFilterCustomized: true,
+      skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
+    },
     applyToSeries.value
   );
 }
@@ -135,11 +147,12 @@ function handleSave(): void {
     :subtitle="
       item
         ? isBulkMode
-          ? `Template: ${item.fileName} (audio tracks and subtitle merge mode apply to all selected)`
+          ? `Template: ${item.fileName} (audio tracks, subtitle merge mode, and auto-subtitle preference apply to all selected)`
           : item.fileName
         : undefined
     "
     :z-offset="1"
+    :track-bulk-mutations="true"
     @close="emit('close')"
   >
     <template v-if="isBulkMode" #header-meta>
@@ -168,9 +181,11 @@ function handleSave(): void {
         :subtitle-merge-mode="draft.subtitleMergeMode"
         :included-internal-subtitles="draft.includedInternalSubtitles"
         :external-subtitle-order="draft.externalSubtitleOrder"
+        :skip-auto-subtitles="Boolean(draft.skipAutoSubtitles)"
         @set-merge-mode="setMergeMode"
         @toggle-internal="toggleInternalSubtitle"
         @move-external="moveExternalSubtitle"
+        @toggle-skip-auto-subtitles="setSkipAutoSubtitles"
       />
     </template>
 

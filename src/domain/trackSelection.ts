@@ -180,3 +180,31 @@ export function reapplyAudioFilterToItem(
     tags: extractPlexTags(stemWithoutExt, item.probe, { trackSelection: nextTrackSelection })
   };
 }
+
+/**
+ * Merges a template track selection onto a target track selection by audio track index,
+ * preserving target audio normalization and ensuring at least one valid default audio track.
+ */
+export function buildMergedTrackSelection(
+  target: TrackSelection,
+  template: TrackSelection
+): TrackSelection {
+  return {
+    ...target,
+    subtitleMergeMode: template.subtitleMergeMode,
+    needsUserPrompt: false,
+    audioFilterCustomized: true,
+    skipAutoSubtitles: template.skipAutoSubtitles ?? target.skipAutoSubtitles,
+    audioTracks: ensureValidAudioTrackSelection(
+      target.audioTracks.map((t, idx) => {
+        const src = template.audioTracks[idx];
+        return {
+          ...t,
+          include: src?.include ?? t.include,
+          language: src?.language ?? t.language,
+          isDefault: src?.isDefault ?? t.isDefault
+        };
+      })
+    )
+  };
+}

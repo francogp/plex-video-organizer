@@ -94,13 +94,6 @@ async function resolveSubtitleTargetPath(
   }
 }
 
-/** Returns true if an item already has Spanish subtitles (embedded or external). */
-export function hasSpanishSubtitles(item: ScannedItem): boolean {
-  const hasExternal = item.externalSubtitles.some((sub) => sub.language === 'spa');
-  const hasEmbedded = item.probe.subtitleStreams.some((sub) => sub.language === 'spa');
-  return hasExternal || hasEmbedded;
-}
-
 /** Searches all configured Spanish subtitle providers and returns ranked candidates. */
 export async function searchSpanishSubtitlesForItem(
   item: ScannedItem,
