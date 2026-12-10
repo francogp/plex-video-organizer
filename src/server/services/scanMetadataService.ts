@@ -38,6 +38,7 @@ import { analyzeAudioVolume, probeMedia } from './media/ffmpegRunner.ts';
 import { lookupMovieByImdbId, searchMovies } from './metadata/imdbClient.ts';
 import {
   fetchEpisodeTitleMap,
+  lookupSeriesByImdbId,
   lookupSeriesByTvmazeId,
   lookupSeriesByTvdbId,
   searchTvShows
@@ -381,6 +382,7 @@ const PROVIDER_PRIORITY_TV: Readonly<Record<MetadataCandidate['source'], number>
   imdb: 2,
   omdb: 3,
   plexmatch: 4,
+  filename: 4,
   manual: 5
 };
 
@@ -390,6 +392,7 @@ const PROVIDER_PRIORITY_MOVIE: Readonly<Record<MetadataCandidate['source'], numb
   tvdb: 2,
   tvmaze: 3,
   plexmatch: 4,
+  filename: 4,
   manual: 5
 };
 
@@ -599,6 +602,64 @@ export interface ExecuteScanWorkflowOptions {
   readonly etaPredictor?: EtaPredictor;
 }
 
+async function cachedDirectLookup(
+  cacheKey: string,
+  lookupCache: Map<string, readonly MetadataCandidate[]>,
+  itemDiagnostics: readonly MetadataDiagnostic[],
+  fetcher: () => Promise<MetadataCandidate | undefined>
+): Promise<MetadataCandidate | undefined> {
+  const cached = lookupCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached[0];
+  }
+  const valid = await fetcher();
+  if (valid || itemDiagnostics.length === 0) {
+    lookupCache.set(cacheKey, valid ? [valid] : []);
+  }
+  return valid;
+}
+
+async function resolveDirectIdCandidate(
+  item: ScannedItem,
+  seed: MetadataCandidate | undefined,
+  config: AppConfig,
+  lookupCache: Map<string, readonly MetadataCandidate[]>,
+  lookupOptions: MetadataLookupOptions,
+  itemDiagnostics: readonly MetadataDiagnostic[]
+): Promise<MetadataCandidate | undefined> {
+  if (!seed) {
+    return undefined;
+  }
+  if (item.mediaKind === 'movie' && seed.imdbId) {
+    const imdbId = seed.imdbId;
+    return cachedDirectLookup(`movie:imdb:${imdbId}`, lookupCache, itemDiagnostics, async () => {
+      const found = await lookupMovieByImdbId(imdbId, config.omdbApiKey, fetch, lookupOptions);
+      return found && found.source !== 'manual'
+        ? { ...found, tmdbId: found.tmdbId ?? seed.tmdbId }
+        : undefined;
+    });
+  }
+  if (item.mediaKind === 'tv' && seed.tvdbId) {
+    const tvdbId = seed.tvdbId;
+    return cachedDirectLookup(`tv:tvdb:${tvdbId}`, lookupCache, itemDiagnostics, async () => {
+      const found = await lookupSeriesByTvdbId(tvdbId, config.tvdbApiKey, fetch, lookupOptions);
+      return found
+        ? { ...found, imdbId: found.imdbId ?? seed.imdbId, tmdbId: found.tmdbId ?? seed.tmdbId }
+        : undefined;
+    });
+  }
+  if (item.mediaKind === 'tv' && seed.imdbId) {
+    const imdbId = seed.imdbId;
+    return cachedDirectLookup(`tv:imdb:${imdbId}`, lookupCache, itemDiagnostics, async () => {
+      const found = await lookupSeriesByImdbId(imdbId, config.tvdbApiKey, fetch, lookupOptions);
+      return found
+        ? { ...found, imdbId: found.imdbId ?? seed.imdbId, tmdbId: found.tmdbId ?? seed.tmdbId }
+        : undefined;
+    });
+  }
+  return undefined;
+}
+
 async function resolveSingleItemMetadata(
   item: ScannedItem,
   config: AppConfig,
@@ -622,42 +683,67 @@ async function resolveSingleItemMetadata(
     }
   };
 
-  const queries = buildFallbackSearchQueries(item.parsedTitle, item.fileName);
-  let fetched: readonly MetadataCandidate[] = [];
-  for (const query of queries) {
-    const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
-    let result = lookupCache.get(lookupKey);
-    if (result === undefined) {
-      const rawResult =
-        item.mediaKind === 'movie'
-          ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
-          : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
-      result = annotateAndPrioritizeCandidates(
-        rawResult,
-        mountLookup,
-        item.parsedTitle,
-        item.parsedYear
-      );
-      if (result.length > 0 || itemDiagnostics.length === 0) {
-        lookupCache.set(lookupKey, result);
+  const seed = item.selectedMetadata ?? item.candidates[0];
+  const directMatch = await resolveDirectIdCandidate(
+    item,
+    seed,
+    config,
+    lookupCache,
+    lookupOptions,
+    itemDiagnostics
+  );
+
+  let candidates: readonly MetadataCandidate[];
+  let selectedMetadata: MetadataCandidate | undefined;
+  if (directMatch) {
+    candidates = annotateAndPrioritizeCandidates(
+      [directMatch],
+      mountLookup,
+      item.parsedTitle,
+      item.parsedYear
+    );
+    selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
+  } else {
+    const queries = buildFallbackSearchQueries(item.parsedTitle, item.fileName);
+    let fetched: readonly MetadataCandidate[] = [];
+    for (const query of queries) {
+      const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
+      let result = lookupCache.get(lookupKey);
+      if (result === undefined) {
+        const rawResult =
+          item.mediaKind === 'movie'
+            ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
+            : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
+        result = annotateAndPrioritizeCandidates(
+          rawResult,
+          mountLookup,
+          item.parsedTitle,
+          item.parsedYear
+        );
+        if (result.length > 0 || itemDiagnostics.length === 0) {
+          lookupCache.set(lookupKey, result);
+        }
+      }
+      if (result.length > 0) {
+        fetched = result;
+        break;
       }
     }
-    if (result.length > 0) {
-      fetched = result;
-      break;
-    }
-  }
 
-  const candidates = annotateAndPrioritizeCandidates(
-    [...item.candidates, ...fetched],
-    mountLookup,
-    item.parsedTitle,
-    item.parsedYear
-  );
-  const selectedMetadata = annotateSelectedMetadata(
-    item.selectedMetadata ?? candidates[0],
-    mountLookup
-  );
+    const mergedRaw = fetched.map((cand) => ({
+      ...cand,
+      imdbId: cand.imdbId ?? seed?.imdbId,
+      tvdbId: cand.tvdbId ?? seed?.tvdbId,
+      tmdbId: cand.tmdbId ?? seed?.tmdbId
+    }));
+    candidates = annotateAndPrioritizeCandidates(
+      mergedRaw,
+      mountLookup,
+      item.parsedTitle,
+      item.parsedYear
+    );
+    selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
+  }
   let episode = item.episode;
   if (item.mediaKind === 'tv' && selectedMetadata?.tvdbId && episode) {
     episode = await enrichEpisodeTitle(

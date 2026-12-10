@@ -16,6 +16,7 @@ Domain Layer Maintainers.
 - `sanitizePlexSegment` (`constants.ts`) normalizes curly apostrophes to ASCII `'` and strips curly double quotes (`CURLY_DOUBLE_QUOTE_REGEX`) for deterministic Plex naming and Verifier round-trips; `JOB_RETRY_ATTEMPTS` maintains `as const` + `JobRetryAttemptSchema` Valibot parity.
 - **Unified Slot Progress Tracking (`concurrency.ts`)**: `runSlotWorkerPool` is encapsulated internally in [concurrency.ts](concurrency.ts); all concurrent and multi-step workers driving `Overall` progress must use `runTrackedSlotPool` (declaring `getItemUnits` and/or `getItemWeight` in real file/step/byte units rather than parent folder counts so `completedUnits`, `totalUnits`, `overallFraction`, and `ETA` remain accurate) or `createSlotTracker` (with `createWeightedSubStep` for multi-stage percentage mapping) instead of managing raw `ActiveParallelTask` arrays manually.
 - **Non-MKV Container Relocation (`libraryVerifier.ts`)**: Non-MKV videos (`!isMkvFile(file)`) emit `NON_MKV_CONTAINER` and `move-to-input` steps (`stepOrder = 0`), assigning sidecar subtitles by longest matching video stem (preferring `.mkv` on equal stems) and suppressing `season-dir`/`root-dir` renames when all videos in a folder are non-MKV.
+- `extractPlexIdTags` (`plexFormatter.ts`) parses delimited `{imdb-tt...}`, `{tvdb-...}`, and `{tmdb-...}` tags (and `[...]` variants) case-insensitively using branded `asImdbId`/`asTvdbId`/`asTmdbId` validators; `METADATA_CANDIDATE_SOURCES` includes `'filename'` for file/folder-derived seed candidates.
 
 ## Key Files
 
@@ -23,7 +24,7 @@ Domain Layer Maintainers.
 - [concurrency.ts](concurrency.ts): Unified slot-tracked concurrent worker pool (`runTrackedSlotPool`, `createSlotTracker`, `createWeightedSubStep`, `clampFraction`, `clampPercent`).
 - [eta.ts](eta.ts): Pure unified queue-simulation ETA math kernel (`computeQueueEta`), hierarchical rate resolution, branded `EtaStepId`/`EtaStageId` builders, channel profile mapping, trimmed median, and EMA blending.
 - [types.ts](types.ts): Branded IDs, Valibot schemas, and domain DTO interfaces.
-- [plexFormatter.ts](plexFormatter.ts): Deterministic Plex sanitization, `formatTitleWithYear`, split-part, edition, and movie/TV path formatting.
+- [plexFormatter.ts](plexFormatter.ts): Deterministic Plex sanitization, `extractPlexIdTags`, `formatTitleWithYear`, split-part, edition, and movie/TV path formatting.
 - [plexAudioTagExtractor.ts](plexAudioTagExtractor.ts): Primary audio codec/channel tag and Spanish audio detection helpers.
 - [plexTagExtractor.ts](plexTagExtractor.ts): Deterministic Plex movie bracket tag extraction from filename, FFprobe, and track selection.
 - [trackSelection.ts](trackSelection.ts): Pure audio track selection helpers (`ensureValidAudioTrackSelection`, `buildFilteredAudioTracks`, `reapplyAudioFilterToItem`).

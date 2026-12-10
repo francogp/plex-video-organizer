@@ -985,4 +985,49 @@ describe('scanner', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('extracts {imdb-...}, {tvdb-...}, and {tmdb-...} tags with file > local .plexmatch > immediate dir precedence', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-id-tags-'));
+    try {
+      // Movie with explicit {imdb-...} in filename
+      const evaDir = path.join(tmpDir, 'Evangelion (2012) {imdb-tt0860907}');
+      await fs.mkdir(evaDir, { recursive: true });
+      await fs.writeFile(
+        path.join(evaDir, 'Evangelion Shin Gekijōban Kyu (2012) {imdb-tt0860907} [1080p].mp4'),
+        'v'
+      );
+
+      // Ancestor collection folder ID must NOT propagate to nested movie folders
+      const collectionMovieDir = path.join(tmpDir, 'Marvel {tmdb-86311}', 'Iron Man (2008)');
+      await fs.mkdir(collectionMovieDir, { recursive: true });
+      await fs.writeFile(path.join(collectionMovieDir, 'Iron Man (2008).mkv'), 'v');
+
+      // TV show with {tvdb-...} on show parent dir above Season 01 and file-level {imdb-...} overriding .plexmatch
+      const tvSeasonDir = path.join(tmpDir, 'Gantz (2004) {tvdb-78916}', 'Season 01');
+      await fs.mkdir(tvSeasonDir, { recursive: true });
+      await fs.writeFile(
+        path.join(tvSeasonDir, '.plexmatch'),
+        'Title: Gantz\nimdbid: tt9999999\ntvdbid: 78916\n'
+      );
+      await fs.writeFile(path.join(tvSeasonDir, 'Gantz - s01e01 {imdb-tt0434665}.mkv'), 'v');
+
+      const items = await scanInputDirectory(tmpDir, async () => MOCK_PROBE);
+      const eva = items.find((item) => item.fileName.includes('Evangelion'));
+      const ironMan = items.find((item) => item.fileName.includes('Iron Man'));
+      const gantz = items.find((item) => item.fileName.includes('Gantz'));
+
+      expect(eva?.selectedMetadata).toMatchObject({
+        imdbId: 'tt0860907',
+        source: 'filename'
+      });
+      expect(ironMan?.selectedMetadata).toBeUndefined();
+      expect(gantz?.selectedMetadata).toMatchObject({
+        imdbId: 'tt0434665',
+        tvdbId: '78916',
+        source: 'filename'
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

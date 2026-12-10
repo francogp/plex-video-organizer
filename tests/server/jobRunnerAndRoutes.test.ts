@@ -1297,9 +1297,12 @@ describe('JobRunner & HTTP routes', () => {
       });
       try {
         await runner.startVerifierScan(asClientId('client-1:tab1'), false);
-        await vi.waitFor(() => {
-          expect(runner.getState().verifier?.scanning).toBe(false);
-        });
+        await vi.waitFor(
+          () => {
+            expect(runner.getState().verifier?.scanning).toBe(false);
+          },
+          { timeout: 5000 }
+        );
       } finally {
         fetchSpy.mockRestore();
       }

@@ -275,6 +275,7 @@ export const METADATA_CANDIDATE_SOURCES = [
   'tvdb',
   'tvmaze',
   'plexmatch',
+  'filename',
   'manual'
 ] as const;
 

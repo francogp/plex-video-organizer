@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { asTvdbId, type MetadataDiagnostic } from '../../src/domain/types.ts';
+import { asImdbId, asTvdbId, type MetadataDiagnostic } from '../../src/domain/types.ts';
 import {
   BaseMetadataProvider,
   MetadataProviderError
@@ -20,6 +20,7 @@ import {
 } from '../../src/server/services/metadata/metadataCache.ts';
 import {
   fetchEpisodeTitleMap,
+  lookupSeriesByImdbId,
   lookupSeriesByTvmazeId,
   lookupSeriesByTvdbId,
   searchTvShows
@@ -794,6 +795,126 @@ describe('metadata clients', () => {
       await fsPromises.rm(fallbackDbPath, { force: true });
       await fsPromises.rm(`${fallbackDbPath}-wal`, { force: true });
       await fsPromises.rm(`${fallbackDbPath}-shm`, { force: true });
+    }
+  });
+
+  it('resolves lookupSeriesByImdbId with non-fatal TVDB enrichment and falls back on empty TVDB episode maps', async () => {
+    const customFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('api.tvmaze.com/lookup/shows?imdb=tt0434665')) {
+        return new Response(
+          JSON.stringify({
+            name: 'Gantz',
+            premiered: '2004-04-12',
+            type: 'Animation',
+            genres: ['Action', 'Anime'],
+            externals: { thetvdb: 78916, imdb: 'TT0434665' }
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/login')) {
+        return new Response(JSON.stringify({ data: { token: 'tvdb-jwt' } }), { status: 200 });
+      }
+      if (url.includes('/series/78916/extended')) {
+        return new Response('server error', { status: 500 });
+      }
+      if (url.includes('/series/78916/episodes/default')) {
+        return new Response(JSON.stringify({ data: { episodes: [] } }), { status: 200 });
+      }
+      if (url.includes('api.tvmaze.com/lookup/shows?thetvdb=78916')) {
+        return new Response(JSON.stringify({ id: 555 }), { status: 200 });
+      }
+      if (url.includes('api.tvmaze.com/shows/555/episodes')) {
+        return new Response(JSON.stringify([{ season: 1, number: 1, name: 'The Beginning' }]), {
+          status: 200
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const series = await lookupSeriesByImdbId(asImdbId('tt0434665'), 'tvdb-key', customFetch);
+    expect(series).toMatchObject({
+      title: 'Gantz',
+      year: 2004,
+      imdbId: 'tt0434665',
+      tvdbId: '78916',
+      isAnimated: true,
+      source: 'tvmaze'
+    });
+
+    const episodes = await fetchEpisodeTitleMap(
+      asTvdbId('78916'),
+      'aired',
+      'tvdb-key',
+      customFetch
+    );
+    expect(episodes.get('1:1')).toBe('The Beginning');
+  });
+
+  it('never caches empty search results in SQLite and serves cached ID lookups with zero HTTP requests', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-meta-nocache-empty-'));
+    let requestCount = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      requestCount += 1;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('tt0860907')) {
+        return new Response(
+          JSON.stringify({
+            d: [{ id: 'tt0860907', l: 'Evangelion: 3.0 You Can (Not) Redo', qid: 'movie', y: 2012 }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('tt0000404')) {
+        return new Response(JSON.stringify({ d: [] }), { status: 200 });
+      }
+      if (url.includes('retry_movie')) {
+        return new Response(
+          JSON.stringify({
+            d:
+              requestCount >= 2
+                ? [{ id: 'tt1234567', l: 'Retry Success', qid: 'movie', y: 2020 }]
+                : []
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    };
+
+    try {
+      await configureMetadataCache(tmpDir);
+      // Pre-seed legacy empty [] in SQLite; searchMovies must ignore it and re-query
+      setCachedMetadata('movieSearch', 'retry_movie::imdb', []);
+      const firstEmpty = await searchMovies('retry_movie');
+      expect(firstEmpty).toEqual([]);
+      expect(getCachedMetadata('movieSearch', 'retry_movie::imdb')).toEqual([]);
+
+      const retryHit = await searchMovies('retry_movie');
+      expect(retryHit).toHaveLength(1);
+      expect(retryHit[0]?.title).toBe('Retry Success');
+
+      // Direct public IMDb ID lookup caches in movieById and does not cache 'manual' fallback
+      const missManual = await lookupMovieByImdbId('tt0000404');
+      expect(missManual?.source).toBe('manual');
+      expect(getCachedMetadata('movieById', 'imdb:tt0000404')).toBeUndefined();
+
+      const beforeIdCount = requestCount;
+      const firstHit = await lookupMovieByImdbId('tt0860907');
+      expect(firstHit?.title).toBe('Evangelion: 3.0 You Can (Not) Redo');
+      expect(requestCount).toBe(beforeIdCount + 1);
+
+      // Re-hydrating SQLite cache serves subsequent lookup with 0 HTTP requests
+      await configureMetadataCache(tmpDir);
+      const afterHydrateCount = requestCount;
+      const cachedHit = await lookupMovieByImdbId('tt0860907');
+      expect(cachedHit?.title).toBe('Evangelion: 3.0 You Can (Not) Redo');
+      expect(requestCount).toBe(afterHydrateCount);
+    } finally {
+      globalThis.fetch = origFetch;
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

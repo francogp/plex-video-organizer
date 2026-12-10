@@ -350,16 +350,20 @@ export abstract class BaseMetadataProvider {
     fetchImpl: typeof fetch,
     toCacheValue: (result: T) => NonNullable<ReturnType<typeof getCachedMetadata<K>>>,
     fromCacheValue: (cached: NonNullable<ReturnType<typeof getCachedMetadata<K>>>) => T,
-    loader: () => Promise<T>
+    loader: () => Promise<T>,
+    isCacheable: (result: T) => boolean = () => true
   ): Promise<T> {
     if (fetchImpl === fetch) {
       const hit = getCachedMetadata(bucket, key);
       if (hit !== undefined) {
-        return fromCacheValue(hit);
+        const hydrated = fromCacheValue(hit);
+        if (isCacheable(hydrated)) {
+          return hydrated;
+        }
       }
     }
     const result = await loader();
-    if (fetchImpl === fetch) {
+    if (fetchImpl === fetch && isCacheable(result)) {
       setCachedMetadata(bucket, key, toCacheValue(result));
     }
     return result;

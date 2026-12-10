@@ -387,6 +387,18 @@ class TvmazeProvider extends BaseMetadataProvider {
     );
   }
 
+  public async lookupByImdbId(
+    imdbId: ImdbId,
+    fetchImpl: typeof fetch,
+    onLog?: MetadataLookupOptions['onLog']
+  ): Promise<MetadataCandidate | undefined> {
+    const url = `https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}`;
+    return this.fetchAndParse(url, undefined, (raw) => this.#parseLookupShow(raw), fetchImpl, {
+      onNotFound: () => undefined,
+      onLog
+    });
+  }
+
   public async lookupByTvmazeId(
     tvmazeId: number,
     fetchImpl: typeof fetch,
@@ -443,10 +455,16 @@ class TvmazeProvider extends BaseMetadataProvider {
     const rawTvdbValue = externals ? Reflect.get(externals, 'thetvdb') : undefined;
     const resolvedTvdbId =
       tvdbId ?? (typeof rawTvdbValue === 'number' ? asTvdbId(String(rawTvdbValue)) : undefined);
+    const rawImdbValue = externals ? Reflect.get(externals, 'imdb') : undefined;
+    const normalizedImdb =
+      typeof rawImdbValue === 'string' ? rawImdbValue.trim().toLowerCase() : undefined;
+    const resolvedImdbId =
+      normalizedImdb && /^tt\d+$/.test(normalizedImdb) ? asImdbId(normalizedImdb) : undefined;
     const isAnimated = hasAnimationMetadata(show.genres, show.type) || undefined;
     return {
       title: show.name,
       year: yr && Number.isInteger(yr) ? yr : undefined,
+      imdbId: resolvedImdbId,
       tvdbId: resolvedTvdbId,
       isAnimated,
       source: 'tvmaze'
@@ -527,7 +545,8 @@ class TvCacheHelper extends BaseMetadataProvider {
       fetchImpl,
       (v) => v,
       (v) => v,
-      loader
+      loader,
+      (list) => list.length > 0
     );
   }
 
@@ -557,7 +576,8 @@ class TvCacheHelper extends BaseMetadataProvider {
       fetchImpl,
       (map) => [...map.entries()],
       (entries) => new Map(entries),
-      loader
+      loader,
+      (map) => map.size > 0
     );
   }
 }
@@ -642,6 +662,67 @@ export async function lookupSeriesByTvdbId(
   }
 }
 
+/** Looks up a TV series directly by its IMDb ID via TVmaze with optional TVDB v4 enrichment. */
+export async function lookupSeriesByImdbId(
+  imdbId: ImdbId,
+  tvdbApiKey?: string,
+  fetchImpl: typeof fetch = fetch,
+  options?: MetadataLookupOptions
+): Promise<MetadataCandidate | undefined> {
+  const langs = resolvePreferredLanguages(options?.preferredLanguages);
+  const cacheKey = `imdb:${imdbId}:${tvdbApiKey ? langs.join(',') : 'tvmaze'}`;
+  try {
+    return await tvCache.cacheSeriesById(cacheKey, fetchImpl, async () => {
+      const tvmazeMatch = await runProviderChain<MetadataCandidate | undefined>(
+        [
+          {
+            run: () => tvmazeProvider.lookupByImdbId(imdbId, fetchImpl, options?.onLog),
+            hasResult: (v: MetadataCandidate | undefined) => v !== undefined
+          }
+        ],
+        undefined,
+        options
+      );
+      if (!tvmazeMatch) {
+        throw new Error('SERIES_NOT_FOUND');
+      }
+      let resolved: MetadataCandidate = {
+        ...tvmazeMatch,
+        imdbId: tvmazeMatch.imdbId ?? imdbId
+      };
+      if (tvdbApiKey && resolved.tvdbId) {
+        try {
+          const tvdbMatch = await tvdbProvider.lookupById(
+            resolved.tvdbId,
+            tvdbApiKey,
+            fetchImpl,
+            options?.onLog,
+            langs
+          );
+          if (tvdbMatch) {
+            resolved = {
+              ...tvdbMatch,
+              imdbId: tvdbMatch.imdbId ?? resolved.imdbId ?? imdbId
+            };
+          }
+        } catch (err) {
+          if (err instanceof MetadataProviderError) {
+            options?.onDiagnostic?.(err.toDiagnostic());
+          } else {
+            throw err;
+          }
+        }
+      }
+      return resolved;
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message === 'SERIES_NOT_FOUND') {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 /** Looks up a TV series directly by its TVmaze numeric show ID (e.g. from `tvmaze.com/shows/<id>`). */
 export async function lookupSeriesByTvmazeId(
   tvmazeId: number,
@@ -685,7 +766,7 @@ export async function fetchEpisodeTitleMap(
                     options?.onLog,
                     langs
                   ),
-                hasResult: () => true
+                hasResult: (map: ReadonlyMap<string, string>) => map.size > 0
               }
             ]
           : []),

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  extractPlexIdTags,
   extractSplitPart,
   formatEditionTag,
   formatMovieRelativePath,
@@ -442,5 +443,29 @@ describe('plexFormatter', () => {
     expect(sanitizePlexSegment('The Council’s ‘Decision’ and “Plan”')).toBe(
       "The Council's 'Decision' and Plan"
     );
+  });
+
+  it('extractPlexIdTags parses brace and bracket ID tags case-insensitively', () => {
+    expect(
+      extractPlexIdTags(
+        'Evangelion Shin Gekijōban Kyu (2012) {imdb-tt0860907} [1080p, H.264, MP3 2.0]'
+      )
+    ).toEqual({
+      imdbId: asImdbId('tt0860907'),
+      tvdbId: undefined,
+      tmdbId: undefined
+    });
+
+    expect(extractPlexIdTags('Gantz (2004) [IMDB-TT0434665] {tvdb-78916} [tmdb-12345]')).toEqual({
+      imdbId: asImdbId('tt0434665'),
+      tvdbId: asTvdbId('78916'),
+      tmdbId: asTmdbId('12345')
+    });
+
+    expect(extractPlexIdTags('Plain Movie Title (2024) [1080p]')).toEqual({
+      imdbId: undefined,
+      tvdbId: undefined,
+      tmdbId: undefined
+    });
   });
 });

@@ -292,7 +292,8 @@ class MovieSearchCoordinator extends BaseMetadataProvider {
           }
         }
         return candidates;
-      }
+      },
+      (list) => list.length > 0
     );
   }
 
@@ -326,6 +327,36 @@ class MovieSearchCoordinator extends BaseMetadataProvider {
       throw err;
     }
     return found;
+  }
+
+  public async lookupPublicById(
+    cleanId: string,
+    fetchImpl: typeof fetch,
+    onLog?: MetadataLookupOptions['onLog']
+  ): Promise<MetadataCandidate | undefined> {
+    const cacheKey = `imdb:${cleanId}`;
+    try {
+      return await this.withCache(
+        'movieById',
+        cacheKey,
+        fetchImpl,
+        (v) => v,
+        (v) => v,
+        async () => {
+          const results = await imdbProvider.search(cleanId, fetchImpl, onLog);
+          const matched = results.find((c): boolean => c.imdbId === cleanId);
+          if (!matched) {
+            throw new Error('IMDB_NOT_FOUND');
+          }
+          return matched;
+        }
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === 'IMDB_NOT_FOUND') {
+        return undefined;
+      }
+      throw err;
+    }
   }
 }
 
@@ -376,10 +407,18 @@ export async function lookupMovieByImdbId(
     }
   }
 
-  const results = await searchMovies(cleanId, undefined, undefined, fetchImpl, options);
-  const matched = results.find((c): boolean => c.imdbId === cleanId);
-  if (matched) {
-    return matched;
+  try {
+    const publicMatch = await movieCoordinator.lookupPublicById(cleanId, fetchImpl, options?.onLog);
+    if (publicMatch) {
+      return publicMatch;
+    }
+  } catch (err) {
+    if (err instanceof MetadataProviderError) {
+      omdbError = err;
+      options?.onDiagnostic?.(err.toDiagnostic());
+    } else {
+      throw err;
+    }
   }
   if (omdbError && options?.throwOnFailure) {
     throw omdbError;

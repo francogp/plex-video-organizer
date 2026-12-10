@@ -22,7 +22,7 @@ import {
   type LanguageAlias
 } from '../../domain/constants.ts';
 import { resolveChannelProfile } from '../../domain/eta.ts';
-import { extractSplitPart } from '../../domain/plexFormatter.ts';
+import { extractPlexIdTags, extractSplitPart } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
 import { buildFilteredAudioTracks } from '../../domain/trackSelection.ts';
 import {
@@ -746,6 +746,54 @@ function resolveCandidateEntryPaths(
   return { fullPath, relPath, relPosix, baseNoExt, dirSegments };
 }
 
+function resolveSeedMetadataCandidate(
+  baseNoExt: string,
+  dirSegments: readonly string[],
+  mediaKind: MediaKind,
+  dirHints: PlexmatchHints | undefined,
+  parsedTitle: string,
+  parsedYear: number | undefined
+): MetadataCandidate | undefined {
+  const fileTags = extractPlexIdTags(baseNoExt);
+  const immediateDirName = dirSegments.at(-1);
+  const isSeasonSubfolder = Boolean(
+    immediateDirName && /^(?:season\s*\d+|specials)$/i.test(immediateDirName)
+  );
+  const tvShowParentDirName =
+    mediaKind === 'tv' && isSeasonSubfolder && dirSegments.length >= 2
+      ? dirSegments.at(-2)
+      : undefined;
+  const immediateDirTags = immediateDirName ? extractPlexIdTags(immediateDirName) : {};
+  const tvShowParentTags = tvShowParentDirName ? extractPlexIdTags(tvShowParentDirName) : {};
+
+  const imdbId =
+    fileTags.imdbId ?? dirHints?.imdbId ?? immediateDirTags.imdbId ?? tvShowParentTags.imdbId;
+  const tvdbId =
+    fileTags.tvdbId ?? dirHints?.tvdbId ?? immediateDirTags.tvdbId ?? tvShowParentTags.tvdbId;
+  const tmdbId =
+    fileTags.tmdbId ?? dirHints?.tmdbId ?? immediateDirTags.tmdbId ?? tvShowParentTags.tmdbId;
+  if (!imdbId && !tvdbId && !tmdbId) {
+    return undefined;
+  }
+
+  const hasFilenameId = Boolean(
+    fileTags.imdbId ||
+    fileTags.tvdbId ||
+    fileTags.tmdbId ||
+    (!dirHints?.imdbId && (immediateDirTags.imdbId || tvShowParentTags.imdbId)) ||
+    (!dirHints?.tvdbId && (immediateDirTags.tvdbId || tvShowParentTags.tvdbId)) ||
+    (!dirHints?.tmdbId && (immediateDirTags.tmdbId || tvShowParentTags.tmdbId))
+  );
+  return {
+    title: parsedTitle,
+    year: parsedYear,
+    imdbId,
+    tvdbId,
+    tmdbId,
+    source: hasFilenameId ? 'filename' : 'plexmatch'
+  };
+}
+
 async function buildScannedItemFromEntry(
   entry: ScanEntryLike,
   inputDir: string,
@@ -792,17 +840,15 @@ async function buildScannedItemFromEntry(
       : undefined;
   const parsedYear = dirHints?.year ?? parsedFromPath.year ?? fallbackFileYear;
 
-  const candidates: MetadataCandidate[] = [];
-  if (dirHints?.imdbId || dirHints?.tvdbId || dirHints?.tmdbId) {
-    candidates.push({
-      title: parsedTitle,
-      year: parsedYear,
-      imdbId: dirHints.imdbId,
-      tvdbId: dirHints.tvdbId,
-      tmdbId: dirHints.tmdbId,
-      source: 'plexmatch'
-    });
-  }
+  const seedCandidate = resolveSeedMetadataCandidate(
+    baseNoExt,
+    dirSegments,
+    mediaKind,
+    dirHints,
+    parsedTitle,
+    parsedYear
+  );
+  const candidates: MetadataCandidate[] = seedCandidate ? [seedCandidate] : [];
 
   const trackSelection = buildInitialTrackSelection(
     probe,

@@ -8,6 +8,7 @@ import {
 } from './constants.ts';
 import {
   asImdbId,
+  asTmdbId,
   asTvdbId,
   type EpisodeInfo,
   type ImdbId,
@@ -162,6 +163,28 @@ export function resolveContainedOutputPath(libraryRoot: string, relativePath: st
     throw new Error(`Path traversal rejected: ${relativePath}`);
   }
   return resolvedTarget;
+}
+
+export interface PlexIdTags {
+  readonly imdbId?: ImdbId;
+  readonly tvdbId?: TvdbId;
+  readonly tmdbId?: TmdbId;
+}
+
+const PLEX_IMDB_TAG_REGEX = /[[{]imdb-(tt\d+)[\]}]/i;
+const PLEX_TVDB_TAG_REGEX = /[[{]tvdb-(\d+)[\]}]/i;
+const PLEX_TMDB_TAG_REGEX = /[[{]tmdb-(\d+)[\]}]/i;
+
+/** Extracts Plex-style `{imdb-tt...}`, `{tvdb-...}`, and `{tmdb-...}` tags (or `[...]` variants). */
+export function extractPlexIdTags(raw: string): PlexIdTags {
+  const imdbMatch = PLEX_IMDB_TAG_REGEX.exec(raw);
+  const tvdbMatch = PLEX_TVDB_TAG_REGEX.exec(raw);
+  const tmdbMatch = PLEX_TMDB_TAG_REGEX.exec(raw);
+  return {
+    imdbId: imdbMatch?.[1] ? asImdbId(imdbMatch[1].toLowerCase()) : undefined,
+    tvdbId: tvdbMatch?.[1] ? asTvdbId(tvdbMatch[1]) : undefined,
+    tmdbId: tmdbMatch?.[1] ? asTmdbId(tmdbMatch[1]) : undefined
+  };
 }
 
 export interface ParsedProviderReference {

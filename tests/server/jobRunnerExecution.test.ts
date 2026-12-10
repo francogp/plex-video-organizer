@@ -96,6 +96,7 @@ vi.mock('../../src/server/services/metadata/tvdbClient.ts', () => ({
     { title: 'Dark', year: 2017, tvdbId: '334824', source: 'tvdb' }
   ]),
   lookupSeriesByTvdbId: vi.fn(async () => undefined),
+  lookupSeriesByImdbId: vi.fn(async () => undefined),
   lookupSeriesByTvmazeId: vi.fn(async () => undefined),
   fetchEpisodeTitleMap: vi.fn(async () => new Map([['1:1', 'Secrets']]))
 }));
@@ -1731,6 +1732,154 @@ describe('JobRunner execution pipeline', () => {
       expect(dune2?.selectedMetadata?.imdbId).toBe('tt15239678');
       expect(nonLatin?.selectedMetadata?.imdbId).toBe('tt0245429');
       expect(office?.selectedMetadata?.tvdbId).toBe(asTvdbId('78107'));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves {imdb-...} and {tvdb-...} directly by ID without text search and falls back on {tmdb-...} or miss', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-exec-direct-id-'));
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const movieOutDir = path.join(tmpDir, 'movies');
+      const animatedMoviesDir = path.join(tmpDir, 'animated-movies');
+      const tvOutDir = path.join(tmpDir, 'tv');
+      const animatedSeriesDir = path.join(tmpDir, 'animated-series');
+      const configDir = path.join(tmpDir, 'config');
+      await Promise.all([
+        fs.mkdir(inputDir, { recursive: true }),
+        fs.mkdir(movieOutDir, { recursive: true }),
+        fs.mkdir(animatedMoviesDir, { recursive: true }),
+        fs.mkdir(tvOutDir, { recursive: true }),
+        fs.mkdir(animatedSeriesDir, { recursive: true }),
+        fs.mkdir(configDir, { recursive: true })
+      ]);
+
+      await fs.writeFile(
+        path.join(inputDir, 'Evangelion Shin Gekijōban Kyu (2012) {imdb-tt0860907}.mp4'),
+        'v'
+      );
+      await fs.writeFile(path.join(inputDir, 'Gekijouban Miss (2013) {imdb-tt0000404}.mp4'), 'v');
+      await fs.writeFile(path.join(inputDir, 'Tmdb Only (2020) {tmdb-12345}.mp4'), 'v');
+      const tvDir = path.join(inputDir, 'Gantz (2004) {imdb-tt0434665}', 'Season 01');
+      await fs.mkdir(tvDir, { recursive: true });
+      await fs.writeFile(path.join(tvDir, 'Gantz - s01e01.avi'), 'v');
+
+      const imdbMod = await import('../../src/server/services/metadata/imdbClient.ts');
+      const tvdbMod = await import('../../src/server/services/metadata/tvdbClient.ts');
+      const prevLookupMovie = vi.mocked(imdbMod.lookupMovieByImdbId).getMockImplementation();
+      const prevSearchMovies = vi.mocked(imdbMod.searchMovies).getMockImplementation();
+      const prevLookupSeriesImdb = vi.mocked(tvdbMod.lookupSeriesByImdbId).getMockImplementation();
+      const prevSearchTv = vi.mocked(tvdbMod.searchTvShows).getMockImplementation();
+
+      try {
+        vi.mocked(imdbMod.lookupMovieByImdbId).mockImplementation(async (id) => {
+          if (id === 'tt0860907') {
+            return {
+              title: 'Evangelion: 3.0 You Can (Not) Redo',
+              year: 2012,
+              imdbId: asImdbId('tt0860907'),
+              isAnimated: true,
+              source: 'omdb'
+            };
+          }
+          return {
+            title: id,
+            imdbId: asImdbId(id),
+            source: 'manual'
+          };
+        });
+        vi.mocked(imdbMod.searchMovies).mockImplementation(async (query) => {
+          if (query.toLowerCase().includes('tmdb only')) {
+            return [{ title: 'Tmdb Only Official', year: 2020, source: 'imdb' }];
+          }
+          return [];
+        });
+        vi.mocked(tvdbMod.lookupSeriesByImdbId).mockResolvedValue({
+          title: 'Gantz',
+          year: 2004,
+          imdbId: asImdbId('tt0434665'),
+          tvdbId: asTvdbId('78916'),
+          isAnimated: true,
+          source: 'tvmaze'
+        });
+        vi.mocked(tvdbMod.searchTvShows).mockResolvedValue([]);
+
+        const cfg = loadConfig({
+          CONFIG_DIR: configDir,
+          INPUT_DIR: inputDir,
+          OUTPUT_MOVIES_DIR: movieOutDir,
+          OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+          OUTPUT_ANIMATED_MOVIES_DIR: animatedMoviesDir,
+          OUTPUT_TV_SHOWS_DIR: tvOutDir,
+          OUTPUT_ANIMATED_SERIES_DIR: animatedSeriesDir,
+          OMDB_API_KEY: 'omdb-key',
+          TVDB_API_KEY: 'tvdb-key'
+        });
+
+        const runner = new JobRunner(cfg);
+        await runner.init();
+        runner.startScan(asClientId('c1:direct'));
+        await vi.waitFor(() => {
+          expect(runner.getState().phase).toBe('READY');
+        });
+
+        const items = runner.getState().items;
+        const eva = items.find((item) => item.fileName.includes('Evangelion'));
+        const miss = items.find((item) => item.fileName.includes('Miss'));
+        const tmdbOnly = items.find((item) => item.fileName.includes('Tmdb Only'));
+        const gantz = items.find((item) => item.fileName.includes('Gantz'));
+
+        // Direct ID match replaces seed and skips text search
+        expect(eva?.selectedMetadata?.title).toBe('Evangelion: 3.0 You Can (Not) Redo');
+        expect(eva?.selectedMetadata?.source).toBe('omdb');
+        expect(eva?.category).toBe('animated-movies');
+        expect(vi.mocked(imdbMod.searchMovies)).not.toHaveBeenCalledWith(
+          expect.stringContaining('Evangelion'),
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.anything()
+        );
+
+        // Failed direct lookup ('manual' placeholder) does not stay selected as 'tt0000404'
+        expect(miss?.selectedMetadata).toBeUndefined();
+
+        // {tmdb-...}-only falls back to text search while preserving tmdbId
+        expect(tmdbOnly?.selectedMetadata?.title).toBe('Tmdb Only Official');
+        expect(tmdbOnly?.selectedMetadata?.tmdbId).toBe('12345');
+
+        // TV show with {imdb-...} resolves via lookupSeriesByImdbId without text search
+        expect(gantz?.selectedMetadata?.title).toBe('Gantz');
+        expect(gantz?.selectedMetadata?.tvdbId).toBe(asTvdbId('78916'));
+        expect(gantz?.category).toBe('animated-series');
+        expect(vi.mocked(tvdbMod.searchTvShows)).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(imdbMod.lookupMovieByImdbId).mockImplementation(
+          prevLookupMovie ??
+            (async () => ({
+              title: 'Arrival',
+              year: 2016,
+              imdbId: asImdbId('tt2543164'),
+              source: 'omdb'
+            }))
+        );
+        vi.mocked(imdbMod.searchMovies).mockImplementation(
+          prevSearchMovies ??
+            (async () => [
+              { title: 'Arrival', year: 2016, imdbId: asImdbId('tt2543164'), source: 'imdb' }
+            ])
+        );
+        vi.mocked(tvdbMod.lookupSeriesByImdbId).mockImplementation(
+          prevLookupSeriesImdb ?? (async () => undefined)
+        );
+        vi.mocked(tvdbMod.searchTvShows).mockImplementation(
+          prevSearchTv ??
+            (async () => [
+              { title: 'Dark', year: 2017, tvdbId: asTvdbId('334824'), source: 'tvdb' }
+            ])
+        );
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
