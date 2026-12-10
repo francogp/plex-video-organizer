@@ -19,11 +19,12 @@ import {
   captureFlipState,
   playFlip
 } from '../composables/useGsapMotion.ts';
+import type { WorkspaceTab } from '../types.ts';
 import { formatPhaseLabel } from '../utils/formatters.ts';
 import LanguageOrderBar from './LanguageOrderBar.vue';
 import UiIcon, { type UiIconName } from './UiIcon.vue';
 
-export type WorkspaceTab = 'organizer' | 'verifier';
+export type { WorkspaceTab };
 
 const props = defineProps<{
   appSemver: string;

@@ -11,13 +11,15 @@ Frontend Maintainers.
 - Uses `<script setup lang="ts">` and Pinia Composition API stores.
 - Initialization readiness gate: `organizerStore` tracks `connectionStatus` and `serverInitStatus` via `bootstrapConnection()` and disables interactive UI controls with an initialization banner in [App.vue](App.vue) until both are `'ready'`.
 - All `localStorage` and `sessionStorage` access goes through [utils/storage.ts](utils/storage.ts) with `try/catch`.
+- Active workspace tab (`WorkspaceTab`) is persisted in `sessionStorage` (`vo_active_tab_v1`) via `getInitialActiveTab()` and `saveActiveTab()` in [utils/storage.ts](utils/storage.ts).
+- GSAP transitions in [composables/useGsapMotion.ts](composables/useGsapMotion.ts) bypass/flush active `gsap.globalTimeline` animations when `document.hidden` or reduced-motion is active (`isMotionBypassed()`, `visibilitychange`), and [components/ParallelTasksList.vue](components/ParallelTasksList.vue) pins leaving items (`data-leaving="true"`, `position: absolute`) to prevent container height inflation.
 - All SCSS follows Dart Sass `@use` syntax, semantic `oklch`/`color-mix` tokens, and max 3 nesting levels.
 
 ## Key Files
 
 - [main.ts](main.ts): Vue + Pinia bootstrap.
 - [App.vue](App.vue): Main dashboard shell, theme toggle, LAN lock banner, and modal orchestration.
-- [types.ts](types.ts): Client UI presentation state types (`ErrorToastState`).
+- [types.ts](types.ts): Client UI presentation state types (`ErrorToastState`, `WorkspaceTab`).
 
 ## Work Guidance
 

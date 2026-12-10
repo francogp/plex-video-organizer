@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { useOrganizerStore } from '../../src/client/stores/organizerStore.ts';
+import { getInitialActiveTab, saveActiveTab } from '../../src/client/utils/storage.ts';
 import {
   asIso639_2Code,
   asItemId,
@@ -1310,5 +1311,19 @@ describe('organizerStore', () => {
     );
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     fetchSpy.mockRestore();
+  });
+
+  it('persists active workspace tab per browser tab in sessionStorage with organizer fallback', () => {
+    globalThis.sessionStorage.removeItem('vo_active_tab_v1');
+    expect(getInitialActiveTab()).toBe('organizer');
+
+    saveActiveTab('verifier');
+    expect(getInitialActiveTab()).toBe('verifier');
+
+    globalThis.sessionStorage.setItem('vo_active_tab_v1', 'invalid');
+    expect(getInitialActiveTab()).toBe('organizer');
+
+    saveActiveTab('organizer');
+    expect(getInitialActiveTab()).toBe('organizer');
   });
 });

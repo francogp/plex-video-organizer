@@ -1315,6 +1315,13 @@ describe('JobRunner & HTTP routes', () => {
       };
       expect(previewSnap.mode).toBe('preview');
       expect(previewSnap.rates.some((r) => r.workType === 'verifier_fix')).toBe(true);
+
+      runner.startScan(asClientId('client-1:tab1'));
+      expect(
+        (runner.getState().logs ?? []).some((l) =>
+          l.message.includes('Input scan started by client-1:tab1.')
+        )
+      ).toBe(true);
     } finally {
       await runner.unlock(asClientId('client-1:tab1'), true);
       await new Promise<void>((resolve) => server.close(() => resolve()));

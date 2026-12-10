@@ -745,6 +745,7 @@ export class JobRunner {
       totalItems: 0,
       startedAt: Temporal.Now.instant().toString()
     });
+    this.#emitLog('info', `Input scan started by ${clientId}.`);
     this.#emitState();
 
     this.#trackActiveRun(this.#executeScan());

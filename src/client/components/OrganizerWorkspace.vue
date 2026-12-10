@@ -29,10 +29,11 @@ import {
   useOrganizerWorkflow,
   type WorkflowStorePort
 } from '../composables/useOrganizerWorkflow.ts';
-import type { ErrorToastState } from '../types.ts';
+import type { ErrorToastState, WorkspaceTab } from '../types.ts';
 import { formatEta, formatPhaseLabel } from '../utils/formatters.ts';
 import { getPhaseFallbackStage } from '../utils/progressDisplay.ts';
-import AppHeader, { type WorkspaceTab } from './AppHeader.vue';
+import { getInitialActiveTab, saveActiveTab } from '../utils/storage.ts';
+import AppHeader from './AppHeader.vue';
 import ErrorToast from './ErrorToast.vue';
 import OrganizerModals from './OrganizerModals.vue';
 import OrganizerStatusBar from './OrganizerStatusBar.vue';
@@ -77,12 +78,13 @@ const props = defineProps<{
   readonly store: WorkspaceViewStore;
 }>();
 
-const activeTab = ref<WorkspaceTab>('organizer');
+const activeTab = ref<WorkspaceTab>(getInitialActiveTab());
 const tabDirection = ref<-1 | 1>(1);
 const logsContainerRef = ref<HTMLElement | null>(null);
 const wf = useOrganizerWorkflow(props.store);
 
 watch(activeTab, (next, prev) => {
+  saveActiveTab(next);
   if (next === prev) {
     return;
   }

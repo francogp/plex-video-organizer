@@ -51,15 +51,52 @@ const INTERACTIVE_CHANGE_SELECTOR =
   '.vo-switch, input[type="checkbox"], input[type="radio"], .vo-select';
 const INTERACTIVE_ROW_SELECTOR = '.vo-operator-row';
 
-function prefersReducedMotion(): boolean {
-  return (
+const CLEAR_MOTION_PROPS = 'transform,opacity,visibility,transformOrigin,willChange';
+
+function isMotionBypassed(): boolean {
+  const reduced =
     typeof globalThis.matchMedia === 'function' &&
-    globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
+    globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const hidden = typeof document !== 'undefined' && document.hidden;
+  return reduced || hidden;
+}
+
+function clearTargetMotion(target: HTMLElement): void {
+  gsap.killTweensOf(target);
+  gsap.set(target, { clearProps: CLEAR_MOTION_PROPS });
 }
 
 function resolveHtmlElement(el: Element): HTMLElement | null {
   return el instanceof HTMLElement ? el : null;
+}
+
+function runTransitionTween(
+  el: Element,
+  toVars: gsap.TweenVars,
+  done: () => void,
+  fromVars?: gsap.TweenVars
+): void {
+  const target = resolveHtmlElement(el);
+  if (!target) {
+    done();
+    return;
+  }
+  if (isMotionBypassed()) {
+    clearTargetMotion(target);
+    done();
+    return;
+  }
+  gsap.killTweensOf(target);
+  const tweenVars: gsap.TweenVars = {
+    ...toVars,
+    overwrite: 'auto',
+    onComplete: done
+  };
+  if (fromVars) {
+    gsap.fromTo(target, fromVars, tweenVars);
+    return;
+  }
+  gsap.to(target, tweenVars);
 }
 
 function runEnterTween(
@@ -68,31 +105,11 @@ function runEnterTween(
   toVars: gsap.TweenVars,
   done: () => void
 ): void {
-  const target = resolveHtmlElement(el);
-  if (!target || prefersReducedMotion()) {
-    done();
-    return;
-  }
-  gsap.killTweensOf(target);
-  gsap.fromTo(target, fromVars, {
-    ...toVars,
-    overwrite: 'auto',
-    onComplete: done
-  });
+  runTransitionTween(el, toVars, done, fromVars);
 }
 
 function runLeaveTween(el: Element, toVars: gsap.TweenVars, done: () => void): void {
-  const target = resolveHtmlElement(el);
-  if (!target || prefersReducedMotion()) {
-    done();
-    return;
-  }
-  gsap.killTweensOf(target);
-  gsap.to(target, {
-    ...toVars,
-    overwrite: 'auto',
-    onComplete: done
-  });
+  runTransitionTween(el, toVars, done);
 }
 
 /** Returns reactive modal z-index CSS custom properties for a given stack layer. */
@@ -113,7 +130,7 @@ export function useModalVars(
 /** Vue `<Transition>` enter hook for modals (backdrop fade + card scale/lift + body stagger). */
 export function animateModalEnter(el: Element, done: () => void): void {
   const backdrop = resolveHtmlElement(el);
-  if (!backdrop || prefersReducedMotion()) {
+  if (!backdrop) {
     done();
     return;
   }
@@ -123,6 +140,18 @@ export function animateModalEnter(el: Element, done: () => void): void {
         .toArray<HTMLElement>('.vo-operator-modal__body > *', card)
         .slice(0, MAX_STAGGER_ELEMENTS)
     : [];
+
+  if (isMotionBypassed()) {
+    clearTargetMotion(backdrop);
+    if (card) {
+      clearTargetMotion(card);
+    }
+    for (const child of bodyChildren) {
+      clearTargetMotion(child);
+    }
+    done();
+    return;
+  }
 
   gsap.killTweensOf([backdrop, ...(card ? [card] : []), ...bodyChildren]);
   const tl = gsap.timeline({
@@ -169,11 +198,19 @@ export function animateModalEnter(el: Element, done: () => void): void {
 /** Vue `<Transition>` leave hook for modals (backdrop fade + card drop/scale). */
 export function animateModalLeave(el: Element, done: () => void): void {
   const backdrop = resolveHtmlElement(el);
-  if (!backdrop || prefersReducedMotion()) {
+  if (!backdrop) {
     done();
     return;
   }
   const card = backdrop.querySelector<HTMLElement>('.vo-operator-modal');
+  if (isMotionBypassed()) {
+    clearTargetMotion(backdrop);
+    if (card) {
+      clearTargetMotion(card);
+    }
+    done();
+    return;
+  }
   gsap.killTweensOf([backdrop, ...(card ? [card] : [])]);
   const tl = gsap.timeline({
     onComplete: done,
@@ -297,7 +334,7 @@ export function animateStaggerList(
   selector: string,
   fromEnd = false
 ): void {
-  if (!container || prefersReducedMotion()) {
+  if (!container || isMotionBypassed()) {
     return;
   }
   const all = gsap.utils.toArray<HTMLElement>(selector, container);
@@ -323,7 +360,7 @@ export function animateStaggerList(
 
 /** Animates proportional Gantt bar segments growing along the X-axis via GPU scaleX. */
 export function animateGanttSegments(container: HTMLElement | null): void {
-  if (!container || prefersReducedMotion()) {
+  if (!container || isMotionBypassed()) {
     return;
   }
   const segments = gsap.utils.toArray<HTMLElement>('.vo-slot-seg', container);
@@ -350,7 +387,7 @@ export function captureFlipState(
   targets: string | Element | Element[],
   scope?: Element | null
 ): Flip.FlipState | null {
-  if (prefersReducedMotion()) {
+  if (isMotionBypassed()) {
     return null;
   }
   const resolved =
@@ -365,7 +402,7 @@ export function captureFlipState(
 
 /** Plays a GSAP Flip transition from a previously captured layout snapshot. */
 export function playFlip(state: Flip.FlipState | null): void {
-  if (!state || prefersReducedMotion()) {
+  if (!state || isMotionBypassed()) {
     return;
   }
   Flip.from(state, {
@@ -381,7 +418,7 @@ export function smoothScrollToElement(target: HTMLElement | null): void {
   if (!target) {
     return;
   }
-  if (prefersReducedMotion()) {
+  if (isMotionBypassed()) {
     target.scrollIntoView({ block: 'start' });
     return;
   }
@@ -398,7 +435,7 @@ export function smoothScrollToBottom(container: HTMLElement | null, immediate = 
   if (!container) {
     return;
   }
-  if (immediate || prefersReducedMotion()) {
+  if (immediate || isMotionBypassed()) {
     container.scrollTop = container.scrollHeight;
     return;
   }
@@ -451,7 +488,7 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
 
   function animateShellTimeline(): void {
     const root = rootRef.value;
-    if (!root) {
+    if (!root || isMotionBypassed()) {
       return;
     }
     shellMm?.revert();
@@ -479,7 +516,7 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
 
   function animateEntrance(selector: string): void {
     const root = rootRef.value;
-    if (!root) {
+    if (!root || isMotionBypassed()) {
       return;
     }
     const items = gsap.utils.toArray<HTMLElement>(selector, root).slice(0, MAX_STAGGER_ELEMENTS);
@@ -509,32 +546,6 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
     );
   }
 
-  interface QuickTransformControllers {
-    readonly x: gsap.QuickToFunc;
-    readonly y: gsap.QuickToFunc;
-    readonly scaleX: gsap.QuickToFunc;
-    readonly scaleY: gsap.QuickToFunc;
-  }
-  const quickTransformCache = new WeakMap<HTMLElement, QuickTransformControllers>();
-
-  function resolveQuickTransform(el: HTMLElement): QuickTransformControllers {
-    const cached = quickTransformCache.get(el);
-    if (cached) {
-      return cached;
-    }
-    const created: QuickTransformControllers = {
-      x: gsap.quickTo(el, 'x', { duration: INTERACTION_DURATION_SEC, ease: 'power2.out' }),
-      y: gsap.quickTo(el, 'y', { duration: INTERACTION_DURATION_SEC, ease: 'power2.out' }),
-      scaleX: gsap.quickTo(el, 'scaleX', {
-        duration: INTERACTION_DURATION_SEC,
-        ease: 'power2.out'
-      }),
-      scaleY: gsap.quickTo(el, 'scaleY', { duration: INTERACTION_DURATION_SEC, ease: 'power2.out' })
-    };
-    quickTransformCache.set(el, created);
-    return created;
-  }
-
   function animateDelegatedTarget(
     evt: Event,
     selector: string,
@@ -542,7 +553,7 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
     checkRelated: boolean,
     mouseOnly = false
   ): void {
-    if (prefersReducedMotion()) {
+    if (isMotionBypassed()) {
       return;
     }
     if (
@@ -563,16 +574,6 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
       evt.relatedTarget instanceof Node &&
       el.contains(evt.relatedTarget)
     ) {
-      return;
-    }
-    if (vars.duration === INTERACTION_DURATION_SEC && !vars.clearProps) {
-      const quick = resolveQuickTransform(el);
-      if (typeof vars.x === 'number') quick.x(vars.x);
-      if (typeof vars.y === 'number') quick.y(vars.y);
-      if (typeof vars.scale === 'number') {
-        quick.scaleX(vars.scale);
-        quick.scaleY(vars.scale);
-      }
       return;
     }
     gsap.to(el, vars);
@@ -670,7 +671,7 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
     ];
 
     const onControlChange = (evt: Event): void => {
-      if (prefersReducedMotion()) {
+      if (isMotionBypassed()) {
         return;
       }
       const ctrl = resolveDelegatedTarget(evt.target, INTERACTIVE_CHANGE_SELECTOR);
@@ -690,6 +691,17 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
       );
     };
 
+    const onVisibilityChange = (): void => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        return;
+      }
+      for (const child of gsap.globalTimeline.getChildren(true, true, false)) {
+        if (child.isActive()) {
+          child.progress(1);
+        }
+      }
+    };
+
     const disposers = bindings.map(([eventName, selector, vars, checkRelated, mouseOnly]) => {
       const handler = (evt: Event): void => {
         animateDelegatedTarget(evt, selector, vars, checkRelated, mouseOnly);
@@ -700,12 +712,18 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
       };
     });
     root.addEventListener('change', onControlChange);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     cleanupListeners = (): void => {
       for (const dispose of disposers) {
         dispose();
       }
       root.removeEventListener('change', onControlChange);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }
 

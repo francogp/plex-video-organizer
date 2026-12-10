@@ -6,12 +6,14 @@ import {
 } from '../../domain/constants.ts';
 import type { AudioLanguageCode, MetadataLanguageCode } from '../../domain/types.ts';
 import type { PersistedTablePreferences, TableId } from '../components/table/tableTypes.ts';
+import type { WorkspaceTab } from '../types.ts';
 
 const THEME_MODES = ['dark', 'light'] as const;
 export type ThemeMode = (typeof THEME_MODES)[number];
 
 const BROWSER_ID_KEY = 'vo_browser_id';
 const TAB_ID_KEY = 'vo_tab_id';
+const ACTIVE_TAB_KEY = 'vo_active_tab_v1';
 const THEME_KEY = 'vo_theme_mode';
 const LOGS_AUTO_SCROLL_KEY = 'vo_logs_auto_scroll_v1';
 const PREFERRED_LANGS_KEY = 'vo_preferred_languages_v1';
@@ -205,4 +207,17 @@ export function getInitialAudioPreferredLanguages(): readonly AudioLanguageCode[
 /** Persists preferred audio language order to localStorage. */
 export function saveAudioPreferredLanguages(languages: readonly AudioLanguageCode[]): void {
   saveLanguageList(AUDIO_PREFERRED_LANGS_KEY, languages);
+}
+
+/** Reads the persisted active workspace tab for this browser tab, defaulting to `'organizer'`. */
+export function getInitialActiveTab(): WorkspaceTab {
+  const session = typeof globalThis !== 'undefined' ? globalThis.sessionStorage : undefined;
+  const saved = readStorage(session, ACTIVE_TAB_KEY);
+  return saved === 'verifier' ? 'verifier' : 'organizer';
+}
+
+/** Persists the active workspace tab for this browser tab in `sessionStorage`. */
+export function saveActiveTab(tab: WorkspaceTab): void {
+  const session = typeof globalThis !== 'undefined' ? globalThis.sessionStorage : undefined;
+  writeStorage(session, ACTIVE_TAB_KEY, tab);
 }
