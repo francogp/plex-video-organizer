@@ -90,6 +90,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const mountPaths = ref<MountPathsMap | null>(null);
   const items = ref<ScannedItem[]>([]);
   const activeJob = ref<ActiveJobProgress | null>(null);
+  const isCancellingAudio = ref<boolean>(false);
   const logs = ref<SseLogEvent[]>([]);
   const preflightConflicts = ref<ConflictComparison[]>([]);
   const preflightDiskSpace = ref<DiskSpaceCheck[]>([]);
@@ -172,6 +173,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
     mountPaths.value = state.mountPaths;
     items.value = [...state.items];
     activeJob.value = state.activeJob;
+    if (state.phase !== 'SCANNING' || !state.activeJob?.audioAnalysisActive) {
+      isCancellingAudio.value = false;
+    }
     if (state.phase === 'SCANNING') {
       preflightConflicts.value = [];
       preflightDiskSpace.value = [];
@@ -460,8 +464,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
             stageLabel: prog.stageLabel ?? activeJob.value.stageLabel,
             etaSeconds: prog.etaSeconds,
             etaState: prog.etaState,
-            drainRequested: prog.drainRequested ?? activeJob.value.drainRequested
+            drainRequested: prog.drainRequested ?? activeJob.value.drainRequested,
+            audioAnalysisActive: prog.audioAnalysisActive ?? activeJob.value.audioAnalysisActive,
+            secondaryProgress: prog.secondaryProgress
           };
+          if (!prog.audioAnalysisActive) {
+            isCancellingAudio.value = false;
+          }
         }
       },
       onLog: (log): void => {
@@ -541,6 +550,28 @@ export const useOrganizerStore = defineStore('organizer', () => {
       method: 'POST',
       body: JSON.stringify({ itemId })
     });
+  }
+
+  async function cancelAudioAnalysis(): Promise<void> {
+    if (isCancellingAudio.value) {
+      return;
+    }
+    isCancellingAudio.value = true;
+    try {
+      const res = await requestJson<{ readonly revision: number }>('/api/scan/cancel-audio', {
+        method: 'POST'
+      });
+      revision.value = res.revision;
+      if (activeJob.value) {
+        activeJob.value = {
+          ...activeJob.value,
+          audioAnalysisActive: false,
+          secondaryProgress: undefined
+        };
+      }
+    } finally {
+      isCancellingAudio.value = false;
+    }
   }
 
   async function scanVerifier(recalculateTags = false): Promise<void> {
@@ -766,6 +797,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     mountPaths,
     items,
     activeJob,
+    isCancellingAudio,
     logs,
     preflightConflicts,
     preflightDiskSpace,
@@ -787,6 +819,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     disconnectSse,
     startScan,
     skipScanTask,
+    cancelAudioAnalysis,
     scanVerifier,
     fixVerifier,
     patchItem,

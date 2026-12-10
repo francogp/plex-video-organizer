@@ -58,6 +58,7 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   readonly isInitializing: boolean;
   readonly isLockedByOther: boolean;
   readonly isBusy: boolean;
+  readonly isCancellingAudio: boolean;
   readonly logs: readonly SseLogEvent[];
   readonly items: readonly ScannedItem[];
   readonly verifierState: VerifierState;
@@ -69,6 +70,7 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   clearError(): void;
   dismissErrorToast(): void;
   skipScanTask(itemId: ItemId): Promise<void>;
+  cancelAudioAnalysis(): Promise<void>;
   clearVerifierErrors(): void;
   clearLogs(): Promise<void>;
 }
@@ -263,6 +265,7 @@ const activeJobSummaryText = computed<string>(() => {
           :error-message="store.errorMessage"
           :is-locked-by-other="store.isLockedByOther"
           :is-cancelling-job="wf.isCancellingJob.value"
+          :is-cancelling-audio="store.isCancellingAudio"
           :is-draining-job="wf.isDrainingJob.value"
           :can-skip-tasks="store.activeJob?.jobId === 'scan' && !store.isLockedByOther"
           :can-inspect-eta="wf.includedQueueCount.value > 0"
@@ -270,6 +273,7 @@ const activeJobSummaryText = computed<string>(() => {
           :summary-text="activeJobSummaryText"
           :phase="store.phase"
           @cancel="wf.handleCancelJob"
+          @cancel-audio="() => void store.cancelAudioAnalysis().catch(() => undefined)"
           @drain="wf.handleDrainJob"
           @dismiss-error="store.clearError()"
           @open-eta-simulation="() => wf.openEtaSimulation()"

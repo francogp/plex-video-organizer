@@ -178,6 +178,49 @@ class TvdbProvider extends BaseMetadataProvider {
     }
   }
 
+  #resolveSearchItemTitle(
+    rawName: string,
+    rawTranslations: unknown,
+    preferredLanguages: readonly MetadataLanguageCode[]
+  ): string {
+    const translations =
+      rawTranslations && typeof rawTranslations === 'object' && !Array.isArray(rawTranslations)
+        ? rawTranslations
+        : undefined;
+    for (const lang of preferredLanguages) {
+      if (lang === 'native') {
+        return rawName;
+      }
+      const translated = translations ? Reflect.get(translations, lang) : undefined;
+      if (typeof translated === 'string' && translated.trim()) {
+        return translated.trim();
+      }
+    }
+    return rawName;
+  }
+
+  #parseSearchItem(
+    rawItem: unknown,
+    preferredLanguages: readonly MetadataLanguageCode[]
+  ): MetadataCandidate | null {
+    const item = this.assertRecord(rawItem, 'TVDB search item');
+    const rawTvdbId = typeof item.tvdb_id === 'string' ? item.tvdb_id : undefined;
+    const rawName = typeof item.name === 'string' ? item.name : undefined;
+    if (!rawTvdbId || !rawName) {
+      return null;
+    }
+    const rawYear = typeof item.year === 'string' ? item.year : undefined;
+    const parsedYear = rawYear ? Number.parseInt(rawYear, 10) : undefined;
+    return {
+      title: this.#resolveSearchItemTitle(rawName, item.translations, preferredLanguages),
+      year: Number.isInteger(parsedYear) ? parsedYear : undefined,
+      tvdbId: asTvdbId(rawTvdbId),
+      overview: typeof item.overview === 'string' ? item.overview : undefined,
+      isAnimated: hasAnimationMetadata(item.genres, item.type) || undefined,
+      source: 'tvdb'
+    };
+  }
+
   #parseSearch(
     raw: unknown,
     preferredLanguages: readonly MetadataLanguageCode[]
@@ -187,41 +230,11 @@ class TvdbProvider extends BaseMetadataProvider {
     const out: MetadataCandidate[] = [];
 
     for (const rawItem of items) {
-      const item = this.assertRecord(rawItem, 'TVDB search item');
-      const rawTvdbId = typeof item.tvdb_id === 'string' ? item.tvdb_id : undefined;
-      const rawName = typeof item.name === 'string' ? item.name : undefined;
-      if (!rawTvdbId || !rawName) {
+      const candidate = this.#parseSearchItem(rawItem, preferredLanguages);
+      if (!candidate) {
         continue;
       }
-      const translations =
-        item.translations &&
-        typeof item.translations === 'object' &&
-        !Array.isArray(item.translations)
-          ? item.translations
-          : undefined;
-      let resolvedName = rawName;
-      for (const lang of preferredLanguages) {
-        if (lang === 'native') {
-          resolvedName = rawName;
-          break;
-        }
-        const translated = translations ? Reflect.get(translations, lang) : undefined;
-        if (typeof translated === 'string' && translated.trim()) {
-          resolvedName = translated.trim();
-          break;
-        }
-      }
-      const rawYear = typeof item.year === 'string' ? item.year : undefined;
-      const parsedYear = rawYear ? Number.parseInt(rawYear, 10) : undefined;
-      const isAnimated = hasAnimationMetadata(item.genres, item.type) || undefined;
-      out.push({
-        title: resolvedName,
-        year: Number.isInteger(parsedYear) ? parsedYear : undefined,
-        tvdbId: asTvdbId(rawTvdbId),
-        overview: typeof item.overview === 'string' ? item.overview : undefined,
-        isAnimated,
-        source: 'tvdb'
-      });
+      out.push(candidate);
       if (out.length >= MAX_SERIES_RESULTS) {
         break;
       }

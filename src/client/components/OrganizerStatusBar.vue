@@ -15,6 +15,7 @@ const props = withDefaults(
     readonly errorMessage: string | null;
     readonly isLockedByOther: boolean;
     readonly isCancellingJob: boolean;
+    readonly isCancellingAudio?: boolean;
     readonly isDrainingJob?: boolean;
     readonly canSkipTasks?: boolean;
     readonly canInspectEta?: boolean;
@@ -29,6 +30,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   cancel: [];
+  'cancel-audio': [];
   drain: [];
   'dismiss-error': [];
   'open-eta-simulation': [];
@@ -85,6 +87,20 @@ const overallBarLabel = computed((): string => {
           <button
             v-if="
               !props.isLockedByOther &&
+              props.phase === 'SCANNING' &&
+              Boolean(props.activeJob?.audioAnalysisActive)
+            "
+            id="status-bar-cancel-audio-btn"
+            type="button"
+            class="vo-btn vo-btn--warn vo-progress__cancel"
+            :disabled="props.isCancellingJob || Boolean(props.isCancellingAudio)"
+            @click="emit('cancel-audio')"
+          >
+            {{ props.isCancellingAudio ? 'Cancelling Audio...' : 'Cancel Audio Analysis' }}
+          </button>
+          <button
+            v-if="
+              !props.isLockedByOther &&
               (props.phase === 'PROCESSING' ||
                 (Boolean(props.activeJob) && props.activeJob?.jobId !== 'scan'))
             "
@@ -129,6 +145,12 @@ const overallBarLabel = computed((): string => {
           :label="overallBarLabel"
           :percent="props.activeJob?.currentPercent"
           :indeterminate="!props.activeJob || props.activeJob.totalItems <= 0"
+        />
+        <OverallProgressBar
+          v-if="props.activeJob?.secondaryProgress"
+          :label="`${props.activeJob.secondaryProgress.label} · ${String(props.activeJob.secondaryProgress.percent)}%`"
+          :percent="props.activeJob.secondaryProgress.percent"
+          :indeterminate="props.activeJob.secondaryProgress.totalItems <= 0"
         />
       </div>
 

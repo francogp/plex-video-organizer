@@ -1325,6 +1325,47 @@ describe('JobRunner & HTTP routes', () => {
           l.message.includes('Input scan started by client-1:tab1.')
         )
       ).toBe(true);
+
+      const foreignCancelRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/scan/cancel-audio`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-client-id': 'client-2:foreign' },
+          body: '{}'
+        }
+      );
+      expect(foreignCancelRes.status).toBe(409);
+
+      const cancelAudioRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/scan/cancel-audio`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-client-id': 'client-1:tab1' },
+          body: '{}'
+        }
+      );
+      expect(cancelAudioRes.status).toBe(200);
+
+      const idempotentCancelRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/scan/cancel-audio`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-client-id': 'client-1:tab1' },
+          body: '{}'
+        }
+      );
+      expect(idempotentCancelRes.status).toBe(200);
+
+      await runner.unlock(asClientId('client-1:tab1'), true);
+      const idleCancelAudioRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/scan/cancel-audio`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-client-id': 'client-1:tab1' },
+          body: '{}'
+        }
+      );
+      expect(idleCancelAudioRes.status).toBe(409);
     } finally {
       await runner.unlock(asClientId('client-1:tab1'), true);
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -132,6 +132,7 @@ export class JobRunner {
   readonly #activeScanChildrenByItemId = new Map<ItemId, ChildProcess>();
   readonly #skippedScanItemIds = new Set<ItemId>();
   #cancelledByUnlock = false;
+  #audioAnalysisCancelled = false;
   #shuttingDown = false;
   #drainingAfterCurrent = false;
   #activeRun: PersistedActiveRun | null = null;
@@ -514,7 +515,9 @@ export class JobRunner {
       stageLabel: evt.stageLabel,
       etaSeconds: evt.etaSeconds,
       etaState: evt.etaState,
-      drainRequested: evt.drainRequested ?? this.#activeJob?.drainRequested
+      drainRequested: evt.drainRequested ?? this.#activeJob?.drainRequested,
+      audioAnalysisActive: evt.audioAnalysisActive,
+      secondaryProgress: evt.secondaryProgress
     };
     this.#emitProgress(evt);
   }
@@ -693,6 +696,16 @@ export class JobRunner {
     }
   }
 
+  #killChildProcess(child: ChildProcess): void {
+    try {
+      if (!child.kill('SIGKILL')) {
+        child.kill();
+      }
+    } catch {
+      // Child may have already exited before kill.
+    }
+  }
+
   public skipScanItem(clientId: ClientId, itemId: ItemId): boolean {
     this.#assertInitialized();
     this.#assertLockOwner(clientId);
@@ -706,16 +719,41 @@ export class JobRunner {
     const child = this.#activeScanChildrenByItemId.get(itemId);
     if (child) {
       this.#activeScanChildrenByItemId.delete(itemId);
-      try {
-        if (!child.kill('SIGKILL')) {
-          child.kill();
-        }
-      } catch {
-        // Child may have already exited before kill.
-      }
+      this.#killChildProcess(child);
     }
     this.#emitLog('warn', `Skipped audio analysis for "${label}" by user request.`);
     return true;
+  }
+
+  public cancelAudioAnalysis(clientId: ClientId): { readonly revision: number } {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    if (this.#phase !== 'SCANNING') {
+      throw new LockConflictError(
+        'JOB_IN_PROGRESS',
+        'No active scan job to cancel audio analysis.'
+      );
+    }
+    if (this.#audioAnalysisCancelled || !this.#activeJob?.audioAnalysisActive) {
+      return { revision: this.#revision };
+    }
+    this.#audioAnalysisCancelled = true;
+    for (const child of this.#activeScanChildrenByItemId.values()) {
+      this.#killChildProcess(child);
+    }
+    this.#activeScanChildrenByItemId.clear();
+    this.#activeEtaPredictor?.clearStage('volumedetect');
+    this.#activeJob = {
+      ...this.#activeJob,
+      audioAnalysisActive: false,
+      secondaryProgress: undefined
+    };
+    this.#emitLog(
+      'info',
+      `Audio analysis cancelled by ${clientId}. Remaining scan stages will continue.`
+    );
+    this.#emitState();
+    return { revision: this.#revision };
   }
 
   public startScan(clientId: ClientId): number {
@@ -725,6 +763,7 @@ export class JobRunner {
     this.#assertVerifierIdle();
     this.#lockOwnerClientId = clientId;
     this.#cancelledByUnlock = false;
+    this.#audioAnalysisCancelled = false;
     this.#drainingAfterCurrent = false;
     this.#skippedScanItemIds.clear();
     this.#activeScanChildrenByItemId.clear();
@@ -791,7 +830,6 @@ export class JobRunner {
   }
 
   async #executeScan(): Promise<void> {
-    const scanJobId = asJobId('scan');
     const previousByPath = new Map(this.#items.map((item) => [item.sourcePath, item]));
     const session = await this.#createEtaPredictorSession();
     this.#activeEtaPredictor = session.etaPredictor;
@@ -803,6 +841,7 @@ export class JobRunner {
         autoDownloadSubtitles: this.#autoDownloadSubtitles,
         etaPredictor: session.etaPredictor,
         isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
+        isAudioCancelled: () => this.#audioAnalysisCancelled,
         isItemSkipped: (itemId) => this.#skippedScanItemIds.has(itemId),
         createChildTracker: () => this.#createChildTracker(),
         createScanChildTracker: (itemId) => this.#createScanChildTracker(itemId),
@@ -813,18 +852,6 @@ export class JobRunner {
         },
         onProgress: (progress) => {
           this.#updateProgress(progress);
-        },
-        onInitMetadataStage: (totalItems) => {
-          this.#activeJob = {
-            jobId: scanJobId,
-            totalItems,
-            completedItems: 0,
-            activeTasks: [],
-            currentPercent: 0,
-            stage: 'scanning',
-            stageLabel: `Fetching metadata (0/${String(totalItems)})`
-          };
-          this.#emitState();
         },
         onCancelledItems: (items) => {
           this.#items = this.#preserveAudioNormalizationOnRescan(items, previousByPath);

@@ -323,9 +323,11 @@ describe('scanner', () => {
             suggestion: 'ok'
           };
         },
-        (_completed, _total, _activeTasks, overallFraction) => {
-          if (overallFraction !== undefined) {
-            fractions.push(Number(overallFraction.toFixed(3)));
+        {
+          onProgress: (_completed, _total, _activeTasks, overallFraction) => {
+            if (overallFraction !== undefined) {
+              fractions.push(Number(overallFraction.toFixed(3)));
+            }
           }
         }
       );
@@ -350,12 +352,14 @@ describe('scanner', () => {
             suggestion: 'ok'
           };
         },
-        (completed) => {
-          if (completed >= 1) {
-            cancelled = true;
-          }
-        },
-        () => cancelled
+        {
+          onProgress: (completed) => {
+            if (completed >= 1) {
+              cancelled = true;
+            }
+          },
+          shouldCancel: () => cancelled
+        }
       );
       expect(partial).toHaveLength(1);
 
@@ -533,8 +537,10 @@ describe('scanner', () => {
             suggestion: 'ok'
           };
         },
-        (completed, _total, activeTasks) => {
-          snapshots.push({ completed, activeTasks: activeTasks.map((t) => ({ ...t })) });
+        {
+          onProgress: (completed, _total, activeTasks) => {
+            snapshots.push({ completed, activeTasks: activeTasks.map((t) => ({ ...t })) });
+          }
         }
       );
 
@@ -744,8 +750,10 @@ describe('scanner', () => {
             suggestion: 'ok'
           };
         },
-        (_completed, _total, _tasks, overall, active) => {
-          progressSamples.push({ overall, active });
+        {
+          onProgress: (_completed, _total, _tasks, overall, active) => {
+            progressSamples.push({ overall, active });
+          }
         }
       );
 

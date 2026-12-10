@@ -355,8 +355,17 @@ export interface ActiveParallelTask {
   readonly slot: number;
   readonly fileName: string;
   readonly itemId?: ItemId;
+  readonly taskKey?: string;
+  readonly canSkip?: boolean;
   readonly percent?: number;
   readonly stageLabel?: string;
+}
+
+export interface SecondaryJobProgress {
+  readonly label: string;
+  readonly percent: number;
+  readonly completedItems: number;
+  readonly totalItems: number;
 }
 
 export interface SlotProgressSnapshot {
@@ -380,6 +389,8 @@ export interface ActiveJobProgress {
   readonly etaSeconds?: number;
   readonly etaState?: EtaState;
   readonly drainRequested?: boolean;
+  readonly audioAnalysisActive?: boolean;
+  readonly secondaryProgress?: SecondaryJobProgress;
 }
 
 export interface BulkItemPatchRequest {
@@ -510,6 +521,8 @@ export interface SseProgressEvent {
   readonly etaSeconds?: number;
   readonly etaState?: EtaState;
   readonly drainRequested?: boolean;
+  readonly audioAnalysisActive?: boolean;
+  readonly secondaryProgress?: SecondaryJobProgress;
 }
 
 export const EtaWorkTypeSchema = v.picklist(ETA_WORK_TYPES);

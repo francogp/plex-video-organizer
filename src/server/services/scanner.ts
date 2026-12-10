@@ -1052,22 +1052,30 @@ function buildVolumedetectInventory(items: readonly ScannedItem[]): readonly Eta
   }));
 }
 
+interface AnalyzeItemAudioOptions {
+  readonly onItemProgress?: (fraction: number) => void;
+  readonly shouldSkipItem?: (itemId: ItemId) => boolean;
+  readonly etaPredictor?: EtaPredictor;
+  readonly shouldCancelAudio?: () => boolean;
+}
+
 async function analyzeItemAudio(
   item: ScannedItem,
   db: ScanCacheDb,
   analyzeAudio: AudioAnalysisFn,
-  onItemProgress?: (fraction: number) => void,
-  shouldSkipItem?: (itemId: ItemId) => boolean,
-  etaPredictor?: EtaPredictor
+  options?: AnalyzeItemAudioOptions
 ): Promise<{
   readonly item: ScannedItem;
   readonly cacheHit: boolean;
   readonly skipped: boolean;
 }> {
+  const { onItemProgress, shouldSkipItem, etaPredictor, shouldCancelAudio } = options ?? {};
   const meta = resolveVolumedetectTaskMeta(item);
   const taskId = `volumedetect:${item.id}`;
+  const isSkippedOrCancelled = (): boolean =>
+    Boolean(shouldSkipItem?.(item.id) || shouldCancelAudio?.());
 
-  if (shouldSkipItem?.(item.id)) {
+  if (isSkippedOrCancelled()) {
     if (meta) {
       etaPredictor?.skipTask(taskId, 'volumedetect', meta.profile, meta.totalUnits);
     }
@@ -1087,7 +1095,7 @@ async function analyzeItemAudio(
   if (cached) {
     etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
   } else {
-    if (shouldSkipItem?.(item.id)) {
+    if (isSkippedOrCancelled()) {
       etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
       return { item, cacheHit: false, skipped: true };
     }
@@ -1111,7 +1119,7 @@ async function analyzeItemAudio(
         },
         item.id
       );
-      if (shouldSkipItem?.(item.id)) {
+      if (isSkippedOrCancelled()) {
         etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
         return { item, cacheHit: false, skipped: true };
       }
@@ -1119,7 +1127,7 @@ async function analyzeItemAudio(
         analyses.push(res);
       }
     } catch {
-      if (shouldSkipItem?.(item.id)) {
+      if (isSkippedOrCancelled()) {
         etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
         return { item, cacheHit: false, skipped: true };
       }
@@ -1162,6 +1170,15 @@ export interface AudioScanStats {
   readonly pruned: number;
 }
 
+export interface EnrichAudioAnalysisOptions {
+  readonly onProgress?: AudioScanProgressCallback;
+  readonly shouldCancel?: () => boolean;
+  readonly onStats?: (stats: AudioScanStats) => void;
+  readonly shouldSkipItem?: (itemId: ItemId) => boolean;
+  readonly etaPredictor?: EtaPredictor;
+  readonly shouldCancelAudio?: () => boolean;
+}
+
 /**
  * Runs `volumedetect` analysis across scanned items with bounded concurrency and
  * immediate per-file SQLite caching keyed by `(relativePath, sizeBytes, mtimeMs)`.
@@ -1170,21 +1187,23 @@ export async function enrichItemsWithAudioAnalysis(
   items: readonly ScannedItem[],
   configDir: string,
   analyzeAudio: AudioAnalysisFn,
-  onProgress?: AudioScanProgressCallback,
-  shouldCancel?: () => boolean,
-  onStats?: (stats: AudioScanStats) => void,
-  shouldSkipItem?: (itemId: ItemId) => boolean,
-  etaPredictor?: EtaPredictor
+  options?: EnrichAudioAnalysisOptions
 ): Promise<readonly ScannedItem[]> {
   if (items.length === 0) {
     return items;
   }
+
+  const { onProgress, shouldCancel, onStats, shouldSkipItem, etaPredictor, shouldCancelAudio } =
+    options ?? {};
 
   const db = await openScanCacheDb(configDir);
   const results = [...items];
   const completedIndices = new Set<number>();
   let cacheHits = 0;
   let analyzed = 0;
+
+  const shouldStopPool = (): boolean => Boolean(shouldCancel?.() || shouldCancelAudio?.());
+  const shouldAbortJob = (): boolean => Boolean(shouldCancel?.());
 
   const workerCount = Math.min(AUDIO_SCAN_CONCURRENCY, items.length);
   if (etaPredictor) {
@@ -1198,21 +1217,19 @@ export async function enrichItemsWithAudioAnalysis(
       concurrency: AUDIO_SCAN_CONCURRENCY,
       describeTask: (item) => ({ itemId: item.id, fileName: item.fileName, percent: 0 }),
       getItemWeight: (item) => Math.max(1, item.probe.sizeBytes),
-      isCancelled: shouldCancel,
+      isCancelled: shouldStopPool,
       runItem: async (item, ctx): Promise<void> => {
-        const outcome = await analyzeItemAudio(
-          item,
-          db,
-          analyzeAudio,
-          (fraction) => {
-            if (!shouldCancel?.() && !shouldSkipItem?.(item.id)) {
+        const outcome = await analyzeItemAudio(item, db, analyzeAudio, {
+          onItemProgress: (fraction) => {
+            if (!shouldStopPool() && !shouldSkipItem?.(item.id)) {
               ctx.reportFraction(fraction);
             }
           },
           shouldSkipItem,
-          etaPredictor
-        );
-        if (shouldCancel?.()) {
+          etaPredictor,
+          shouldCancelAudio
+        });
+        if (shouldAbortJob()) {
           return;
         }
         results[ctx.index] = outcome.item;
@@ -1237,7 +1254,11 @@ export async function enrichItemsWithAudioAnalysis(
       }
     });
 
-    if (!shouldCancel?.()) {
+    if (shouldCancelAudio?.()) {
+      etaPredictor?.clearStage('volumedetect');
+    }
+
+    if (!shouldAbortJob()) {
       const pruned = db.pruneExpired();
       onStats?.({
         cacheHits,
@@ -1250,7 +1271,7 @@ export async function enrichItemsWithAudioAnalysis(
     db.close();
   }
 
-  if (shouldCancel?.()) {
+  if (shouldAbortJob()) {
     return results.filter((_, idx) => completedIndices.has(idx));
   }
   return results;

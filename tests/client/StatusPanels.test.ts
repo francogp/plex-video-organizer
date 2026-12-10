@@ -762,4 +762,81 @@ describe('StatusPanels', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('ParallelTasksList hides Skip when canSkip is false, uses taskKey, and clears motion on enter-cancelled', async () => {
+    const wrapper = mount(ParallelTasksList, {
+      props: {
+        canSkip: true,
+        tasks: [
+          {
+            slot: 0,
+            itemId: asItemId('audio-1'),
+            taskKey: 'audio:audio-1',
+            canSkip: true,
+            fileName: 'Audio.mkv',
+            percent: 40,
+            stageLabel: 'Analyzing audio'
+          },
+          {
+            slot: 0,
+            itemId: asItemId('meta-1'),
+            taskKey: 'meta:0',
+            canSkip: false,
+            fileName: 'Meta.mkv',
+            stageLabel: 'Fetching metadata'
+          }
+        ]
+      }
+    });
+
+    expect(wrapper.findAll('.vo-progress__file')).toHaveLength(2);
+    expect(wrapper.find('#parallel-task-skip-audio-1').exists()).toBe(true);
+    expect(wrapper.find('#parallel-task-skip-meta-1').exists()).toBe(false);
+
+    const cardEl = wrapper.find('.vo-progress__file').element as HTMLElement;
+    cardEl.style.opacity = '0.35';
+    wrapper.findComponent(TransitionGroup).vm.$emit('enter-cancelled', cardEl);
+    await nextTick();
+    expect(cardEl.style.opacity).toBe('');
+    wrapper.unmount();
+  });
+
+  it('OrganizerStatusBar renders Cancel Audio Analysis button and secondary progress bar during concurrent scan', async () => {
+    const wrapper = mount(OrganizerStatusBar, {
+      props: {
+        isBusy: true,
+        phase: 'SCANNING',
+        errorMessage: null,
+        isLockedByOther: false,
+        isCancellingJob: false,
+        isCancellingAudio: false,
+        itemCount: 0,
+        summaryText: 'Scanning (scan)',
+        activeJob: {
+          jobId: asJobId('scan'),
+          totalItems: 10,
+          completedItems: 4,
+          currentPercent: 40,
+          stageLabel: 'Fetching metadata (4/10)',
+          audioAnalysisActive: true,
+          secondaryProgress: {
+            label: 'Analyzing audio (2/10)',
+            percent: 20,
+            completedItems: 2,
+            totalItems: 10
+          },
+          activeTasks: []
+        }
+      }
+    });
+
+    const bars = wrapper.findAll('.vo-progress__bar');
+    expect(bars).toHaveLength(2);
+    expect(wrapper.text()).toContain('Analyzing audio (2/10)');
+    const cancelAudioBtn = wrapper.find('#status-bar-cancel-audio-btn');
+    expect(cancelAudioBtn.exists()).toBe(true);
+    await cancelAudioBtn.trigger('click');
+    expect(wrapper.emitted('cancel-audio')).toHaveLength(1);
+    wrapper.unmount();
+  });
 });

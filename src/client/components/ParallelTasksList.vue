@@ -3,9 +3,10 @@ import { nextTick, onBeforeUnmount, ref, watch, type ComponentPublicInstance } f
 
 import type { ActiveParallelTask, ItemId } from '../../domain/types.ts';
 import {
-  animatePanelEnter,
+  animateFadeEnter,
   animatePanelLeave,
   captureFlipState,
+  clearTargetMotion,
   playFlip
 } from '../composables/useGsapMotion.ts';
 import { parseTaskDisplay, type ParsedTaskDisplay } from '../utils/progressDisplay.ts';
@@ -102,6 +103,12 @@ function handleTaskLeave(el: Element, done: () => void): void {
   });
 }
 
+function handleTaskEnterCancelled(el: Element): void {
+  if (el instanceof HTMLElement) {
+    clearTargetMotion(el);
+  }
+}
+
 function handleTaskLeaveCancelled(el: Element): void {
   if (el instanceof HTMLElement) {
     clearLeavingStyles(el);
@@ -167,13 +174,14 @@ function formatTaskAriaLabel(task: ActiveParallelTask): string {
     :css="false"
     class="vo-progress__files vo-mono"
     :style="minHeightPx > 0 ? { minBlockSize: `${String(minHeightPx)}px` } : undefined"
-    @enter="animatePanelEnter"
+    @enter="animateFadeEnter"
+    @enter-cancelled="handleTaskEnterCancelled"
     @leave="handleTaskLeave"
     @leave-cancelled="handleTaskLeaveCancelled"
   >
     <div
       v-for="task in props.tasks"
-      :key="task.itemId ?? task.slot"
+      :key="task.taskKey ?? task.itemId ?? task.slot"
       role="listitem"
       class="vo-progress__file"
     >
@@ -190,7 +198,7 @@ function formatTaskAriaLabel(task: ActiveParallelTask): string {
         </span>
         <span v-else class="vo-progress__file-pct" aria-hidden="true">…</span>
         <button
-          v-if="props.canSkip && task.itemId"
+          v-if="props.canSkip && task.itemId && task.canSkip !== false"
           :id="`parallel-task-skip-${task.itemId}`"
           type="button"
           class="vo-btn vo-progress__skip"

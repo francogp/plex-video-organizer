@@ -259,6 +259,24 @@ export class EtaPredictor {
     this.#activeWorkType = undefined;
   }
 
+  /** Removes all buckets and active tasks for `workType` (e.g. when audio analysis is cancelled). */
+  public clearStage(workType: EtaWorkType): void {
+    for (const [key, bucket] of this.#buckets.entries()) {
+      if (bucket.workType === workType) {
+        this.#buckets.delete(key);
+      }
+    }
+    for (const [taskId, task] of this.#tasks.entries()) {
+      if (task.workType === workType) {
+        this.#tasks.delete(taskId);
+      }
+    }
+    if (this.#activeWorkType === workType) {
+      this.#activeWorkType = undefined;
+      this.#advanceActiveStageIfExhausted();
+    }
+  }
+
   public reconcileStage(
     workType: EtaWorkType,
     entries: readonly EtaInventoryEntry[],

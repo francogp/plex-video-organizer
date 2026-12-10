@@ -470,6 +470,13 @@ export function createRequestHandler(runner: JobRunner, distDir: string) {
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/scan/cancel-audio') {
+        const clientId = requireClientId(req);
+        const result = runner.cancelAudioAnalysis(clientId);
+        sendJson(res, HTTP_OK, result);
+        return;
+      }
+
       if (method === 'PATCH' && pathname === '/api/queue/items/bulk') {
         const clientId = requireClientId(req);
         const body = await readJsonBody<{

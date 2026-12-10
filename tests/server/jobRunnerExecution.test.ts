@@ -910,6 +910,7 @@ describe('JobRunner execution pipeline', () => {
       });
 
       const { JobRunner } = await import('../../src/server/services/jobRunner.ts');
+
       const cfg = loadConfig({
         CONFIG_DIR: configDir,
         INPUT_DIR: inputDir,
@@ -970,6 +971,7 @@ describe('JobRunner execution pipeline', () => {
       });
 
       const { JobRunner } = await import('../../src/server/services/jobRunner.ts');
+
       const cfg = loadConfig({
         INPUT_DIR: inputDir,
         CONFIG_DIR: configDir,
@@ -1882,6 +1884,167 @@ describe('JobRunner execution pipeline', () => {
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs audio analysis in parallel with metadata->subtitles and cancelAudioAnalysis preserves all items without WARN noise', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-exec-parallel-cancel-'));
+    const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+    const prevAnalyzeAudio = vi.mocked(ffmpegMod.analyzeAudioVolume).getMockImplementation();
+    const imdbMod = await import('../../src/server/services/metadata/imdbClient.ts');
+    const prevSearchMovies = vi.mocked(imdbMod.searchMovies).getMockImplementation();
+
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const movieOutDir = path.join(tmpDir, 'movies');
+      const tvOutDir = path.join(tmpDir, 'tv');
+      const configDir = path.join(tmpDir, 'config');
+      await Promise.all([
+        fs.mkdir(inputDir, { recursive: true }),
+        fs.mkdir(movieOutDir, { recursive: true }),
+        fs.mkdir(tvOutDir, { recursive: true }),
+        fs.mkdir(configDir, { recursive: true })
+      ]);
+
+      await fs.writeFile(path.join(inputDir, 'Arrival (2016).mp4'), 'v1');
+      await fs.writeFile(path.join(inputDir, 'Arrival Two (2016).mp4'), 'v2');
+
+      let releaseAudio!: () => void;
+      const audioGate = new Promise<void>((resolve) => {
+        releaseAudio = resolve;
+      });
+      let releaseMetadata!: () => void;
+      const metadataGate = new Promise<void>((resolve) => {
+        releaseMetadata = resolve;
+      });
+      let audioStarted = 0;
+      let searchMoviesStarted = 0;
+      let rejectCancelledAudio = true;
+
+      vi.mocked(ffmpegMod.analyzeAudioVolume).mockImplementation(async () => {
+        audioStarted += 1;
+        await audioGate;
+        if (rejectCancelledAudio) {
+          throw new Error('ffmpeg exited with code null');
+        }
+        return {
+          streamOrder: 0,
+          meanVolumeDb: -16,
+          maxVolumeDb: -2,
+          recommendedGainDb: 0,
+          suggestion: 'loudnorm'
+        };
+      });
+
+      vi.mocked(imdbMod.searchMovies).mockImplementation(async () => {
+        searchMoviesStarted += 1;
+        await metadataGate;
+        return [{ title: 'Arrival', year: 2016, imdbId: asImdbId('tt2543164'), source: 'imdb' }];
+      });
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: movieOutDir,
+        OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: movieOutDir,
+        OUTPUT_TV_SHOWS_DIR: tvOutDir,
+        OUTPUT_ANIMATED_SERIES_DIR: tvOutDir
+      });
+
+      const runner = new JobRunner(cfg);
+      await runner.init();
+      const progressEvents: {
+        readonly audioAnalysisActive?: boolean;
+        readonly hasSecondary: boolean;
+      }[] = [];
+      runner.subscribe({
+        send: (event, data) => {
+          if (event === 'progress') {
+            const p = data as {
+              readonly audioAnalysisActive?: boolean;
+              readonly secondaryProgress?: unknown;
+            };
+            progressEvents.push({
+              audioAnalysisActive: p.audioAnalysisActive,
+              hasSecondary: Boolean(p.secondaryProgress)
+            });
+          }
+        }
+      });
+
+      runner.startScan(asClientId('c1:parallel'));
+      await vi.waitFor(() => {
+        expect(audioStarted).toBeGreaterThan(0);
+        expect(searchMoviesStarted).toBeGreaterThan(0);
+      });
+
+      const cancelRes = runner.cancelAudioAnalysis(asClientId('c1:parallel'));
+      expect(cancelRes.revision).toBeGreaterThan(0);
+      // Idempotent second call when audio is already cancelled
+      expect(runner.cancelAudioAnalysis(asClientId('c1:parallel')).revision).toBe(
+        cancelRes.revision
+      );
+      const etaSnap = await runner.getEtaSimulationSnapshot();
+      expect(
+        etaSnap.slots
+          .flatMap((s) => s.items.flatMap((i) => i.steps))
+          .filter((st) => st.workType === 'volumedetect')
+      ).toHaveLength(0);
+      releaseMetadata();
+      releaseAudio();
+
+      await vi.waitFor(() => {
+        expect(runner.getState().phase).toBe('READY');
+      });
+
+      const state = runner.getState();
+      expect(state.items).toHaveLength(2);
+      expect(progressEvents.some((e) => e.hasSecondary)).toBe(true);
+      expect(state.items.every((item) => item.selectedMetadata?.title === 'Arrival')).toBe(true);
+      expect(state.items.every((item) => item.probe.audioAnalysis === undefined)).toBe(true);
+      expect((state.logs ?? []).some((l) => l.message.includes('Audio analysis skipped for'))).toBe(
+        false
+      );
+      expect(
+        (state.logs ?? []).some((l) =>
+          l.message.includes('Audio analysis cancelled by c1:parallel.')
+        )
+      ).toBe(true);
+      expect(progressEvents.some((e) => e.audioAnalysisActive === true)).toBe(true);
+
+      // Next scan must retry audio analysis for items whose previous audio analysis was cancelled
+      rejectCancelledAudio = false;
+      let secondScanAudioCalls = 0;
+      vi.mocked(ffmpegMod.analyzeAudioVolume).mockImplementation(async () => {
+        secondScanAudioCalls += 1;
+        return {
+          streamOrder: 0,
+          meanVolumeDb: -20,
+          maxVolumeDb: -2,
+          recommendedGainDb: 4,
+          suggestion: 'loudnorm'
+        };
+      });
+
+      runner.startScan(asClientId('c1:parallel'));
+      await vi.waitFor(() => {
+        expect(runner.getState().phase).toBe('READY');
+      });
+
+      const secondState = runner.getState();
+      expect(secondScanAudioCalls).toBe(2);
+      expect(
+        secondState.items.every((item) => item.probe.audioAnalysis?.[0]?.meanVolumeDb === -20)
+      ).toBe(true);
+    } finally {
+      if (prevSearchMovies) {
+        vi.mocked(imdbMod.searchMovies).mockImplementation(prevSearchMovies);
+      }
+      if (prevAnalyzeAudio) {
+        vi.mocked(ffmpegMod.analyzeAudioVolume).mockImplementation(prevAnalyzeAudio);
+      }
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

@@ -140,8 +140,9 @@ describe('scanCacheDb (node:sqlite)', () => {
             suggestion: 'ok'
           };
         },
-        undefined,
-        () => cancelled
+        {
+          shouldCancel: () => cancelled
+        }
       );
       expect(firstRunAnalyzed.length).toBeGreaterThanOrEqual(1);
 
@@ -160,10 +161,10 @@ describe('scanCacheDb (node:sqlite)', () => {
             suggestion: 'ok'
           };
         },
-        undefined,
-        undefined,
-        (stats) => {
-          reportedStats = stats;
+        {
+          onStats: (stats) => {
+            reportedStats = stats;
+          }
         }
       );
 

@@ -61,7 +61,7 @@ function isMotionBypassed(): boolean {
   return reduced || hidden;
 }
 
-function clearTargetMotion(target: HTMLElement): void {
+export function clearTargetMotion(target: HTMLElement): void {
   gsap.killTweensOf(target);
   gsap.set(target, { clearProps: CLEAR_MOTION_PROPS });
 }
@@ -247,6 +247,21 @@ export function animatePanelEnter(el: Element, done: () => void): void {
       duration: PANEL_DURATION_IN_SEC,
       ease: 'power2.out',
       clearProps: 'transform,opacity,visibility,transformOrigin,willChange'
+    },
+    done
+  );
+}
+
+/** Vue `<Transition>` enter hook animating opacity only so Flip layout transforms never contend. */
+export function animateFadeEnter(el: Element, done: () => void): void {
+  runEnterTween(
+    el,
+    { opacity: 0 },
+    {
+      opacity: 1,
+      duration: PANEL_DURATION_IN_SEC,
+      ease: 'power2.out',
+      clearProps: 'opacity,visibility,willChange'
     },
     done
   );
