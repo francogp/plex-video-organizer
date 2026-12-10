@@ -510,6 +510,59 @@ describe('organizerStore', () => {
     );
     await store.refreshPreflightSafely();
     expect(store.hasUnresolvedConflicts).toBe(true);
+    expect(store.preflightConflicts).toHaveLength(1);
+
+    // When server state removes processed items, stale preflightConflicts must be pruned automatically
+    listeners.get('state')?.(
+      new MessageEvent('state', {
+        data: JSON.stringify(makeBaseState({ phase: 'IDLE', revision: 11, items: [] }))
+      })
+    );
+    expect(store.preflightConflicts).toEqual([]);
+    expect(store.hasUnresolvedConflicts).toBe(false);
+
+    // Restore conflict and test 'ignore' resolution
+    listeners.get('state')?.(
+      new MessageEvent('state', {
+        data: JSON.stringify(
+          makeBaseState({
+            phase: 'READY',
+            revision: 11,
+            items: [
+              {
+                id: asItemId('ep-1'),
+                sourcePath: '/in/ep1.mkv',
+                relativePath: 'ep1.mkv',
+                fileName: 'ep1.mkv',
+                mediaKind: 'tv',
+                category: 'tv-shows',
+                include: true,
+                metadataCandidates: [],
+                metadataDiagnostics: [],
+                externalSubtitles: [],
+                trackSelection: {
+                  audioTracks: [],
+                  subtitleTracks: [],
+                  subtitleMergeMode: 'keep-and-add',
+                  audioNormalization: { enabled: false, targetLufs: -16 },
+                  needsUserPrompt: false
+                },
+                probe: {
+                  formatName: 'matroska',
+                  durationSeconds: 100,
+                  sizeBytes: 100,
+                  bitrateBps: 100,
+                  videoStreams: [],
+                  audioStreams: [],
+                  subtitleStreams: []
+                }
+              }
+            ]
+          })
+        )
+      })
+    );
+    await store.refreshPreflightSafely();
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValueOnce(

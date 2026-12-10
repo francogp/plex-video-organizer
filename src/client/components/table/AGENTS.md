@@ -11,6 +11,7 @@ Frontend Maintainers.
 - Dynamic row heights use `FenwickHeightTree` (`O(log N)`) in `useTableVirtualizer.ts` and `ResizeObserver` measurements.
 - Column order and widths persist per `tableId` via `src/client/utils/storage.ts` (`vo_table_prefs_v1_<tableId>`).
 - Keep filtering/sorting logic pure in `tableQueryCore.ts` so `tableQuery.worker.ts` executes off the main thread.
+- Column header `<th>` elements in `VirtualDataTable.vue` using `:aria-sort` must declare `scope="col"` to satisfy ARIA 1.2 `columnheader` role validation.
 
 ## Key Files
 

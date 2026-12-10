@@ -1,15 +1,13 @@
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 
-import { runSlotWorkerPool } from '../../domain/concurrency.ts';
+import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
 import {
   asJobId,
   asTvdbId,
-  collectActiveTasks,
-  type ActiveParallelTask,
   type AudioLanguageCode,
   type EpisodeOrderMode,
   type ExternalSubtitleFile,
@@ -710,63 +708,54 @@ async function autoDownloadMissingSpanishSubtitles(
   }
 
   const result = [...items];
-  const workerCount = Math.min(SUBTITLE_DOWNLOAD_CONCURRENCY, missingIndices.length);
-  const slotTasks: Array<ActiveParallelTask | undefined> = Array.from(
-    { length: workerCount },
-    () => undefined
-  );
-  let completed = 0;
   const total = missingIndices.length;
 
-  const emitSubProgress = (): void => {
-    options.onProgress({
-      jobId: scanJobId,
-      activeTasks: collectActiveTasks(slotTasks),
-      totalItems: total,
-      completedItems: completed,
-      percent: Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)),
-      stage: 'scanning',
-      stageLabel: `Fetching Spanish subtitles (${String(completed)}/${String(total)})`
-    });
-  };
-
-  await runSlotWorkerPool(
-    missingIndices,
-    SUBTITLE_DOWNLOAD_CONCURRENCY,
-    async (idx, _poolIdx, slot) => {
+  await runTrackedSlotPool({
+    items: missingIndices,
+    concurrency: SUBTITLE_DOWNLOAD_CONCURRENCY,
+    describeTask: (idx) => {
       const item = result[idx]!;
-      slotTasks[slot] = { slot, fileName: item.fileName, itemId: item.id };
-      emitSubProgress();
-      try {
-        const candidates = await options.searchSubtitles(
-          item,
-          options.config,
-          undefined,
-          options.onLog
-        );
-        const best = candidates[0];
-        if (!best) {
-          result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
-        } else {
-          const downloaded = await options.downloadSubtitle(item, best, options.config);
-          result[idx] = attachDownloadedSubtitle(item, downloaded, best);
-          options.onLog(
-            'info',
-            `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
-          );
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        result[idx] = { ...item, subtitleStatus: { status: 'failed', message: msg } };
-        options.onLog('warn', `Subtitle auto-download skipped for ${item.fileName}: ${msg}`);
-      } finally {
-        slotTasks[slot] = undefined;
-        completed += 1;
-        emitSubProgress();
-      }
+      return { fileName: item.fileName, itemId: item.id };
     },
-    options.isCancelled
-  );
+    isCancelled: options.isCancelled,
+    runItem: async (idx): Promise<void> => {
+      const item = result[idx]!;
+      const candidates = await options.searchSubtitles(
+        item,
+        options.config,
+        undefined,
+        options.onLog
+      );
+      const best = candidates[0];
+      if (!best) {
+        result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
+        return;
+      }
+      const downloaded = await options.downloadSubtitle(item, best, options.config);
+      result[idx] = attachDownloadedSubtitle(item, downloaded, best);
+      options.onLog(
+        'info',
+        `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
+      );
+    },
+    onItemError: (idx, _poolIdx, err): void => {
+      const item = result[idx]!;
+      const msg = err instanceof Error ? err.message : String(err);
+      result[idx] = { ...item, subtitleStatus: { status: 'failed', message: msg } };
+      options.onLog('warn', `Subtitle auto-download skipped for ${item.fileName}: ${msg}`);
+    },
+    onSnapshot: (snap): void => {
+      options.onProgress({
+        jobId: scanJobId,
+        activeTasks: snap.activeTasks,
+        totalItems: total,
+        completedItems: snap.completed,
+        percent: Math.min(PERCENT_MAX, Math.round(snap.overallFraction * PERCENT_MAX)),
+        stage: 'scanning',
+        stageLabel: `Fetching Spanish subtitles (${String(snap.completed)}/${String(total)})`
+      });
+    }
+  });
   return result;
 }
 

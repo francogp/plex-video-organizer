@@ -295,4 +295,93 @@ describe('libraryVerifier domain', () => {
     });
     expect(entry).toBeNull();
   });
+
+  it('flags non-MKV files and companion subtitles in mixed TV seasons without touching MKVs', () => {
+    const entry = buildTvVerificationEntry({
+      category: 'tv-shows',
+      currentRootName: 'Series A (2020) {tvdb-123}',
+      resolvedTitle: 'Series A',
+      resolvedYear: 2020,
+      tvdbId: asTvdbId('123'),
+      episodeTitles: new Map([['1:1', 'Pilot']]),
+      seasonDirs: [
+        {
+          dirName: 'Season 01',
+          files: [
+            'Series A (2020) - s01e01 - Pilot.mkv',
+            'Series A (2020) - s01e01 - Pilot.es.srt',
+            'cap2.mp4',
+            'cap2.es.srt',
+            'random-clip.avi'
+          ]
+        }
+      ],
+      rootFiles: ['trailer.mov']
+    });
+
+    expect(entry).not.toBeNull();
+    expect(entry?.issues).toContain('NON_MKV_CONTAINER');
+    expect(entry?.steps).toEqual([
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Series A (2020) {tvdb-123}/trailer.mov',
+        toRelative: 'Series A (2020) {tvdb-123}/trailer.mov'
+      },
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.mp4',
+        toRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.mp4'
+      },
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.es.srt',
+        toRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.es.srt'
+      },
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Series A (2020) {tvdb-123}/Season 01/random-clip.avi',
+        toRelative: 'Series A (2020) {tvdb-123}/Season 01/random-clip.avi'
+      }
+    ]);
+  });
+
+  it('assigns subtitles to longest matching video stem and suppresses root-dir when all movies are non-MKV', () => {
+    const mixedMovie = buildMovieVerificationEntry({
+      category: 'movies',
+      currentRootName: 'Movie (2020) {imdb-tt0000001}',
+      resolvedTitle: 'Movie',
+      resolvedYear: 2020,
+      imdbId: asImdbId('tt0000001'),
+      files: [
+        'Movie (2020) {imdb-tt0000001}.mkv',
+        'Movie (2020) {imdb-tt0000001}.es.srt',
+        'Movie.mp4'
+      ]
+    });
+    expect(mixedMovie?.issues).toContain('NON_MKV_CONTAINER');
+    expect(mixedMovie?.steps).toEqual([
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Movie (2020) {imdb-tt0000001}/Movie.mp4',
+        toRelative: 'Movie (2020) {imdb-tt0000001}/Movie.mp4'
+      }
+    ]);
+
+    const onlyMp4Movie = buildMovieVerificationEntry({
+      category: 'movies',
+      currentRootName: 'Wrong Name',
+      resolvedTitle: 'Right Name',
+      resolvedYear: 2021,
+      imdbId: asImdbId('tt0000002'),
+      files: ['Right Name (2021) {imdb-tt0000002}.mp4']
+    });
+    expect(onlyMp4Movie?.issues).toContain('NON_MKV_CONTAINER');
+    expect(onlyMp4Movie?.steps).toEqual([
+      {
+        kind: 'move-to-input',
+        fromRelative: 'Wrong Name/Right Name (2021) {imdb-tt0000002}.mp4',
+        toRelative: 'Wrong Name/Right Name (2021) {imdb-tt0000002}.mp4'
+      }
+    ]);
+  });
 });

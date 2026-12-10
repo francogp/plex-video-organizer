@@ -356,13 +356,15 @@ export interface ActiveParallelTask {
   readonly fileName: string;
   readonly itemId?: ItemId;
   readonly percent?: number;
+  readonly stageLabel?: string;
 }
 
-/** Collects active worker slots in deterministic ascending slot order for multi-row progress UI. */
-export function collectActiveTasks(
-  slots: readonly (ActiveParallelTask | undefined)[]
-): readonly ActiveParallelTask[] {
-  return slots.filter((task): task is ActiveParallelTask => task !== undefined);
+export interface SlotProgressSnapshot {
+  readonly completed: number;
+  readonly total: number;
+  readonly overallFraction: number;
+  readonly activeFraction: number;
+  readonly activeTasks: readonly ActiveParallelTask[];
 }
 
 export interface ActiveJobProgress {
@@ -398,7 +400,12 @@ export function asVerifierEntryId(value: string): VerifierEntryId {
 
 export type VerifierIssueCode = (typeof VERIFIER_ISSUE_CODES)[number];
 
-export type VerifierRenameKind = 'file' | 'season-dir' | 'root-dir' | 'delete-dir';
+export type VerifierRenameKind =
+  | 'move-to-input'
+  | 'file'
+  | 'season-dir'
+  | 'root-dir'
+  | 'delete-dir';
 
 export interface VerifierRenameStep {
   readonly kind: VerifierRenameKind;
@@ -450,6 +457,7 @@ export interface VerifierState {
   readonly lastFixResult?: {
     readonly renamedFiles: number;
     readonly renamedDirs: number;
+    readonly movedToInput?: number;
     readonly errors: readonly string[];
   } | null;
 }

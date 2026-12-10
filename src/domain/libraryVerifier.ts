@@ -171,9 +171,85 @@ function isVideoFile(fileName: string): boolean {
   return VIDEO_EXTENSION_SET.has(ext);
 }
 
+/** Returns true if the filename uses the `.mkv` container extension (case-insensitive). */
+export function isMkvFile(fileName: string): boolean {
+  return path.extname(fileName).toLowerCase() === '.mkv';
+}
+
 function isSubtitleFile(fileName: string): boolean {
   const ext = path.extname(fileName).toLowerCase() as SubtitleExtension;
   return SUBTITLE_EXTENSION_SET.has(ext);
+}
+
+/**
+ * Assigns each sidecar subtitle in `allFiles` to the longest matching video stem
+ * (preferring `.mkv` on equal stem lengths so `.mkv` subtitles are never stolen by non-MKV files).
+ */
+function assignSubtitlesToVideoStems(allFiles: readonly string[]): Map<string, string> {
+  const videos = allFiles
+    .filter(isVideoFile)
+    .map((file) => ({
+      file,
+      stemLower: path.basename(file, path.extname(file)).toLowerCase(),
+      isMkv: isMkvFile(file)
+    }))
+    .sort((a, b) => {
+      const lenDiff = b.stemLower.length - a.stemLower.length;
+      if (lenDiff !== 0) {
+        return lenDiff;
+      }
+      if (a.isMkv !== b.isMkv) {
+        return a.isMkv ? -1 : 1;
+      }
+      return a.file.localeCompare(b.file);
+    });
+
+  const ownerBySubtitle = new Map<string, string>();
+  for (const file of allFiles) {
+    if (!isSubtitleFile(file)) {
+      continue;
+    }
+    const fileLower = file.toLowerCase();
+    const extLower = path.extname(file).toLowerCase();
+    const owner = videos.find(
+      (video) =>
+        fileLower === `${video.stemLower}${extLower}` || fileLower.startsWith(`${video.stemLower}.`)
+    );
+    if (owner) {
+      ownerBySubtitle.set(file, owner.file);
+    }
+  }
+  return ownerBySubtitle;
+}
+
+function collectNonMkvMoveSteps(params: {
+  dirRel: string;
+  videoFile: string;
+  allFiles: readonly string[];
+  ownerBySubtitle: ReadonlyMap<string, string>;
+  moveSteps: VerifierRenameStep[];
+  issues: Set<VerifierIssueCode>;
+}): void {
+  params.issues.add('NON_MKV_CONTAINER');
+  const videoRel = path.posix.join(params.dirRel, params.videoFile);
+  params.moveSteps.push({
+    kind: 'move-to-input',
+    fromRelative: videoRel,
+    toRelative: videoRel
+  });
+  for (const file of params.allFiles) {
+    if (!isSubtitleFile(file)) {
+      continue;
+    }
+    if (params.ownerBySubtitle.get(file) === params.videoFile) {
+      const subRel = path.posix.join(params.dirRel, file);
+      params.moveSteps.push({
+        kind: 'move-to-input',
+        fromRelative: subRel,
+        toRelative: subRel
+      });
+    }
+  }
 }
 
 function swapExtension(mkvPath: string, originalExt: string): string {
@@ -219,6 +295,7 @@ export interface TvVerifyInput {
   readonly edition?: string;
   readonly episodeTitles?: ReadonlyMap<string, string>;
   readonly seasonDirs: readonly SeasonDirFiles[];
+  readonly rootFiles?: readonly string[];
   readonly unresolvedMetadata?: boolean;
 }
 
@@ -273,7 +350,7 @@ function collectVideoAndCompanionSteps(params: {
   collectCompanionSubtitleSteps(params.dirRel, oldStem, newStem, params.allFiles, params.fileSteps);
 }
 
-/** Verifies a TV show folder and generates bottom-up rename steps (`file` -> `season-dir` -> `root-dir`). */
+/** Verifies a TV show folder and generates bottom-up rename steps (`move-to-input` -> `file` -> `season-dir` -> `root-dir`). */
 export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | null {
   const { issues, fileSteps, rootDirSteps } = createVerificationContext(
     input.currentRootName,
@@ -281,7 +358,10 @@ export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | 
     input.resolvedYear,
     Boolean(input.tvdbId || input.tmdbId)
   );
+  const moveSteps: VerifierRenameStep[] = [];
   const seasonDirSteps: VerifierRenameStep[] = [];
+  let rootHasMkv = false;
+  let rootHasNonMkv = false;
 
   const sampleRelative = formatTvRelativePath({
     showTitle: input.resolvedTitle,
@@ -294,14 +374,54 @@ export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | 
   const [expectedRootName] = sampleRelative.split(path.sep);
   const targetRootName = expectedRootName || input.currentRootName;
 
+  if (input.rootFiles && input.rootFiles.length > 0) {
+    const rootSubOwners = assignSubtitlesToVideoStems(input.rootFiles);
+    for (const file of input.rootFiles) {
+      if (!isVideoFile(file)) {
+        continue;
+      }
+      if (!isMkvFile(file)) {
+        rootHasNonMkv = true;
+        collectNonMkvMoveSteps({
+          dirRel: input.currentRootName,
+          videoFile: file,
+          allFiles: input.rootFiles,
+          ownerBySubtitle: rootSubOwners,
+          moveSteps,
+          issues
+        });
+      } else {
+        rootHasMkv = true;
+      }
+    }
+  }
+
   for (const season of input.seasonDirs) {
     const dirSeasonNum = parseSeasonDirName(season.dirName);
     const currentSeasonRel = path.posix.join(input.currentRootName, season.dirName);
+    const seasonSubOwners = assignSubtitlesToVideoStems(season.files);
+    let seasonHasMkv = false;
+    let seasonHasNonMkv = false;
 
     for (const file of season.files) {
       if (!isVideoFile(file)) {
         continue;
       }
+      if (!isMkvFile(file)) {
+        seasonHasNonMkv = true;
+        rootHasNonMkv = true;
+        collectNonMkvMoveSteps({
+          dirRel: currentSeasonRel,
+          videoFile: file,
+          allFiles: season.files,
+          ownerBySubtitle: seasonSubOwners,
+          moveSteps,
+          issues
+        });
+        continue;
+      }
+      seasonHasMkv = true;
+      rootHasMkv = true;
       const ext = path.extname(file);
       const oldStem = path.basename(file, ext);
       const ep = parseEpisodeFromFileName(oldStem, dirSeasonNum ?? undefined);
@@ -334,7 +454,8 @@ export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | 
       });
     }
 
-    if (dirSeasonNum !== null) {
+    const seasonAllNonMkv = seasonHasNonMkv && !seasonHasMkv;
+    if (dirSeasonNum !== null && !seasonAllNonMkv) {
       const expectedSeasonDir = `Season ${String(dirSeasonNum).padStart(2, '0')}`;
       if (season.dirName !== expectedSeasonDir) {
         issues.add('NON_STANDARD_SEASON_DIR');
@@ -347,7 +468,8 @@ export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | 
     }
   }
 
-  if (input.currentRootName !== targetRootName) {
+  const rootAllNonMkv = rootHasNonMkv && !rootHasMkv;
+  if (input.currentRootName !== targetRootName && !rootAllNonMkv) {
     rootDirSteps.push({
       kind: 'root-dir',
       fromRelative: input.currentRootName,
@@ -355,7 +477,7 @@ export function buildTvVerificationEntry(input: TvVerifyInput): VerifierEntry | 
     });
   }
 
-  const steps = [...fileSteps, ...seasonDirSteps, ...rootDirSteps];
+  const steps = [...moveSteps, ...fileSteps, ...seasonDirSteps, ...rootDirSteps];
   if (steps.length === 0 && !input.unresolvedMetadata) {
     return null;
   }
@@ -392,7 +514,7 @@ export interface MovieVerifyInput {
   readonly recalculateTags?: boolean;
 }
 
-/** Verifies a movie folder and generates bottom-up rename steps (`file` -> `root-dir`). */
+/** Verifies a movie folder and generates bottom-up rename steps (`move-to-input` -> `file` -> `root-dir`). */
 export function buildMovieVerificationEntry(input: MovieVerifyInput): VerifierEntry | null {
   const { parsed, issues, fileSteps, rootDirSteps } = createVerificationContext(
     input.currentRootName,
@@ -400,14 +522,20 @@ export function buildMovieVerificationEntry(input: MovieVerifyInput): VerifierEn
     input.resolvedYear,
     Boolean(input.imdbId || input.tmdbId)
   );
+  const moveSteps: VerifierRenameStep[] = [];
 
   const videoFiles = input.files.filter(isVideoFile);
+  const mkvFiles = videoFiles.filter(isMkvFile);
+  const hasMkv = mkvFiles.length > 0;
+  const hasNonMkv = videoFiles.some((file) => !isMkvFile(file));
+  const subtitleOwners = assignSubtitlesToVideoStems(input.files);
+
   const shouldRecalculate = Boolean(input.recalculateTags);
   const resolveTags = (sourceName: string): readonly string[] =>
     !shouldRecalculate && parsed.bracketTags.length > 0
       ? parsed.bracketTags
       : extractPlexTags(sourceName, input.probe);
-  const tags = resolveTags(videoFiles[0] ?? input.currentRootName);
+  const tags = resolveTags(mkvFiles[0] ?? videoFiles[0] ?? input.currentRootName);
 
   const rootFormatted = formatMovieRelativePath({
     title: input.resolvedTitle,
@@ -421,6 +549,17 @@ export function buildMovieVerificationEntry(input: MovieVerifyInput): VerifierEn
   const targetRootName = expectedRootName || input.currentRootName;
 
   for (const file of videoFiles) {
+    if (!isMkvFile(file)) {
+      collectNonMkvMoveSteps({
+        dirRel: input.currentRootName,
+        videoFile: file,
+        allFiles: input.files,
+        ownerBySubtitle: subtitleOwners,
+        moveSteps,
+        issues
+      });
+      continue;
+    }
     const ext = path.extname(file);
     const oldStem = path.basename(file, ext);
     const splitPart = extractSplitPart(oldStem);
@@ -444,7 +583,8 @@ export function buildMovieVerificationEntry(input: MovieVerifyInput): VerifierEn
     });
   }
 
-  if (input.currentRootName !== targetRootName) {
+  const allNonMkv = hasNonMkv && !hasMkv;
+  if (input.currentRootName !== targetRootName && !allNonMkv) {
     rootDirSteps.push({
       kind: 'root-dir',
       fromRelative: input.currentRootName,
@@ -452,7 +592,7 @@ export function buildMovieVerificationEntry(input: MovieVerifyInput): VerifierEn
     });
   }
 
-  const steps = [...fileSteps, ...rootDirSteps];
+  const steps = [...moveSteps, ...fileSteps, ...rootDirSteps];
   if (steps.length === 0 && !input.unresolvedMetadata) {
     return null;
   }

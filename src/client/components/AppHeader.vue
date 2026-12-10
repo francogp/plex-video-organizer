@@ -43,6 +43,7 @@ const props = defineProps<{
   verifierScanning: boolean;
   verifierFixing: boolean;
   selectedVerifierCount: number;
+  selectedVerifierHasMoveToInput?: boolean;
   recalculateVerifierTags: boolean;
   mountPaths: MountPaths | null;
   preferredLanguages: readonly MetadataLanguageCode[];
@@ -320,6 +321,9 @@ function onTabKeydown(evt: KeyboardEvent): void {
           <template v-else>
             <UiIcon name="wrench" />
             <span>Fix Selected (Rename)</span>
+            <span v-if="props.selectedVerifierHasMoveToInput" class="vo-badge vo-badge--compact">
+              move -> INPUT
+            </span>
             <span class="vo-badge vo-badge--compact">{{ props.selectedVerifierCount }}</span>
           </template>
         </button>

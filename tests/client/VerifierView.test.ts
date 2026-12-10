@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { mount } from '@vue/test-utils';
 import { describe, expect, it } from 'vite-plus/test';
+import { nextTick } from 'vue';
 
 import VerifierView from '../../src/client/components/VerifierView.vue';
 import {
@@ -447,5 +448,79 @@ describe('VerifierView', () => {
       expect((busyRowCheckbox.element as HTMLInputElement).disabled).toBe(true);
       expect((busyConflictBtn!.element as HTMLButtonElement).disabled).toBe(true);
     }
+  });
+
+  it('renders Non-MKV video badge, move -> INPUT plan group, Non-MKV only filter, and movedToInput summary', async () => {
+    const nonMkvEntry: VerifierEntry = {
+      id: asVerifierEntryId('tv-shows:Series A (2020) {tvdb-123}'),
+      category: 'tv-shows',
+      mediaKind: 'tv',
+      currentRootName: 'Series A (2020) {tvdb-123}',
+      expectedRootName: 'Series A (2020) {tvdb-123}',
+      issues: ['NON_MKV_CONTAINER'],
+      steps: [
+        {
+          kind: 'move-to-input',
+          fromRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.mp4',
+          toRelative: 'Series A (2020) {tvdb-123}/Season 01/cap2.mp4'
+        }
+      ],
+      resolvedTitle: 'Series A',
+      resolvedYear: 2020
+    };
+    const mkvOnlyEntry: VerifierEntry = {
+      id: asVerifierEntryId('movies:Heat (1995)'),
+      category: 'movies',
+      mediaKind: 'movie',
+      currentRootName: 'Heat (1995)',
+      expectedRootName: 'Heat (1995) {imdb-tt0113277}',
+      issues: ['MISSING_PROVIDER_ID'],
+      steps: [
+        {
+          kind: 'root-dir',
+          fromRelative: 'Heat (1995)',
+          toRelative: 'Heat (1995) {imdb-tt0113277}'
+        }
+      ]
+    };
+
+    const state: VerifierState = {
+      scanning: false,
+      fixing: false,
+      progress: null,
+      summary: {
+        librariesScanned: 4,
+        totalRootsAnalyzed: 2,
+        totalSeasonDirsAnalyzed: 1,
+        totalFilesAnalyzed: 3,
+        compliantRoots: 0,
+        issueCount: 2,
+        scannedAt: '2026-12-10T00:00:00.000Z'
+      },
+      entries: [nonMkvEntry, mkvOnlyEntry],
+      lastFixResult: {
+        renamedFiles: 0,
+        renamedDirs: 0,
+        movedToInput: 2,
+        errors: []
+      }
+    };
+
+    const wrapper = mount(VerifierView, {
+      props: { state, disabled: false }
+    });
+    await nextTick();
+
+    expect(wrapper.text()).toContain('Non-MKV video');
+    expect(wrapper.text()).toContain('move -> INPUT');
+    expect(wrapper.text()).toContain('Fixed · 2 moved to INPUT');
+
+    const nonMkvBtn = wrapper.findAll('button').find((btn) => btn.text().includes('Non-MKV only'));
+    expect(nonMkvBtn).toBeDefined();
+    await nonMkvBtn!.trigger('click');
+    await nextTick();
+
+    expect(wrapper.text()).toContain('Series A (2020) {tvdb-123}');
+    expect(wrapper.text()).not.toContain('Heat (1995)');
   });
 });

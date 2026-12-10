@@ -234,6 +234,7 @@ defineExpose({
             <th
               v-for="col in orderedColumns"
               :key="col.id"
+              scope="col"
               :draggable="col.reorderable !== false"
               :aria-sort="getAriaSort?.(col.id)"
               :style="

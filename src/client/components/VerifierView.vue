@@ -80,6 +80,7 @@ const ISSUE_LABELS: ReadonlyMap<VerifierIssueCode, string> = new Map([
   ['DESTINATION_COLLISION', 'Destination exists'],
   ['MISSING_YEAR', 'Missing (YYYY)'],
   ['MISSING_PROVIDER_ID', 'Missing {tvdb/imdb/tmdb}'],
+  ['NON_MKV_CONTAINER', 'Non-MKV video'],
   ['NON_STANDARD_SEASON_DIR', 'Non-standard Season dir'],
   ['NON_STANDARD_FILENAME', 'Non-standard filename'],
   ['SUBTITLE_STEM_MISMATCH', 'Subtitle stem mismatch'],
@@ -88,6 +89,7 @@ const ISSUE_LABELS: ReadonlyMap<VerifierIssueCode, string> = new Map([
 
 const selectedIds = ref<Set<VerifierEntryId>>(new Set());
 const filterCategory = ref<OutputCategory | 'all'>('all');
+const filterNonMkvOnly = ref(false);
 const searchQuery = ref('');
 const vTableRef = ref<InstanceType<typeof VirtualDataTable> | null>(null);
 const controlsDisabled = computed<boolean>(
@@ -149,8 +151,17 @@ watch([searchQuery, filterCategory], (): void => {
   });
 });
 
+const visibleFilteredIndices = computed<readonly number[]>(() => {
+  if (!filterNonMkvOnly.value) {
+    return filteredIndices.value;
+  }
+  return filteredIndices.value.filter((idx) =>
+    props.state.entries[idx]?.issues.includes('NON_MKV_CONTAINER')
+  );
+});
+
 const selectableFilteredIndices = computed<readonly number[]>(() =>
-  filteredIndices.value.filter((idx) => props.state.entries[idx] !== undefined)
+  visibleFilteredIndices.value.filter((idx) => props.state.entries[idx] !== undefined)
 );
 
 const allVisibleSelected = computed<boolean>(() =>
@@ -223,8 +234,9 @@ function categoryLabel(category: OutputCategory): string {
     <VerifierStatusToolbar
       v-model:search-query="searchQuery"
       v-model:filter-category="filterCategory"
+      v-model:filter-non-mkv-only="filterNonMkvOnly"
       :state="props.state"
-      :shown-count="filteredIndices.length"
+      :shown-count="visibleFilteredIndices.length"
       :total-count="props.state.entries.length"
       @dismiss-error="emit('dismiss-error')"
       @reset-columns="vTableRef?.resetColumns()"
@@ -254,7 +266,7 @@ function categoryLabel(category: OutputCategory): string {
         table-id="verifier"
         :columns="VERIFIER_COLUMNS"
         :rows="props.state.entries"
-        :indices="filteredIndices"
+        :indices="visibleFilteredIndices"
         :get-row-key="getEntryKey"
         :get-row-class="getVerifierRowClass"
         :estimated-row-height="112"
@@ -265,7 +277,7 @@ function categoryLabel(category: OutputCategory): string {
             id="verifier-select-all"
             type="checkbox"
             :checked="allVisibleSelected"
-            :disabled="controlsDisabled || filteredIndices.length === 0"
+            :disabled="controlsDisabled || visibleFilteredIndices.length === 0"
             aria-label="Select all visible issues"
             @change="toggleAllVisible()"
           />

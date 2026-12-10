@@ -3,7 +3,7 @@ import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { runSlotWorkerPool } from '../../domain/concurrency.ts';
+import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import {
   AUDIO_SCAN_CONCURRENCY,
   DISK_IMAGE_EXTENSION_SET,
@@ -12,7 +12,6 @@ import {
   LANGUAGE_CODE_MAP,
   ORGANIZING_TEMP_MARKER,
   ORGANIZING_TEMP_SUFFIX,
-  PERCENT_MAX,
   PLEX_EXTRA_FOLDER_SET,
   PLEX_INLINE_EXTRA_SUFFIXES,
   PLEX_SAMPLE_MAX_BYTES,
@@ -33,7 +32,6 @@ import {
   type AudioLanguageCode,
   asTmdbId,
   asTvdbId,
-  collectActiveTasks,
   type ActiveParallelTask,
   type AudioTrackAnalysis,
   type EpisodeInfo,
@@ -1139,118 +1137,59 @@ export async function enrichItemsWithAudioAnalysis(
   const db = await openScanCacheDb(configDir);
   const results = [...items];
   const completedIndices = new Set<number>();
-  const cachedIndices = new Set<number>();
-  const itemBytes = items.map((item) => Math.max(1, item.probe.sizeBytes));
-  const totalBytes = itemBytes.reduce((sum, bytes) => sum + bytes, 0);
-  const itemFractions = items.map(() => 0);
-  let completed = 0;
   let cacheHits = 0;
   let analyzed = 0;
 
-  function computeOverallFraction(): number {
-    if (totalBytes <= 0) {
-      return items.length > 0 ? completed / items.length : 1;
-    }
-    let doneBytes = 0;
-    for (let i = 0; i < itemBytes.length; i++) {
-      doneBytes += (itemBytes[i] ?? 0) * (itemFractions[i] ?? 0);
-    }
-    return Math.max(0, Math.min(1, doneBytes / totalBytes));
-  }
-
-  function computeActiveFraction(): number {
-    let activeTotal = 0;
-    let activeDone = 0;
-    for (let i = 0; i < itemBytes.length; i++) {
-      if (cachedIndices.has(i)) {
-        continue;
-      }
-      const bytes = itemBytes[i] ?? 0;
-      activeTotal += bytes;
-      activeDone += bytes * (itemFractions[i] ?? 0);
-    }
-    if (activeTotal <= 0) {
-      return 1;
-    }
-    return Math.max(0, Math.min(1, activeDone / activeTotal));
-  }
-
   const workerCount = Math.min(AUDIO_SCAN_CONCURRENCY, items.length);
-  const activeBySlot = Array.from<ActiveParallelTask | undefined>({ length: workerCount });
   if (etaPredictor) {
     etaPredictor.initStageInventory('volumedetect', buildVolumedetectInventory(items), workerCount);
     etaPredictor.setActiveStage('volumedetect');
   }
 
   try {
-    await runSlotWorkerPool(
+    await runTrackedSlotPool({
       items,
-      workerCount,
-      async (item, currentIdx, slot) => {
-        activeBySlot[slot] = {
-          slot,
-          itemId: item.id,
-          fileName: item.fileName,
-          percent: 0
-        };
-        onProgress?.(
-          completed,
-          items.length,
-          collectActiveTasks(activeBySlot),
-          computeOverallFraction(),
-          computeActiveFraction()
-        );
+      concurrency: AUDIO_SCAN_CONCURRENCY,
+      describeTask: (item) => ({ itemId: item.id, fileName: item.fileName, percent: 0 }),
+      getItemWeight: (item) => Math.max(1, item.probe.sizeBytes),
+      isCancelled: shouldCancel,
+      runItem: async (item, ctx): Promise<void> => {
         const outcome = await analyzeItemAudio(
           item,
           db,
           analyzeAudio,
           (fraction) => {
             if (!shouldCancel?.() && !shouldSkipItem?.(item.id)) {
-              itemFractions[currentIdx] = fraction;
-              activeBySlot[slot] = {
-                slot,
-                itemId: item.id,
-                fileName: item.fileName,
-                percent: Math.min(PERCENT_MAX, Math.round(fraction * PERCENT_MAX))
-              };
-              onProgress?.(
-                completed,
-                items.length,
-                collectActiveTasks(activeBySlot),
-                computeOverallFraction(),
-                computeActiveFraction()
-              );
+              ctx.reportFraction(fraction);
             }
           },
           shouldSkipItem,
           etaPredictor
         );
-        activeBySlot[slot] = undefined;
         if (shouldCancel?.()) {
           return;
         }
-        results[currentIdx] = outcome.item;
-        completedIndices.add(currentIdx);
-        itemFractions[currentIdx] = 1;
+        results[ctx.index] = outcome.item;
+        completedIndices.add(ctx.index);
         if (outcome.cacheHit || outcome.skipped) {
-          cachedIndices.add(currentIdx);
+          ctx.markExcludedFromActive();
         }
         if (outcome.cacheHit) {
           cacheHits += 1;
         } else if (!outcome.skipped) {
           analyzed += 1;
         }
-        completed += 1;
-        onProgress?.(
-          completed,
-          items.length,
-          collectActiveTasks(activeBySlot),
-          computeOverallFraction(),
-          computeActiveFraction()
-        );
       },
-      shouldCancel
-    );
+      onSnapshot: (snap): void => {
+        onProgress?.(
+          snap.completed,
+          snap.total,
+          snap.activeTasks,
+          snap.overallFraction,
+          snap.activeFraction
+        );
+      }
+    });
 
     if (!shouldCancel?.()) {
       const pruned = db.pruneExpired();

@@ -1,8 +1,9 @@
 import type { Dirent } from 'node:fs';
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { runSlotWorkerPool } from '../../domain/concurrency.ts';
+import { createWeightedSubStep, runTrackedSlotPool } from '../../domain/concurrency.ts';
 import {
   CASE_TMP_SUFFIX,
   DEFAULT_PREFERRED_LANGUAGES,
@@ -14,14 +15,13 @@ import {
 import {
   buildMovieVerificationEntry,
   buildTvVerificationEntry,
+  isMkvFile,
   parseLibraryRootName,
   type SeasonDirFiles
 } from '../../domain/libraryVerifier.ts';
 import { resolveContainedOutputPath } from '../../domain/plexFormatter.ts';
 import {
   asVerifierEntryId,
-  collectActiveTasks,
-  type ActiveParallelTask,
   type ConflictComparison,
   type ConflictDecision,
   type EtaWorkType,
@@ -39,6 +39,7 @@ import {
 } from '../../domain/types.ts';
 import { buildMountPathsMap, type AppConfig } from '../config.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
+import { moveTempOutputFile } from './fileMover.ts';
 import { buildExistingFileConflictComparison } from './libraryCollision.ts';
 import { probeMedia } from './media/ffmpegRunner.ts';
 import { lookupMovieByImdbId, searchMovies } from './metadata/imdbClient.ts';
@@ -56,13 +57,19 @@ function isTvCategory(category: OutputCategory): boolean {
 }
 
 function stepOrder(kind: VerifierRenameKind): number {
-  if (kind === 'file') {
+  if (kind === 'move-to-input') {
     return 0;
   }
-  if (kind === 'season-dir') {
+  if (kind === 'file') {
     return 1;
   }
-  return 2;
+  if (kind === 'season-dir') {
+    return 2;
+  }
+  if (kind === 'root-dir') {
+    return 3;
+  }
+  return 4;
 }
 
 export type VerifierLogCallback = (level: 'info' | 'warn' | 'error', message: string) => void;
@@ -92,6 +99,7 @@ export interface VerifierFixResult {
   readonly renamedSteps: number;
   readonly renamedFiles: number;
   readonly renamedDirs: number;
+  readonly movedToInput: number;
   readonly failures: readonly VerifierFixFailure[];
 }
 
@@ -337,18 +345,6 @@ async function resolveMovieMetadata(
   };
 }
 
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, slot: number) => Promise<R>
-): Promise<readonly R[]> {
-  const results: R[] = [];
-  await runSlotWorkerPool(items, limit, async (item, idx, slot) => {
-    results[idx] = await worker(item, slot);
-  });
-  return results;
-}
-
 function computePercent(completed: number, total: number): number {
   if (total <= 0) {
     return 0;
@@ -443,9 +439,10 @@ async function inspectTvRootCompliance(
     .filter((d): boolean => d.isDirectory() && !isHiddenOrTempEntryName(d.name))
     .map((d) => d.name)
     .toSorted((a, b) => a.localeCompare(b));
-  let fileCount = childDirents.filter(
-    (d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name)
-  ).length;
+  const rootFiles = childDirents
+    .filter((d): boolean => d.isFile() && !isHiddenOrTempEntryName(d.name))
+    .map((d) => d.name);
+  let fileCount = rootFiles.length;
 
   const seasonDirs: SeasonDirFiles[] = [];
   for (const seasonName of seasonSubdirs) {
@@ -475,6 +472,7 @@ async function inspectTvRootCompliance(
     edition: meta.edition,
     episodeTitles: meta.episodeTitles,
     seasonDirs,
+    rootFiles,
     unresolvedMetadata: meta.unresolvedMetadata
   });
   return { entry, seasonFolderCount: seasonSubdirs.length, fileCount };
@@ -491,11 +489,13 @@ async function inspectMovieRootCompliance(
   const meta = await resolveMovieMetadata(ctx.rootName, ctx.config, ctx.deps, ctx.lookupOptions);
   let probe: MediaProbeSummary | undefined;
   if (ctx.recalculateTags) {
-    const firstVideo = files.find((f) => isVideoExtension(path.extname(f).toLowerCase()));
-    if (firstVideo) {
-      const videoPath = path.join(rootPath, firstVideo);
+    const firstMkv = files.find(
+      (f) => isVideoExtension(path.extname(f).toLowerCase()) && isMkvFile(f)
+    );
+    if (firstMkv) {
+      const videoPath = path.join(rootPath, firstMkv);
       try {
-        const relativePath = `${ctx.category}/${ctx.rootName}/${firstVideo}`;
+        const relativePath = `${ctx.category}/${ctx.rootName}/${firstMkv}`;
         probe = await probeVideoWithCache(
           ctx.probeDb,
           videoPath,
@@ -505,7 +505,7 @@ async function inspectMovieRootCompliance(
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        ctx.onLog?.('warn', `FFprobe failed for ${ctx.rootName}/${firstVideo}: ${msg}`);
+        ctx.onLog?.('warn', `FFprobe failed for ${ctx.rootName}/${firstMkv}: ${msg}`);
       }
     }
   }
@@ -622,34 +622,13 @@ export async function scanLibrariesForCompliance(
     for (const { category, libraryRoot, rootDirs } of discovered) {
       onLog?.('info', `Scanning ${category}: ${String(rootDirs.length)} folder(s)`);
 
-      const slotCount = Math.min(VERIFIER_CONCURRENCY, Math.max(1, rootDirs.length));
-      const activeBySlot = Array.from<ActiveParallelTask | undefined>({ length: slotCount });
-      const emitFolderProgress = (): void => {
-        if (totalRootFolders <= 0) {
-          return;
-        }
-        const etaEstimate = etaPredictor?.getEstimate();
-        onProgress?.({
-          completed: completedUnits,
-          total: totalUnits,
-          percent: computePercent(completedUnits, totalUnits),
-          stageLabel: category,
-          activeTasks: collectActiveTasks(activeBySlot),
-          etaSeconds: etaPredictor
-            ? etaEstimate?.etaSeconds
-            : computeEtaSeconds(startedAtMs, completedUnits, totalUnits),
-          etaState: etaEstimate?.etaState
-        });
-      };
-
-      const categoryEntries = await mapWithConcurrency(
-        rootDirs,
-        VERIFIER_CONCURRENCY,
-        async (rootName, slot): Promise<VerifierEntry | null> => {
+      const categoryResults = await runTrackedSlotPool({
+        items: rootDirs,
+        concurrency: VERIFIER_CONCURRENCY,
+        describeTask: (rootName): { readonly fileName: string } => ({ fileName: rootName }),
+        runItem: async (rootName): Promise<VerifierEntry | null> => {
           const taskId = `${verifierWorkType}:${category}:${rootName}`;
           etaPredictor?.startTask(taskId, verifierWorkType, 'default', 1);
-          activeBySlot[slot] = { slot, fileName: rootName };
-          emitFolderProgress();
 
           const inspected = await inspectSingleLibraryRoot({
             category,
@@ -666,12 +645,29 @@ export async function scanLibrariesForCompliance(
           totalFiles += inspected.fileCount;
 
           etaPredictor?.completeTask(taskId);
-          activeBySlot[slot] = undefined;
-          completedUnits += 1;
-          emitFolderProgress();
           return inspected.entry;
+        },
+        onSnapshot: (snap): void => {
+          if (totalRootFolders <= 0) {
+            return;
+          }
+          const globalCompleted = completedUnits + snap.completed;
+          const etaEstimate = etaPredictor?.getEstimate();
+          onProgress?.({
+            completed: globalCompleted,
+            total: totalUnits,
+            percent: computePercent(globalCompleted, totalUnits),
+            stageLabel: category,
+            activeTasks: snap.activeTasks,
+            etaSeconds: etaPredictor
+              ? etaEstimate?.etaSeconds
+              : computeEtaSeconds(startedAtMs, globalCompleted, totalUnits),
+            etaState: etaEstimate?.etaState
+          });
         }
-      );
+      });
+      completedUnits += rootDirs.length;
+      const categoryEntries = categoryResults.map((entry) => entry ?? null);
 
       if (totalRootFolders === 0) {
         completedUnits += 1;
@@ -833,7 +829,8 @@ async function annotateSingleEntryCollision(
 ): Promise<VerifierEntry> {
   if (
     entry.issues.includes('EMPTY_DIRECTORY') ||
-    entry.currentRootName === entry.expectedRootName
+    entry.currentRootName === entry.expectedRootName ||
+    !entry.steps.some((step) => step.kind === 'root-dir')
   ) {
     return entry;
   }
@@ -1089,12 +1086,100 @@ async function assertRootDestinationAvailable(
   }
 }
 
+async function assertWritableAncestor(targetDir: string): Promise<void> {
+  let current = path.resolve(targetDir);
+  while (!(await pathExists(current))) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  await fs.access(current, fsConstants.W_OK);
+}
+
+async function prevalidateMoveToInputSteps(
+  libraryRoot: string,
+  inputDir: string,
+  steps: readonly VerifierRenameStep[]
+): Promise<void> {
+  const moveSteps = steps.filter((step) => step.kind === 'move-to-input');
+  if (moveSteps.length === 0) {
+    return;
+  }
+  await assertWritableAncestor(inputDir);
+  for (const step of moveSteps) {
+    resolveContainedOutputPath(libraryRoot, step.fromRelative);
+    const toInInputAbs = resolveContainedOutputPath(inputDir, step.toRelative);
+    if (await pathExists(toInInputAbs)) {
+      throw new Error(`Input destination already exists: ${step.toRelative}`);
+    }
+    await assertWritableAncestor(path.dirname(toInInputAbs));
+  }
+}
+
+async function moveStepToInput(
+  libraryRoot: string,
+  inputDir: string,
+  step: VerifierRenameStep,
+  onLog?: VerifierLogCallback,
+  onFileProgress?: (percent: number) => void
+): Promise<boolean> {
+  const fromAbs = resolveContainedOutputPath(libraryRoot, step.fromRelative);
+  if (!(await pathExists(fromAbs))) {
+    return false;
+  }
+  const toInInputAbs = resolveContainedOutputPath(inputDir, step.toRelative);
+  await moveTempOutputFile(fromAbs, toInInputAbs, false, onFileProgress);
+  onLog?.('info', `Moved non-MKV to INPUT: ${step.fromRelative} -> ${step.toRelative}`);
+  return true;
+}
+
+async function pruneEmptyAncestors(
+  libraryRoot: string,
+  movedFromRelatives: readonly string[],
+  onLog?: VerifierLogCallback
+): Promise<void> {
+  const candidateDirs = new Set<string>();
+  for (const rel of movedFromRelatives) {
+    let dirRel = path.posix.dirname(rel);
+    while (dirRel && dirRel !== '.') {
+      candidateDirs.add(dirRel);
+      dirRel = path.posix.dirname(dirRel);
+    }
+  }
+  const sortedDeepestFirst = [...candidateDirs].toSorted(
+    (a, b) => b.split('/').length - a.split('/').length
+  );
+  for (const dirRel of sortedDeepestFirst) {
+    const dirAbs = resolveContainedOutputPath(libraryRoot, dirRel);
+    if ((await pathExists(dirAbs)) && (await isDirectoryEmptyRecursive(dirAbs))) {
+      await removeDirectoryRobust(dirAbs);
+      onLog?.('info', `Removed empty output directory: ${dirRel}`);
+    }
+  }
+}
+
+interface EntryStepProgressInfo {
+  readonly fileName: string;
+  readonly stageLabel: string;
+  readonly percent?: number;
+  readonly fractionComplete: number;
+}
+
 async function applyEntrySteps(
   libraryRoot: string,
+  inputDir: string,
   entry: VerifierEntry,
   onLog?: VerifierLogCallback,
-  overwriteDestination = false
-): Promise<{ readonly renamedFiles: number; readonly renamedDirs: number }> {
+  overwriteDestination = false,
+  onStepProgress?: (info: EntryStepProgressInfo) => void
+): Promise<{
+  readonly renamedFiles: number;
+  readonly renamedDirs: number;
+  readonly movedToInput: number;
+}> {
+  await prevalidateMoveToInputSteps(libraryRoot, inputDir, entry.steps);
   if (overwriteDestination) {
     const collision = await findRootDirCollision(libraryRoot, entry);
     if (collision) {
@@ -1108,7 +1193,55 @@ async function applyEntrySteps(
   await assertRootDestinationAvailable(libraryRoot, entry);
   let renamedFiles = 0;
   let renamedDirs = 0;
-  for (const step of sortStepsBottomUp(entry.steps)) {
+  let movedToInput = 0;
+  const movedFromRelatives: string[] = [];
+  const sortedSteps = sortStepsBottomUp(entry.steps);
+  const totalSteps = Math.max(1, sortedSteps.length);
+  let stepIndex = 0;
+  for (const step of sortedSteps) {
+    if (step.kind !== 'move-to-input') {
+      continue;
+    }
+    const currentStepIdx = stepIndex;
+    stepIndex += 1;
+    const baseName = path.posix.basename(step.fromRelative);
+    let currentFilePercent = 0;
+    const reportMoveSubStep = createWeightedSubStep(
+      currentStepIdx / totalSteps,
+      (currentStepIdx + 1) / totalSteps,
+      (fraction) => {
+        onStepProgress?.({
+          fileName: baseName,
+          stageLabel: 'Moving to INPUT',
+          percent: currentFilePercent,
+          fractionComplete: fraction
+        });
+      }
+    );
+    onStepProgress?.({
+      fileName: baseName,
+      stageLabel: 'Moving to INPUT',
+      percent: 0,
+      fractionComplete: currentStepIdx / totalSteps
+    });
+    const didMove = await moveStepToInput(libraryRoot, inputDir, step, onLog, (filePercent) => {
+      currentFilePercent = filePercent;
+      reportMoveSubStep(filePercent);
+    });
+    if (didMove) {
+      movedToInput += 1;
+      movedFromRelatives.push(step.fromRelative);
+    }
+  }
+  if (movedFromRelatives.length > 0) {
+    await pruneEmptyAncestors(libraryRoot, movedFromRelatives, onLog);
+  }
+  for (const step of sortedSteps) {
+    if (step.kind === 'move-to-input') {
+      continue;
+    }
+    const currentStepIdx = stepIndex;
+    stepIndex += 1;
     const didRename = await renameSingleStep(libraryRoot, step, onLog);
     if (!didRename) {
       continue;
@@ -1118,8 +1251,13 @@ async function applyEntrySteps(
     } else {
       renamedDirs += 1;
     }
+    onStepProgress?.({
+      fileName: path.posix.basename(step.fromRelative),
+      stageLabel: entry.category,
+      fractionComplete: (currentStepIdx + 1) / totalSteps
+    });
   }
-  return { renamedFiles, renamedDirs };
+  return { renamedFiles, renamedDirs, movedToInput };
 }
 
 function emitVerifierFixProgress(
@@ -1127,15 +1265,30 @@ function emitVerifierFixProgress(
   completed: number,
   total: number,
   entry: VerifierEntry,
-  startedAtMs: number
+  startedAtMs: number,
+  stepInfo?: EntryStepProgressInfo
 ): void {
+  const effectiveCompleted =
+    stepInfo && completed < total
+      ? completed + Math.min(0.99, stepInfo.fractionComplete)
+      : completed;
   onProgress?.({
     completed,
     total,
-    percent: computePercent(completed, total),
-    stageLabel: entry.category,
-    activeTasks: completed < total ? [{ slot: 0, fileName: entry.currentRootName }] : [],
-    etaSeconds: computeEtaSeconds(startedAtMs, completed, total)
+    percent: computePercent(effectiveCompleted, total),
+    stageLabel: stepInfo?.stageLabel ?? entry.category,
+    activeTasks:
+      completed < total
+        ? [
+            {
+              slot: 0,
+              fileName: stepInfo?.fileName ?? entry.currentRootName,
+              ...(stepInfo?.percent !== undefined ? { percent: stepInfo.percent } : {}),
+              ...(stepInfo ? { stageLabel: stepInfo.stageLabel } : {})
+            }
+          ]
+        : [],
+    etaSeconds: computeEtaSeconds(startedAtMs, effectiveCompleted, total)
   });
 }
 
@@ -1152,6 +1305,7 @@ export async function applyVerifierRenames(
   let renamedSteps = 0;
   let renamedFiles = 0;
   let renamedDirs = 0;
+  let movedToInput = 0;
   const failures: VerifierFixFailure[] = [];
   const total = entries.length;
   const startedAtMs = performance.now();
@@ -1178,13 +1332,18 @@ export async function applyVerifierRenames(
     try {
       const counts = await applyEntrySteps(
         libraryRoot,
+        config.inputDir,
         entry,
         onLog,
-        hasCollision && decision === 'overwrite'
+        hasCollision && decision === 'overwrite',
+        (stepInfo) => {
+          emitVerifierFixProgress(onProgress, index, total, entry, startedAtMs, stepInfo);
+        }
       );
       renamedFiles += counts.renamedFiles;
       renamedDirs += counts.renamedDirs;
       renamedSteps += counts.renamedFiles + counts.renamedDirs;
+      movedToInput += counts.movedToInput;
       fixedEntries += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1198,5 +1357,5 @@ export async function applyVerifierRenames(
     emitVerifierFixProgress(onProgress, index + 1, total, entry, startedAtMs);
   }
 
-  return { fixedEntries, renamedSteps, renamedFiles, renamedDirs, failures };
+  return { fixedEntries, renamedSteps, renamedFiles, renamedDirs, movedToInput, failures };
 }

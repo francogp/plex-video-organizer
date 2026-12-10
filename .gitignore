@@ -14,3 +14,7 @@ test-results/
 dist/
 dev-dist/
 .env
+
+# Auditor tool caches (Added by @francogp/auditor)
+.claude/skills/
+.agents/skills/.gitignore

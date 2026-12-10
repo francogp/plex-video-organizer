@@ -124,6 +124,16 @@ const tablesDisabled = computed<boolean>(
     props.store.verifierState.fixing
 );
 
+const selectedVerifierHasMoveToInput = computed<boolean>(() => {
+  const selected = new Set(wf.selectedVerifierIds.value);
+  if (selected.size === 0) {
+    return false;
+  }
+  return props.store.verifierState.entries.some(
+    (entry) => selected.has(entry.id) && entry.steps.some((step) => step.kind === 'move-to-input')
+  );
+});
+
 const activeJobSummaryText = computed<string>(() => {
   const job = props.store.activeJob;
   const label = formatPhaseLabel(props.store.phase);
@@ -158,6 +168,7 @@ const activeJobSummaryText = computed<string>(() => {
     :verifier-scanning="store.verifierState.scanning"
     :verifier-fixing="store.verifierState.fixing"
     :selected-verifier-count="wf.selectedVerifierIds.value.length"
+    :selected-verifier-has-move-to-input="selectedVerifierHasMoveToInput"
     :mount-paths="store.mountPaths"
     :preferred-languages="store.preferredLanguages"
     :audio-preferred-languages="store.audioPreferredLanguages"

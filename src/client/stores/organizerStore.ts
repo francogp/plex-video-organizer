@@ -172,6 +172,22 @@ export const useOrganizerStore = defineStore('organizer', () => {
     mountPaths.value = state.mountPaths;
     items.value = [...state.items];
     activeJob.value = state.activeJob;
+    if (state.phase === 'SCANNING') {
+      preflightConflicts.value = [];
+      preflightDiskSpace.value = [];
+    } else if (preflightConflicts.value.length > 0 || preflightDiskSpace.value.length > 0) {
+      const activeIncludedIds = new Set(
+        state.items.filter((item) => item.include).map((item) => item.id)
+      );
+      if (activeIncludedIds.size === 0) {
+        preflightConflicts.value = [];
+        preflightDiskSpace.value = [];
+      } else {
+        preflightConflicts.value = preflightConflicts.value.filter((conflict) =>
+          activeIncludedIds.has(conflict.itemId)
+        );
+      }
+    }
     if (Array.isArray(state.logs) && !logsMatch(logs.value, state.logs)) {
       logs.value = [...state.logs];
     }

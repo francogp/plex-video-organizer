@@ -75,7 +75,7 @@ export async function executeVerifierFix(options: {
     );
     options.onLog(
       fixResult.failures.length > 0 ? 'warn' : 'info',
-      `Verifier fix finished: ${String(fixResult.fixedEntries)}/${String(options.selected.length)} fixed (${String(fixResult.renamedSteps)} rename steps).`
+      `Verifier fix finished: ${String(fixResult.fixedEntries)}/${String(options.selected.length)} fixed (${String(fixResult.renamedSteps)} rename steps, ${String(fixResult.movedToInput)} moved to INPUT).`
     );
     const rescan = await scanLibrariesForCompliance(
       options.config,
@@ -100,6 +100,7 @@ export async function executeVerifierFix(options: {
       lastFixResult: {
         renamedFiles: fixResult.renamedFiles,
         renamedDirs: fixResult.renamedDirs,
+        movedToInput: fixResult.movedToInput,
         errors: fixResult.failures.map((f): string => `${f.currentRootName}: ${f.error}`)
       }
     });

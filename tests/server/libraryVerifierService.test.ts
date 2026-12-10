@@ -624,4 +624,120 @@ describe('libraryVerifierService', () => {
       fs.access(path.join(existingDest, 'Ant-Man (2015) {imdb-tt0478970}.mkv'))
     ).resolves.toBeUndefined();
   });
+
+  it('moves non-MKV files and companion subtitles to INPUT_DIR, preserves MKVs, prunes empty dirs, and fails safely on INPUT collision', async () => {
+    const config = await makeTempConfig();
+    const showDir = path.join(config.outputTvShowsDir, 'Series A (2020) {tvdb-123}', 'Season 01');
+    await fs.mkdir(showDir, { recursive: true });
+    await fs.writeFile(path.join(showDir, 'Series A (2020) - s01e01 - Pilot.mkv'), 'mkv-data');
+    await fs.writeFile(path.join(showDir, 'cap2.mp4'), 'mp4-data');
+    await fs.writeFile(path.join(showDir, 'cap2.es.srt'), 'srt-data');
+
+    const movieDir = path.join(config.outputMoviesDir, 'Solo MP4 (2021) {imdb-tt9999999}');
+    await fs.mkdir(movieDir, { recursive: true });
+    await fs.writeFile(path.join(movieDir, 'Solo MP4 (2021) {imdb-tt9999999}.mp4'), 'movie-mp4');
+
+    const deps: VerifierMetadataDeps = {
+      lookupSeriesByTvdbId: async () => ({
+        title: 'Series A',
+        year: 2020,
+        tvdbId: asTvdbId('123'),
+        source: 'tvdb'
+      }),
+      fetchEpisodeTitleMap: async () => new Map([['1:1', 'Pilot']]),
+      lookupMovieByImdbId: async () => ({
+        title: 'Solo MP4',
+        year: 2021,
+        imdbId: asImdbId('tt9999999'),
+        source: 'imdb'
+      })
+    };
+
+    const scan = await scanLibrariesForCompliance(config, undefined, deps);
+    const tvEntry = scan.entries.find((e) => e.currentRootName === 'Series A (2020) {tvdb-123}');
+    const movieEntry = scan.entries.find(
+      (e) => e.currentRootName === 'Solo MP4 (2021) {imdb-tt9999999}'
+    );
+    expect(tvEntry?.issues).toContain('NON_MKV_CONTAINER');
+    expect(movieEntry?.issues).toContain('NON_MKV_CONTAINER');
+    expect(movieEntry?.issues).not.toContain('DESTINATION_COLLISION');
+
+    const moveProgressEvents: VerifierProgress[] = [];
+    const fixResult = await applyVerifierRenames(
+      config,
+      [tvEntry!, movieEntry!],
+      undefined,
+      (progress) => moveProgressEvents.push(progress)
+    );
+    expect(fixResult.failures).toEqual([]);
+    expect(fixResult.fixedEntries).toBe(2);
+    expect(fixResult.movedToInput).toBe(3);
+    expect(
+      moveProgressEvents.some(
+        (p) =>
+          p.stageLabel === 'Moving to INPUT' &&
+          p.activeTasks[0]?.fileName === 'cap2.mp4' &&
+          p.activeTasks[0]?.percent === 100
+      )
+    ).toBe(true);
+
+    // MKV stays in output library, non-MKV + subtitle moved to INPUT_DIR preserving relative structure
+    await expect(
+      fs.access(path.join(showDir, 'Series A (2020) - s01e01 - Pilot.mkv'))
+    ).resolves.toBeUndefined();
+    await expect(fs.access(path.join(showDir, 'cap2.mp4'))).rejects.toThrow(/ENOENT/i);
+    await expect(
+      fs.access(path.join(config.inputDir, 'Series A (2020) {tvdb-123}', 'Season 01', 'cap2.mp4'))
+    ).resolves.toBeUndefined();
+    await expect(
+      fs.access(
+        path.join(config.inputDir, 'Series A (2020) {tvdb-123}', 'Season 01', 'cap2.es.srt')
+      )
+    ).resolves.toBeUndefined();
+
+    // Emptied all-non-MKV movie output folder is pruned
+    await expect(fs.access(movieDir)).rejects.toThrow(/ENOENT/i);
+    await expect(
+      fs.access(
+        path.join(
+          config.inputDir,
+          'Solo MP4 (2021) {imdb-tt9999999}',
+          'Solo MP4 (2021) {imdb-tt9999999}.mp4'
+        )
+      )
+    ).resolves.toBeUndefined();
+
+    // Collision in INPUT_DIR on subtitle must pre-fail atomically without moving the video
+    const conflictDir = path.join(config.outputMoviesDir, 'Collision (2022) {imdb-tt8888888}');
+    await fs.mkdir(conflictDir, { recursive: true });
+    await fs.writeFile(path.join(conflictDir, 'Collision.mp4'), 'new-mp4');
+    await fs.writeFile(path.join(conflictDir, 'Collision.es.srt'), 'new-srt');
+    const existingInputSub = path.join(
+      config.inputDir,
+      'Collision (2022) {imdb-tt8888888}',
+      'Collision.es.srt'
+    );
+    await fs.mkdir(path.dirname(existingInputSub), { recursive: true });
+    await fs.writeFile(existingInputSub, 'existing-srt');
+
+    const conflictScan = await scanLibrariesForCompliance(config, undefined, {
+      lookupMovieByImdbId: async () => ({
+        title: 'Collision',
+        year: 2022,
+        imdbId: asImdbId('tt8888888'),
+        source: 'imdb'
+      })
+    });
+    const conflictEntry = conflictScan.entries.find(
+      (e) => e.currentRootName === 'Collision (2022) {imdb-tt8888888}'
+    );
+    expect(conflictEntry).toBeDefined();
+
+    const failRes = await applyVerifierRenames(config, [conflictEntry!]);
+    expect(failRes.failures).toHaveLength(1);
+    expect(failRes.failures[0]?.error).toContain('Input destination already exists');
+    expect(failRes.movedToInput).toBe(0);
+    await expect(fs.access(path.join(conflictDir, 'Collision.mp4'))).resolves.toBeUndefined();
+    await expect(fs.readFile(existingInputSub, 'utf8')).resolves.toBe('existing-srt');
+  });
 });

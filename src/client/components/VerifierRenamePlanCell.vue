@@ -7,9 +7,9 @@ const props = defineProps<{
   steps: readonly VerifierRenameStep[];
 }>();
 
-interface FileComparisonItem {
-  readonly fromName: string;
-  readonly toName: string;
+interface ComparisonItem {
+  readonly fromText: string;
+  readonly toText: string;
 }
 
 interface FilePlanGroup {
@@ -18,11 +18,11 @@ interface FilePlanGroup {
   readonly fromFolders: readonly string[];
   readonly toFolders: readonly string[];
   readonly sameFolder: boolean;
-  readonly items: readonly FileComparisonItem[];
+  readonly items: readonly ComparisonItem[];
 }
 
 interface DirPlanItem {
-  readonly stepKind: 'season-dir' | 'root-dir';
+  readonly stepKind: 'season-dir' | 'root-dir' | 'delete-dir';
   readonly fromPath: string;
   readonly toPath: string;
 }
@@ -33,9 +33,16 @@ interface DirPlanGroup {
   readonly items: readonly DirPlanItem[];
 }
 
-type RenamePlanGroup = FilePlanGroup | DirPlanGroup;
+interface MoveToInputPlanGroup {
+  readonly kind: 'move-to-input';
+  readonly key: string;
+  readonly items: readonly ComparisonItem[];
+}
+
+type RenamePlanGroup = MoveToInputPlanGroup | FilePlanGroup | DirPlanGroup;
 
 function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly RenamePlanGroup[] {
+  const moveItems: ComparisonItem[] = [];
   const fileGroups = new Map<
     string,
     {
@@ -44,12 +51,20 @@ function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly R
       readonly fromFolders: readonly string[];
       readonly toFolders: readonly string[];
       readonly sameFolder: boolean;
-      readonly items: FileComparisonItem[];
+      readonly items: ComparisonItem[];
     }
   >();
   const dirItems: DirPlanItem[] = [];
 
   for (const step of steps) {
+    if (step.kind === 'move-to-input') {
+      moveItems.push({
+        fromText: step.fromRelative.replace(/\\/g, '/'),
+        toText: step.toRelative.replace(/\\/g, '/')
+      });
+      continue;
+    }
+
     if (step.kind === 'file') {
       const fromSegs = splitRelativePathSegments(step.fromRelative);
       const toSegs = splitRelativePathSegments(step.toRelative);
@@ -69,8 +84,8 @@ function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly R
         fileGroups.set(groupKey, group);
       }
       group.items.push({
-        fromName: fromSegs.fileName ?? step.fromRelative,
-        toName: toSegs.fileName ?? step.toRelative
+        fromText: fromSegs.fileName ?? step.fromRelative,
+        toText: toSegs.fileName ?? step.toRelative
       });
       continue;
     }
@@ -82,7 +97,11 @@ function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly R
     });
   }
 
-  const groups: RenamePlanGroup[] = [...fileGroups.values()];
+  const groups: RenamePlanGroup[] = [];
+  if (moveItems.length > 0) {
+    groups.push({ kind: 'move-to-input', key: 'move-to-input', items: moveItems });
+  }
+  groups.push(...fileGroups.values());
   if (dirItems.length > 0) {
     groups.push({ kind: 'dirs', key: 'dirs', items: dirItems });
   }
@@ -99,7 +118,13 @@ function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly R
       open
     >
       <summary class="vo-plan-panel__summary">
-        <template v-if="group.kind === 'files'">
+        <template v-if="group.kind === 'move-to-input'">
+          <span class="vo-plan-panel__title">
+            <span class="vo-badge vo-badge--accent">move -> INPUT</span>
+            <span class="vo-muted">Relocate to INPUT_DIR</span>
+          </span>
+        </template>
+        <template v-else-if="group.kind === 'files'">
           <span class="vo-plan-panel__title">
             <span class="vo-badge vo-badge--accent">files</span>
             <span v-if="group.fromFolders.length > 0" class="vo-plan-panel__path">
@@ -118,18 +143,21 @@ function buildRenamePlanGroups(steps: readonly VerifierRenameStep[]): readonly R
         <span class="vo-badge vo-badge--compact">{{ group.items.length }}</span>
       </summary>
 
-      <ul v-if="group.kind === 'files'" class="vo-plan-panel__list">
+      <ul
+        v-if="group.kind === 'move-to-input' || group.kind === 'files'"
+        class="vo-plan-panel__list"
+      >
         <li
           v-for="(item, idx) in group.items"
           :key="`${group.key}-${idx}`"
           class="vo-plan-diff-row"
         >
           <span class="vo-plan-diff-cell vo-plan-diff-cell--from">
-            {{ item.fromName }}
+            {{ item.fromText }}
           </span>
           <span class="vo-step-arrow" aria-hidden="true">-></span>
           <span class="vo-plan-diff-cell vo-plan-diff-cell--to">
-            {{ item.toName }}
+            {{ item.toText }}
           </span>
         </li>
       </ul>

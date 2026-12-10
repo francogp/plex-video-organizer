@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { runSlotWorkerPool } from '../../domain/concurrency.ts';
+import { createSlotTracker, runTrackedSlotPool } from '../../domain/concurrency.ts';
 import {
   JOB_RETRY_ATTEMPTS,
   MAX_JOB_RETRY_ATTEMPTS,
@@ -16,7 +16,6 @@ import {
   resolveChannelProfile
 } from '../../domain/eta.ts';
 import {
-  collectActiveTasks,
   type ActiveParallelTask,
   type ConflictDecision,
   type EtaChannelProfile,
@@ -250,25 +249,19 @@ async function measureLoudnormForItem(
   }
 
   const workerCount = Math.min(includedTracks.length, Math.max(1, os.cpus().length));
-  const trackSlotTasks = Array.from<ActiveParallelTask | undefined>({ length: workerCount });
-  const trackPercents = Array.from({ length: includedTracks.length }, (): number => 0);
-  let completedTracks = 0;
-
-  const emitPass1Progress = (): void => {
-    const sumPct = trackPercents.reduce((acc, p): number => acc + p, 0);
-    const fraction = Math.max(0, Math.min(1, sumPct / (includedTracks.length * PERCENT_MAX)));
-    const label = `Loudnorm Pass 1/2 (${String(completedTracks)}/${String(includedTracks.length)} tracks)`;
-    onProgress?.(fraction, label, collectActiveTasks(trackSlotTasks));
-  };
-
   const streamByOrder = new Map(item.probe.audioStreams.map((s) => [s.streamOrder, s]));
   const durationSec = Math.max(1, item.probe.durationSeconds);
 
-  await runSlotWorkerPool(
-    includedTracks,
-    workerCount,
-    async (track, trackIdx, trackSlot) => {
-      const trackLabel = `${item.fileName} · audio #${String(trackIdx + 1)} (${track.language})`;
+  await runTrackedSlotPool({
+    items: includedTracks,
+    concurrency: workerCount,
+    describeTask: (track, trackIdx) => ({
+      itemId: item.id,
+      fileName: `${item.fileName} · audio #${String(trackIdx + 1)} (${track.language})`,
+      percent: 0
+    }),
+    isCancelled,
+    runItem: async (track, ctx): Promise<void> => {
       const p1StepId = buildEtaStepId('p1', item.id);
       const p1TaskId = buildEtaAttemptTaskId('p1', item.id, attempt, track.streamOrder);
       const trackProfile = resolveTrackChannelProfile(streamByOrder, track.streamOrder);
@@ -287,13 +280,6 @@ async function measureLoudnormForItem(
           slot
         }
       );
-      trackSlotTasks[trackSlot] = {
-        slot: trackSlot,
-        itemId: item.id,
-        fileName: trackLabel,
-        percent: 0
-      };
-      emitPass1Progress();
 
       let measured: LoudnormMeasurements;
       try {
@@ -312,22 +298,13 @@ async function measureLoudnormForItem(
               update.speed,
               update.outTimeSec
             );
-            trackPercents[trackIdx] = update.percent;
-            trackSlotTasks[trackSlot] = {
-              slot: trackSlot,
-              itemId: item.id,
-              fileName: trackLabel,
-              percent: update.percent
-            };
-            emitPass1Progress();
+            ctx.reportFraction(update.percent / PERCENT_MAX);
           },
           createChildTracker()
         );
       } catch (err) {
         etaPredictor?.skipTask(p1TaskId);
         throw err;
-      } finally {
-        trackSlotTasks[trackSlot] = undefined;
       }
       if (isCancelled()) {
         etaPredictor?.skipTask(p1TaskId);
@@ -335,12 +312,12 @@ async function measureLoudnormForItem(
       }
       etaPredictor?.completeTask(p1TaskId);
       measuredMap.set(track.streamOrder, measured);
-      completedTracks += 1;
-      trackPercents[trackIdx] = PERCENT_MAX;
-      emitPass1Progress();
     },
-    isCancelled
-  );
+    onSnapshot: (snap): void => {
+      const label = `Loudnorm Pass 1/2 (${String(snap.completed)}/${String(snap.total)} tracks)`;
+      onProgress?.(snap.overallFraction, label, snap.activeTasks);
+    }
+  });
   return measuredMap;
 }
 
@@ -656,11 +633,12 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       );
     }
 
-    const slotStates: Array<{
-      tasks: readonly ActiveParallelTask[];
+    const slotTracker = createSlotTracker(workerCount);
+    const slotStages: Array<{
+      active: boolean;
       stage?: ProcessItemStage;
       stageLabel?: string;
-    }> = Array.from({ length: workerCount }, () => ({ tasks: [] }));
+    }> = Array.from({ length: workerCount }, () => ({ active: false }));
     const itemBytes = toProcess.map((item) => Math.max(1, item.probe.sizeBytes));
     const totalBytes = itemBytes.reduce((sum, b) => sum + b, 0);
     const itemFractions = toProcess.map(() => 0);
@@ -672,9 +650,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       fallbackLabel: string
     ): { readonly stage: ProcessItemStage; readonly stageLabel: string } => {
       for (const candidate of ['remuxing', 'verifying', 'moving', 'cleanup'] as const) {
-        const activeSlot = slotStates.find(
-          (state) => state.tasks.length > 0 && state.stage === candidate
-        );
+        const activeSlot = slotStages.find((state) => state.active && state.stage === candidate);
         if (activeSlot) {
           return { stage: candidate, stageLabel: activeSlot.stageLabel ?? fallbackLabel };
         }
@@ -706,10 +682,8 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
         ? etaEstimate?.etaSeconds
         : computeLinearFallbackEta(overallFraction, completedCount, toProcess.length, elapsedSec);
       const etaState: EtaState | undefined = etaEstimate?.etaState;
-      const slotTasks = slotStates
-        .flatMap((state) => state.tasks)
-        .map((task, index) => ({ ...task, slot: index }));
-      const activeTasks = slotTasks.length > 0 ? slotTasks : (fallbackTasks ?? []);
+      const trackedTasks = slotTracker.getActiveTasks();
+      const activeTasks = trackedTasks.length > 0 ? trackedTasks : (fallbackTasks ?? []);
       const resolved = resolveActiveStage(fallbackStage, fallbackLabel);
       onProgress({
         jobId,
@@ -731,18 +705,12 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       stageLabel: string,
       percent?: number
     ): void => {
-      slotStates[slot] = {
-        tasks: [
-          {
-            slot,
-            itemId: targetItem.id,
-            fileName: `${targetItem.fileName} · ${suffix}`,
-            ...(percent === undefined ? {} : { percent })
-          }
-        ],
-        stage: 'cleanup',
-        stageLabel
-      };
+      slotTracker.setSlotTask(slot, {
+        itemId: targetItem.id,
+        fileName: `${targetItem.fileName} · ${suffix}`,
+        ...(percent === undefined ? {} : { percent })
+      });
+      slotStages[slot] = { active: true, stage: 'cleanup', stageLabel };
       emitJobProgress('cleanup', stageLabel);
     };
 
@@ -825,20 +793,24 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
           onLog,
           onProgress: (slotTasks, itemFraction, stage, stageLabel): void => {
             const tasks = Array.isArray(slotTasks) ? slotTasks : slotTasks ? [slotTasks] : [];
-            slotStates[slot] = tasks.length > 0 ? { tasks, stage, stageLabel } : { tasks: [] };
+            slotTracker.setSlotTasks(slot, tasks);
+            slotStages[slot] =
+              tasks.length > 0 ? { active: true, stage, stageLabel } : { active: false };
             itemFractions[idx] = itemFraction;
             emitJobProgress(stage, stageLabel);
           }
         });
         if (!completedItem) {
-          slotStates[slot] = { tasks: [] };
+          slotTracker.clearSlot(slot);
+          slotStages[slot] = { active: false };
           etaPredictor?.markItemSkipped(item.id);
           return;
         }
         movedToOutput = true;
         emitSlotCleanupStage(slot, completedItem, 'Waiting for backup/cleanup', 'Cleaning up');
         await enqueueItemFinalization(completedItem, slot);
-        slotStates[slot] = { tasks: [] };
+        slotTracker.clearSlot(slot);
+        slotStages[slot] = { active: false };
         etaPredictor?.completeTask(attemptFinalizeTaskId);
         etaPredictor?.markItemCompleted(item.id);
         itemFractions[idx] = 1;
@@ -848,7 +820,8 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
         }
         emitJobProgress('moving', 'Moved');
       } catch (err) {
-        slotStates[slot] = { tasks: [] };
+        slotTracker.clearSlot(slot);
+        slotStages[slot] = { active: false };
         etaPredictor?.skipTask(attemptFinalizeTaskId);
         if (isCancelled()) {
           etaPredictor?.markItemSkipped(item.id);
@@ -891,12 +864,13 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
 
     while (currentWave.length > 0 && !isCancelled() && !isDraining?.()) {
       nextWave = [];
-      await runSlotWorkerPool(
-        currentWave,
-        workerCount,
-        (item, _idx, slot) => runItemAttempt(item, itemIndexById.get(item.id) ?? 0, slot),
-        (): boolean => isCancelled() || Boolean(isDraining?.())
-      );
+      await runTrackedSlotPool({
+        items: currentWave,
+        concurrency: workerCount,
+        describeTask: (item) => ({ itemId: item.id, fileName: item.fileName }),
+        isCancelled: (): boolean => isCancelled() || Boolean(isDraining?.()),
+        runItem: (item, ctx) => runItemAttempt(item, itemIndexById.get(item.id) ?? 0, ctx.slot)
+      });
       currentWave = nextWave;
     }
 

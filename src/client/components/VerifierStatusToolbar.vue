@@ -25,6 +25,7 @@ const props = defineProps<{
   state: VerifierState;
   searchQuery: string;
   filterCategory: OutputCategory | 'all';
+  filterNonMkvOnly?: boolean;
   shownCount: number;
   totalCount: number;
 }>();
@@ -32,9 +33,28 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:searchQuery': [value: string];
   'update:filterCategory': [value: OutputCategory | 'all'];
+  'update:filterNonMkvOnly': [value: boolean];
   'dismiss-error': [];
   'reset-columns': [];
 }>();
+
+const fixSummaryLabel = computed((): string => {
+  const res = props.state.lastFixResult;
+  if (!res || res.errors.length > 0) {
+    return '';
+  }
+  const parts: string[] = [];
+  if ((res.movedToInput ?? 0) > 0) {
+    parts.push(`${String(res.movedToInput)} moved to INPUT`);
+  }
+  if (res.renamedFiles > 0) {
+    parts.push(`${String(res.renamedFiles)} files renamed`);
+  }
+  if (res.renamedDirs > 0) {
+    parts.push(`${String(res.renamedDirs)} dirs renamed`);
+  }
+  return parts.join(' · ');
+});
 
 const etaLabel = computed((): string =>
   props.state.progress
@@ -103,6 +123,12 @@ const overallBarLabel = computed((): string => {
           <span aria-hidden="true">✖️</span> Dismiss
         </button>
       </div>
+      <div v-else-if="fixSummaryLabel" key="fixed" class="vo-progress__row">
+        <span class="vo-status-bar__idle vo-mono"> Fixed · {{ fixSummaryLabel }} </span>
+        <button type="button" class="vo-btn" @click="emit('dismiss-error')">
+          <span aria-hidden="true">✖️</span> Dismiss
+        </button>
+      </div>
       <div v-else key="idle" class="vo-progress__row">
         <span class="vo-status-bar__idle vo-mono">
           <template v-if="props.state.summary">
@@ -167,6 +193,15 @@ const overallBarLabel = computed((): string => {
           {{ categoryLabel(cat) }}
         </option>
       </select>
+      <button
+        type="button"
+        class="vo-btn"
+        :class="{ 'vo-btn--primary': Boolean(props.filterNonMkvOnly) }"
+        :aria-pressed="Boolean(props.filterNonMkvOnly)"
+        @click="emit('update:filterNonMkvOnly', !props.filterNonMkvOnly)"
+      >
+        Non-MKV only
+      </button>
       <TableResetCount
         :shown-count="props.shownCount"
         :total-count="props.totalCount"
