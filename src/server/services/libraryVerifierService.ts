@@ -3,7 +3,11 @@ import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { createWeightedSubStep, runTrackedSlotPool } from '../../domain/concurrency.ts';
+import {
+  createWeightedSubStep,
+  runTrackedSlotPool,
+  type TrackedItemContext
+} from '../../domain/concurrency.ts';
 import {
   CASE_TMP_SUFFIX,
   DEFAULT_PREFERRED_LANGUAGES,
@@ -1160,20 +1164,13 @@ async function pruneEmptyAncestors(
   }
 }
 
-interface EntryStepProgressInfo {
-  readonly fileName: string;
-  readonly stageLabel: string;
-  readonly percent?: number;
-  readonly fractionComplete: number;
-}
-
 async function applyEntrySteps(
   libraryRoot: string,
   inputDir: string,
   entry: VerifierEntry,
   onLog?: VerifierLogCallback,
   overwriteDestination = false,
-  onStepProgress?: (info: EntryStepProgressInfo) => void
+  ctx?: TrackedItemContext
 ): Promise<{
   readonly renamedFiles: number;
   readonly renamedDirs: number;
@@ -1205,28 +1202,24 @@ async function applyEntrySteps(
     const currentStepIdx = stepIndex;
     stepIndex += 1;
     const baseName = path.posix.basename(step.fromRelative);
-    let currentFilePercent = 0;
-    const reportMoveSubStep = createWeightedSubStep(
-      currentStepIdx / totalSteps,
-      (currentStepIdx + 1) / totalSteps,
-      (fraction) => {
-        onStepProgress?.({
-          fileName: baseName,
-          stageLabel: 'Moving to INPUT',
-          percent: currentFilePercent,
-          fractionComplete: fraction
-        });
-      }
-    );
-    onStepProgress?.({
+    ctx?.reportFraction(currentStepIdx / totalSteps, {
       fileName: baseName,
       stageLabel: 'Moving to INPUT',
-      percent: 0,
-      fractionComplete: currentStepIdx / totalSteps
+      percent: 0
     });
     const didMove = await moveStepToInput(libraryRoot, inputDir, step, onLog, (filePercent) => {
-      currentFilePercent = filePercent;
-      reportMoveSubStep(filePercent);
+      const subStep = createWeightedSubStep(
+        currentStepIdx / totalSteps,
+        (currentStepIdx + 1) / totalSteps,
+        (fraction) => {
+          ctx?.reportFraction(fraction, {
+            fileName: baseName,
+            stageLabel: 'Moving to INPUT',
+            percent: filePercent
+          });
+        }
+      );
+      subStep(filePercent);
     });
     if (didMove) {
       movedToInput += 1;
@@ -1251,48 +1244,15 @@ async function applyEntrySteps(
     } else {
       renamedDirs += 1;
     }
-    onStepProgress?.({
+    ctx?.reportFraction((currentStepIdx + 1) / totalSteps, {
       fileName: path.posix.basename(step.fromRelative),
-      stageLabel: entry.category,
-      fractionComplete: (currentStepIdx + 1) / totalSteps
+      stageLabel: entry.category
     });
   }
   return { renamedFiles, renamedDirs, movedToInput };
 }
 
-function emitVerifierFixProgress(
-  onProgress: VerifierProgressCallback | undefined,
-  completed: number,
-  total: number,
-  entry: VerifierEntry,
-  startedAtMs: number,
-  stepInfo?: EntryStepProgressInfo
-): void {
-  const effectiveCompleted =
-    stepInfo && completed < total
-      ? completed + Math.min(0.99, stepInfo.fractionComplete)
-      : completed;
-  onProgress?.({
-    completed,
-    total,
-    percent: computePercent(effectiveCompleted, total),
-    stageLabel: stepInfo?.stageLabel ?? entry.category,
-    activeTasks:
-      completed < total
-        ? [
-            {
-              slot: 0,
-              fileName: stepInfo?.fileName ?? entry.currentRootName,
-              ...(stepInfo?.percent !== undefined ? { percent: stepInfo.percent } : {}),
-              ...(stepInfo ? { stageLabel: stepInfo.stageLabel } : {})
-            }
-          ]
-        : [],
-    etaSeconds: computeEtaSeconds(startedAtMs, effectiveCompleted, total)
-  });
-}
-
-/** Applies selected verification fixes using strict bottom-up rename order (`file` -> `season-dir` -> `root-dir`). */
+/** Applies selected verification fixes using strict bottom-up rename order (`move-to-input` -> `file` -> `season-dir` -> `root-dir`). */
 export async function applyVerifierRenames(
   config: AppConfig,
   entries: readonly VerifierEntry[],
@@ -1307,45 +1267,48 @@ export async function applyVerifierRenames(
   let renamedDirs = 0;
   let movedToInput = 0;
   const failures: VerifierFixFailure[] = [];
-  const total = entries.length;
+  const totalSteps = entries.reduce((sum, entry) => sum + Math.max(1, entry.steps.length), 0);
   const startedAtMs = performance.now();
 
   onProgress?.({
     completed: 0,
-    total,
+    total: totalSteps,
     percent: 0,
     stageLabel: 'Applying bottom-up renames...',
     activeTasks: []
   });
 
-  for (const [index, entry] of entries.entries()) {
-    emitVerifierFixProgress(onProgress, index, total, entry, startedAtMs);
-    const hasCollision = entry.issues.includes('DESTINATION_COLLISION');
-    const decision = hasCollision ? conflictResolutions?.[entry.id] : undefined;
-    if (hasCollision && decision === 'ignore') {
-      onLog?.('info', `Skipped conflict entry (${entry.currentRootName}) per user decision.`);
-      emitVerifierFixProgress(onProgress, index + 1, total, entry, startedAtMs);
-      continue;
-    }
-
-    const libraryRoot = mountPaths[entry.category];
-    try {
+  await runTrackedSlotPool({
+    items: entries,
+    concurrency: 1,
+    describeTask: (entry) => ({
+      fileName: entry.currentRootName,
+      stageLabel: entry.category
+    }),
+    getItemUnits: (entry) => Math.max(1, entry.steps.length),
+    runItem: async (entry, ctx): Promise<void> => {
+      const hasCollision = entry.issues.includes('DESTINATION_COLLISION');
+      const decision = hasCollision ? conflictResolutions?.[entry.id] : undefined;
+      if (hasCollision && decision === 'ignore') {
+        onLog?.('info', `Skipped conflict entry (${entry.currentRootName}) per user decision.`);
+        return;
+      }
+      const libraryRoot = mountPaths[entry.category];
       const counts = await applyEntrySteps(
         libraryRoot,
         config.inputDir,
         entry,
         onLog,
         hasCollision && decision === 'overwrite',
-        (stepInfo) => {
-          emitVerifierFixProgress(onProgress, index, total, entry, startedAtMs, stepInfo);
-        }
+        ctx
       );
       renamedFiles += counts.renamedFiles;
       renamedDirs += counts.renamedDirs;
       renamedSteps += counts.renamedFiles + counts.renamedDirs;
       movedToInput += counts.movedToInput;
       fixedEntries += 1;
-    } catch (err) {
+    },
+    onItemError: (entry, _idx, err): void => {
       const msg = err instanceof Error ? err.message : String(err);
       onLog?.('error', `Failed to fix ${entry.currentRootName}: ${msg}`);
       failures.push({
@@ -1353,9 +1316,23 @@ export async function applyVerifierRenames(
         currentRootName: entry.currentRootName,
         error: msg
       });
+    },
+    onSnapshot: (snap): void => {
+      const activeStage = snap.activeTasks[0]?.stageLabel ?? 'Applying bottom-up renames...';
+      onProgress?.({
+        completed: snap.completedUnits,
+        total: snap.totalUnits,
+        percent: Math.min(100, Math.round(snap.overallFraction * 100)),
+        stageLabel: activeStage,
+        activeTasks: snap.activeTasks,
+        etaSeconds: computeEtaSeconds(
+          startedAtMs,
+          snap.overallFraction * snap.totalUnits,
+          snap.totalUnits
+        )
+      });
     }
-    emitVerifierFixProgress(onProgress, index + 1, total, entry, startedAtMs);
-  }
+  });
 
   return { fixedEntries, renamedSteps, renamedFiles, renamedDirs, movedToInput, failures };
 }

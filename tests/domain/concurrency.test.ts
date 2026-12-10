@@ -87,6 +87,29 @@ describe('concurrency progress tracking', () => {
     expect(snapshots.at(-1)?.overallFraction).toBe(1);
     expect(snapshots.at(-1)?.activeTasks).toEqual([]);
 
+    // Discrete unit weighting via getItemUnits (e.g. 2 files in item A + 1000 files in item B -> totalUnits = 1002)
+    const unitSnapshots: SlotProgressSnapshot[] = [];
+    await runTrackedSlotPool({
+      items: [
+        { name: 'small-series', files: 2 },
+        { name: 'huge-series', files: 1000 }
+      ],
+      concurrency: 1,
+      describeTask: (item) => ({ fileName: item.name }),
+      getItemUnits: (item) => item.files,
+      runItem: async (item, ctx) => {
+        if (item.name === 'huge-series') {
+          ctx.reportFraction(0.5, { fileName: 'ep500.mkv', stageLabel: 'Moving' });
+        }
+      },
+      onSnapshot: (snap) => unitSnapshots.push(snap)
+    });
+    const midSnap = unitSnapshots.find((s) => s.activeTasks[0]?.fileName === 'ep500.mkv');
+    expect(midSnap?.totalUnits).toBe(1002);
+    expect(midSnap?.completedUnits).toBe(502);
+    expect(midSnap?.overallFraction).toBeCloseTo(502 / 1002, 4);
+    expect(unitSnapshots.at(-1)?.completedUnits).toBe(1002);
+
     // Cancelled pool suppresses final emission
     const cancelSnapshots: SlotProgressSnapshot[] = [];
     let cancelled = false;

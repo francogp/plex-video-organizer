@@ -175,8 +175,12 @@ export interface TrackedItemContext {
   readonly index: number;
   setTask(task: SlotTaskInput): void;
   setSubTasks(tasks: readonly SlotTaskInput[]): void;
-  reportFraction(fraction: number): void;
-  createSubStep(startFraction: number, endFraction: number): (percent: number) => void;
+  reportFraction(fraction: number, taskOverride?: Partial<SlotTaskInput>): void;
+  createSubStep(
+    startFraction: number,
+    endFraction: number,
+    taskOverride?: Partial<SlotTaskInput>
+  ): (percent: number) => void;
   markExcludedFromActive(): void;
 }
 
@@ -186,6 +190,7 @@ export interface RunTrackedSlotPoolOptions<TItem, TResult> {
   readonly describeTask: (item: TItem, index: number) => SlotTaskInput;
   readonly runItem: (item: TItem, ctx: TrackedItemContext) => Promise<TResult>;
   readonly getItemWeight?: (item: TItem) => number;
+  readonly getItemUnits?: (item: TItem) => number;
   readonly throttleMs?: number;
   readonly isCancelled?: () => boolean;
   readonly onItemError?: (item: TItem, index: number, error: unknown) => void;
@@ -205,6 +210,7 @@ export async function runTrackedSlotPool<TItem, TResult>(
     describeTask,
     runItem,
     getItemWeight,
+    getItemUnits,
     isCancelled,
     onItemError,
     onSnapshot
@@ -215,8 +221,13 @@ export async function runTrackedSlotPool<TItem, TResult>(
   }
 
   const workerCount = Math.max(1, Math.min(concurrency, items.length));
-  const weights = items.map((item) => {
-    const raw = getItemWeight ? getItemWeight(item) : 1;
+  const units = items.map((item) => {
+    const raw = getItemUnits ? getItemUnits(item) : 1;
+    return Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.round(raw)) : 1;
+  });
+  const totalUnits = units.reduce((acc, u) => acc + u, 0);
+  const weights = items.map((item, idx) => {
+    const raw = getItemWeight ? getItemWeight(item) : units[idx]!;
     return Number.isFinite(raw) && raw > 0 ? raw : 1;
   });
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
@@ -229,10 +240,13 @@ export async function runTrackedSlotPool<TItem, TResult>(
     let weightedDone = 0;
     let activeWeight = 0;
     let activeDone = 0;
+    let completedUnits = 0;
     for (let i = 0; i < items.length; i++) {
       const w = weights[i]!;
+      const u = units[i]!;
       const f = itemFractions[i]!;
       weightedDone += f * w;
+      completedUnits += f >= 1 ? u : Math.floor(f * u);
       if (!excludedIndices.has(i)) {
         activeWeight += w;
         activeDone += f * w;
@@ -241,6 +255,8 @@ export async function runTrackedSlotPool<TItem, TResult>(
     return {
       completed,
       total: items.length,
+      completedUnits: Math.min(totalUnits, completedUnits),
+      totalUnits,
       overallFraction: totalWeight > 0 ? clampFraction(weightedDone / totalWeight) : 1,
       activeFraction: activeWeight > 0 ? clampFraction(activeDone / activeWeight) : 1,
       activeTasks
@@ -277,16 +293,18 @@ export async function runTrackedSlotPool<TItem, TResult>(
           setSubTasks(tasks) {
             tracker.setSlotTasks(slot, tasks);
           },
-          reportFraction(fraction) {
+          reportFraction(fraction, taskOverride) {
             itemFractions[index] = clampFraction(fraction);
+            const fallbackPercent = clampPercent(itemFractions[index] * PERCENT_MAX);
             tracker.setSlotTask(slot, {
               ...initialTask,
-              percent: clampPercent(itemFractions[index] * PERCENT_MAX)
+              ...taskOverride,
+              percent: taskOverride?.percent ?? fallbackPercent
             });
           },
-          createSubStep(startFraction, endFraction) {
+          createSubStep(startFraction, endFraction, taskOverride) {
             return createWeightedSubStep(startFraction, endFraction, (fraction) => {
-              ctx.reportFraction(fraction);
+              ctx.reportFraction(fraction, taskOverride);
             });
           },
           markExcludedFromActive() {

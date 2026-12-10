@@ -362,6 +362,8 @@ export interface ActiveParallelTask {
 export interface SlotProgressSnapshot {
   readonly completed: number;
   readonly total: number;
+  readonly completedUnits: number;
+  readonly totalUnits: number;
   readonly overallFraction: number;
   readonly activeFraction: number;
   readonly activeTasks: readonly ActiveParallelTask[];

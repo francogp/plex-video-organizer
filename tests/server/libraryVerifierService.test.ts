@@ -676,10 +676,13 @@ describe('libraryVerifierService', () => {
       moveProgressEvents.some(
         (p) =>
           p.stageLabel === 'Moving to INPUT' &&
+          p.total === 3 &&
           p.activeTasks[0]?.fileName === 'cap2.mp4' &&
           p.activeTasks[0]?.percent === 100
       )
     ).toBe(true);
+    expect(moveProgressEvents.at(-1)?.completed).toBe(3);
+    expect(moveProgressEvents.at(-1)?.total).toBe(3);
 
     // MKV stays in output library, non-MKV + subtitle moved to INPUT_DIR preserving relative structure
     await expect(
