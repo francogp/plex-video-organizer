@@ -43,7 +43,8 @@ const WORK_UNIT_KIND_BY_TYPE: Readonly<Record<EtaWorkType, EtaWorkUnitKind>> = {
   remux_copy: 'bytes',
   finalize_io: 'bytes',
   verifier_scan_fs: 'entries',
-  verifier_scan_probe: 'entries'
+  verifier_scan_probe: 'entries',
+  verifier_fix: 'entries'
 };
 
 const SIBLING_PROFILE_PRIORITY: readonly EtaChannelProfile[] = [

@@ -737,4 +737,176 @@ describe('ffmpegRunner', () => {
       title: 'Audio Description'
     });
   });
+
+  it('applies container-aware MKV remux hardening flags for AVI, MPEG-4 ASP, MP4, and Cues reservation', () => {
+    const baseItem: ScannedItem = {
+      id: asItemId('i-harden'),
+      sourcePath: '/input/Movie.avi',
+      relativePath: 'Movie.avi',
+      fileName: 'Movie.avi',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'Movie',
+      tags: [],
+      probe: {
+        formatName: 'avi',
+        durationSeconds: 120,
+        sizeBytes: 1000,
+        bitrateBps: 5000,
+        videoStreams: [{ index: 0, codecName: 'mpeg4', width: 720, height: 480 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'mp3',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      episodeOrder: 'aired',
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    // 1. AVI + mpeg4: -fflags +genpts immediately before -i, -bsf:v mpeg4_unpack_bframes after -c:v copy, make_non_negative
+    const aviMpeg4Args = buildFfmpegRemuxArgs(baseItem, '/input/out.tmp.mkv', []);
+    const inputIdx = aviMpeg4Args.indexOf('-i');
+    expect(aviMpeg4Args.slice(inputIdx - 2, inputIdx + 1)).toEqual(['-fflags', '+genpts', '-i']);
+    const cvCopyIdx = aviMpeg4Args.indexOf('-c:v');
+    expect(aviMpeg4Args.slice(cvCopyIdx, cvCopyIdx + 4)).toEqual([
+      '-c:v',
+      'copy',
+      '-bsf:v',
+      'mpeg4_unpack_bframes'
+    ]);
+    const avoidNegIdx = aviMpeg4Args.indexOf('-avoid_negative_ts');
+    expect(aviMpeg4Args.slice(avoidNegIdx, avoidNegIdx + 2)).toEqual([
+      '-avoid_negative_ts',
+      'make_non_negative'
+    ]);
+
+    // 2. AVI + h264: -fflags +genpts present, no -bsf:v / mpeg4_unpack_bframes
+    const aviH264Args = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        probe: {
+          ...baseItem.probe,
+          videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }]
+        }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    const h264InputIdx = aviH264Args.indexOf('-i');
+    expect(aviH264Args.slice(h264InputIdx - 2, h264InputIdx + 1)).toEqual([
+      '-fflags',
+      '+genpts',
+      '-i'
+    ]);
+    expect(aviH264Args).not.toContain('-bsf:v');
+    expect(aviH264Args).not.toContain('mpeg4_unpack_bframes');
+
+    // 3. Extension fallback only when formatName is empty or 'unknown'
+    const unknownAviArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Legacy.avi',
+        probe: { ...baseItem.probe, formatName: 'unknown' }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    expect(unknownAviArgs).toContain('-fflags');
+    expect(unknownAviArgs).toContain('+genpts');
+
+    const misnamedMkvArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Misnamed.avi',
+        probe: { ...baseItem.probe, formatName: 'matroska,webm' }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    expect(misnamedMkvArgs).not.toContain('-fflags');
+    expect(misnamedMkvArgs).not.toContain('+genpts');
+
+    // 4. MP4 & MKV Cues reservation scaling + unconditional make_non_negative
+    const mp4LongArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Movie.mp4',
+        probe: {
+          ...baseItem.probe,
+          formatName: 'mov,mp4,m4a,3gp,3g2,mj2',
+          durationSeconds: 10_800,
+          videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }]
+        }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    expect(mp4LongArgs).not.toContain('-fflags');
+    expect(mp4LongArgs).not.toContain('-bsf:v');
+    const mp4AvoidIdx = mp4LongArgs.indexOf('-avoid_negative_ts');
+    expect(mp4LongArgs.slice(mp4AvoidIdx, mp4AvoidIdx + 7)).toEqual([
+      '-avoid_negative_ts',
+      'make_non_negative',
+      '-reserve_index_space',
+      '786432',
+      '-cues_to_front',
+      '1',
+      '-progress'
+    ]);
+
+    const shortMkvArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Short.mkv',
+        probe: {
+          ...baseItem.probe,
+          formatName: 'matroska',
+          durationSeconds: 120,
+          videoStreams: [{ index: 0, codecName: 'hevc', width: 3840, height: 2160 }]
+        }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    const shortReserveIdx = shortMkvArgs.indexOf('-reserve_index_space');
+    expect(shortMkvArgs[shortReserveIdx + 1]).toBe('262144');
+
+    for (const edgeDuration of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const edgeArgs = buildFfmpegRemuxArgs(
+        {
+          ...baseItem,
+          sourcePath: '/input/Edge.mkv',
+          probe: {
+            ...baseItem.probe,
+            formatName: 'matroska',
+            durationSeconds: edgeDuration,
+            videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }]
+          }
+        },
+        '/input/out.tmp.mkv',
+        []
+      );
+      const edgeReserveIdx = edgeArgs.indexOf('-reserve_index_space');
+      expect(edgeArgs[edgeReserveIdx + 1]).toBe('131072');
+    }
+  });
 });

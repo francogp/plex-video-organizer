@@ -9,6 +9,7 @@ import { formatOverallBarLabel } from '../utils/progressDisplay.ts';
 import OverallProgressBar from './OverallProgressBar.vue';
 import ParallelTasksList from './ParallelTasksList.vue';
 import TableResetCount from './table/TableResetCount.vue';
+import UiIcon from './UiIcon.vue';
 
 const CATEGORY_LABELS: ReadonlyMap<OutputCategory, string> = new Map([
   ['movies', 'Movies'],
@@ -26,6 +27,7 @@ const props = defineProps<{
   searchQuery: string;
   filterCategory: OutputCategory | 'all';
   filterNonMkvOnly?: boolean;
+  canInspectEta?: boolean;
   shownCount: number;
   totalCount: number;
 }>();
@@ -36,6 +38,7 @@ const emit = defineEmits<{
   'update:filterNonMkvOnly': [value: boolean];
   'dismiss-error': [];
   'reset-columns': [];
+  'open-eta-simulation': [];
 }>();
 
 const fixSummaryLabel = computed((): string => {
@@ -99,6 +102,16 @@ const overallBarLabel = computed((): string => {
               {{ props.state.progress?.stageLabel || 'Discovering libraries...' }}
             </template>
           </div>
+          <button
+            id="verifier-status-bar-eta-btn"
+            type="button"
+            class="vo-btn vo-progress__eta-btn"
+            title="View live ETA simulation & slot breakdown"
+            @click="emit('open-eta-simulation')"
+          >
+            <UiIcon name="chart" />
+            ETA Plan
+          </button>
         </div>
         <ParallelTasksList
           v-if="props.state.progress"
@@ -122,11 +135,33 @@ const overallBarLabel = computed((): string => {
         <button type="button" class="vo-btn" @click="emit('dismiss-error')">
           <span aria-hidden="true">✖️</span> Dismiss
         </button>
+        <button
+          v-if="props.canInspectEta"
+          id="verifier-status-bar-eta-error-btn"
+          type="button"
+          class="vo-btn vo-progress__eta-btn"
+          title="Preview live ETA simulation & slot breakdown"
+          @click="emit('open-eta-simulation')"
+        >
+          <UiIcon name="chart" />
+          ETA Plan
+        </button>
       </div>
       <div v-else-if="fixSummaryLabel" key="fixed" class="vo-progress__row">
         <span class="vo-status-bar__idle vo-mono"> Fixed · {{ fixSummaryLabel }} </span>
         <button type="button" class="vo-btn" @click="emit('dismiss-error')">
           <span aria-hidden="true">✖️</span> Dismiss
+        </button>
+        <button
+          v-if="props.canInspectEta"
+          id="verifier-status-bar-eta-fixed-btn"
+          type="button"
+          class="vo-btn vo-progress__eta-btn"
+          title="Preview live ETA simulation & slot breakdown"
+          @click="emit('open-eta-simulation')"
+        >
+          <UiIcon name="chart" />
+          ETA Plan
         </button>
       </div>
       <div v-else key="idle" class="vo-progress__row">
@@ -137,6 +172,17 @@ const overallBarLabel = computed((): string => {
           </template>
           <template v-else>Ready · Click Scan Libraries to verify Plex naming compliance</template>
         </span>
+        <button
+          v-if="props.canInspectEta"
+          id="verifier-status-bar-eta-idle-btn"
+          type="button"
+          class="vo-btn vo-progress__eta-btn"
+          title="Preview live ETA simulation & slot breakdown"
+          @click="emit('open-eta-simulation')"
+        >
+          <UiIcon name="chart" />
+          ETA Plan
+        </button>
       </div>
     </Transition>
   </section>
@@ -242,5 +288,10 @@ const overallBarLabel = computed((): string => {
 
 .vo-muted {
   color: var(--vo-text-muted);
+}
+
+.vo-progress__eta-btn {
+  flex-shrink: 0;
+  margin-inline-start: auto;
 }
 </style>

@@ -60,6 +60,7 @@ import {
   executeMoveJob,
   selectProcessableQueueItems
 } from './jobExecutionService.ts';
+import { initVerifierFixEtaStage } from './libraryVerifierService.ts';
 import { detectFfmpegVersion, probeMedia } from './media/ffmpegRunner.ts';
 import { configureMetadataCache } from './metadata/metadataCache.ts';
 import { runPreflightCheck, type PreflightReport } from './preflight.ts';
@@ -281,10 +282,29 @@ export class JobRunner {
   }
 
   /** Returns live or pre-flight ETA simulation data across all parallel slots and pending items. */
-  public async getEtaSimulationSnapshot(): Promise<EtaSimulationSnapshot> {
+  public async getEtaSimulationSnapshot(
+    verifierEntryIds?: readonly VerifierEntryId[]
+  ): Promise<EtaSimulationSnapshot> {
     if (this.#activeEtaPredictor) {
-      const mode = this.#phase === 'SCANNING' ? 'scanning' : 'processing';
+      const mode =
+        this.#phase === 'SCANNING' || this.#verifier.scanning ? 'scanning' : 'processing';
       return this.#activeEtaPredictor.getSimulationSnapshot(mode);
+    }
+    if (verifierEntryIds !== undefined) {
+      const selectedSet = new Set(verifierEntryIds);
+      const selectedEntries = this.#verifier.entries.filter((entry) => selectedSet.has(entry.id));
+      if (selectedEntries.length === 0) {
+        return new EtaPredictor({ serverId: this.#config.serverId }).getSimulationSnapshot(
+          'preview'
+        );
+      }
+      const session = await this.#createEtaPredictorSession();
+      try {
+        initVerifierFixEtaStage(session.etaPredictor, selectedEntries);
+        return session.etaPredictor.getSimulationSnapshot('preview');
+      } finally {
+        session.dispose();
+      }
     }
     return buildIdleEtaSimulationSnapshot({
       configDir: this.#config.configDir,
@@ -1557,6 +1577,7 @@ export class JobRunner {
     }) => Promise<void>
   ): Promise<void> {
     const session = await this.#createEtaPredictorSession();
+    this.#activeEtaPredictor = session.etaPredictor;
     const VERIFIER_PROGRESS_THROTTLE_MS = 150;
     let lastProgressEmitAt = 0;
     let lastStageLabel = '';
@@ -1586,6 +1607,9 @@ export class JobRunner {
         }
       });
     } finally {
+      if (this.#activeEtaPredictor === session.etaPredictor) {
+        this.#activeEtaPredictor = null;
+      }
       if (!this.#shuttingDown) {
         this.#clearActiveRun();
       }

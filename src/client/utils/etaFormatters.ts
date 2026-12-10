@@ -12,7 +12,8 @@ export const ETA_WORK_TYPE_SHORT_LABELS: Readonly<Record<EtaWorkType, string>> =
   scan_probe: 'Probe',
   volumedetect: 'Volumedetect',
   verifier_scan_fs: 'FS Scan',
-  verifier_scan_probe: 'Verify Probe'
+  verifier_scan_probe: 'Verify Probe',
+  verifier_fix: 'Verifier Fix'
 };
 
 /** Formats an ETA work-type throughput rate into human-readable units. */

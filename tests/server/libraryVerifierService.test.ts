@@ -663,15 +663,24 @@ describe('libraryVerifierService', () => {
     expect(movieEntry?.issues).not.toContain('DESTINATION_COLLISION');
 
     const moveProgressEvents: VerifierProgress[] = [];
+    const { EtaPredictor } = await import('../../src/server/services/etaPredictor.ts');
+    const etaPredictor = new EtaPredictor({ serverId: 'test' });
     const fixResult = await applyVerifierRenames(
       config,
       [tvEntry!, movieEntry!],
       undefined,
-      (progress) => moveProgressEvents.push(progress)
+      (progress) => moveProgressEvents.push(progress),
+      undefined,
+      etaPredictor
     );
     expect(fixResult.failures).toEqual([]);
     expect(fixResult.fixedEntries).toBe(2);
     expect(fixResult.movedToInput).toBe(3);
+    expect(
+      etaPredictor
+        .getSimulationSnapshot('processing')
+        .rates.some((r) => r.workType === 'verifier_fix')
+    ).toBe(true);
     expect(
       moveProgressEvents.some(
         (p) =>

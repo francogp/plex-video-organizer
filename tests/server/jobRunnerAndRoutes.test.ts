@@ -1248,4 +1248,77 @@ describe('JobRunner & HTTP routes', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('supports Verifier idle preview and active session on GET /api/eta/simulation', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-verifier-eta-'));
+    const configDir = path.join(tmpDir, 'config');
+    const inputDir = path.join(tmpDir, 'input');
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.mkdir(inputDir, { recursive: true });
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: tmpDir,
+      OUTPUT_DOCUMENTARIES_DIR: tmpDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: tmpDir,
+      OUTPUT_TV_SHOWS_DIR: tmpDir,
+      OUTPUT_ANIMATED_SERIES_DIR: tmpDir
+    });
+    const runner = new JobRunner(cfg);
+    await runner.init();
+    const server = http.createServer(createRequestHandler(runner, tmpDir));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address() as { readonly port: number };
+      const emptyRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/eta/simulation?verifierEntryIds=`
+      );
+      expect(emptyRes.status).toBe(200);
+      const emptySnap = (await emptyRes.json()) as {
+        readonly mode: string;
+        readonly rates: readonly unknown[];
+      };
+      expect(emptySnap.mode).toBe('preview');
+      expect(emptySnap.rates).toEqual([]);
+
+      const moviesDir = path.join(tmpDir, 'movies');
+      await fs.mkdir(path.join(moviesDir, 'Movie A'), { recursive: true });
+      await fs.writeFile(path.join(moviesDir, 'Movie A', 'Movie A.mkv'), 'video');
+      const realFetch = globalThis.fetch;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.startsWith(`http://127.0.0.1:${String(addr.port)}`)) {
+          return realFetch(input, init);
+        }
+        return new Response(JSON.stringify({ d: [] }), { status: 200 });
+      });
+      try {
+        await runner.startVerifierScan(asClientId('client-1:tab1'), false);
+        await vi.waitFor(() => {
+          expect(runner.getState().verifier?.scanning).toBe(false);
+        });
+      } finally {
+        fetchSpy.mockRestore();
+      }
+      const entryId = runner.getState().verifier?.entries[0]?.id;
+      expect(entryId).toBeDefined();
+      const previewRes = await fetch(
+        `http://127.0.0.1:${String(addr.port)}/api/eta/simulation?verifierEntryIds=${encodeURIComponent(entryId!)}`
+      );
+      expect(previewRes.status).toBe(200);
+      const previewSnap = (await previewRes.json()) as {
+        readonly mode: string;
+        readonly rates: readonly { readonly workType: string }[];
+      };
+      expect(previewSnap.mode).toBe('preview');
+      expect(previewSnap.rates.some((r) => r.workType === 'verifier_fix')).toBe(true);
+    } finally {
+      await runner.unlock(asClientId('client-1:tab1'), true);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

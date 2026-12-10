@@ -570,4 +570,40 @@ describe('server/etaPredictor', () => {
       db.close();
     }
   });
+
+  it('supports stage-mode getSimulationSnapshot(processing) for verifier_fix without polluting finalize_io and resets cleanly via resetStages()', async () => {
+    const db = await openScanCacheDb('', ':memory:');
+    let nowMs = 1_000;
+    try {
+      const predictor = new EtaPredictor({ db, serverId: 'test', now: () => nowMs });
+      predictor.initStageInventory('verifier_fix', [{ profile: 'default', units: 4 }], 1);
+      predictor.setActiveStage('verifier_fix');
+      predictor.startTask('verifier_fix:series-a', 'verifier_fix', 'default', 4);
+      nowMs += 1_000;
+      predictor.recordTaskProgress('verifier_fix:series-a', 2);
+
+      const snap = predictor.getSimulationSnapshot('processing', 1_700_000_000_000);
+      expect(snap.mode).toBe('processing');
+      expect(snap.slots[0]?.items).toHaveLength(1);
+      expect(snap.rates.some((r) => r.workType === 'verifier_fix')).toBe(true);
+
+      nowMs += 1_000;
+      predictor.completeTask('verifier_fix:series-a');
+      predictor.flush();
+
+      // finalize_io baseline must remain completely untouched by verifier_fix samples
+      expect(db.getEtaSamples(predictor.hostKey, 'verifier_fix', 'default')).toHaveLength(1);
+      expect(db.getEtaSamples(predictor.hostKey, 'finalize_io', 'default')).toHaveLength(0);
+
+      // resetStages clears verifier_fix bucket before post-fix rescan
+      predictor.resetStages();
+      predictor.initStageInventory('verifier_scan_fs', [{ profile: 'default', units: 1 }], 2);
+      predictor.setActiveStage('verifier_scan_fs');
+      const rescanSnap = predictor.getSimulationSnapshot('scanning', 1_700_000_002_000);
+      expect(rescanSnap.rates.some((r) => r.workType === 'verifier_fix')).toBe(false);
+      expect(rescanSnap.rates.some((r) => r.workType === 'verifier_scan_fs')).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

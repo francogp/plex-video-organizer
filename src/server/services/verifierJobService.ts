@@ -71,12 +71,14 @@ export async function executeVerifierFix(options: {
       options.selected,
       options.onLog,
       options.onProgress,
-      options.conflictResolutions
+      options.conflictResolutions,
+      options.etaPredictor
     );
     options.onLog(
       fixResult.failures.length > 0 ? 'warn' : 'info',
       `Verifier fix finished: ${String(fixResult.fixedEntries)}/${String(options.selected.length)} fixed (${String(fixResult.renamedSteps)} rename steps, ${String(fixResult.movedToInput)} moved to INPUT).`
     );
+    options.etaPredictor?.resetStages();
     const rescan = await scanLibrariesForCompliance(
       options.config,
       options.onLog,

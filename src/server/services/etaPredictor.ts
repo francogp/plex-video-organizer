@@ -251,6 +251,14 @@ export class EtaPredictor {
     this.#upsertStageBuckets(workType, entries, poolConcurrency, true);
   }
 
+  /** Clears stage-mode buckets and active tasks when transitioning between sequential phases (e.g. Verifier fix -> rescan). */
+  public resetStages(): void {
+    this.#buckets.clear();
+    this.#tasks.clear();
+    this.#pendingFollowupStages.clear();
+    this.#activeWorkType = undefined;
+  }
+
   public reconcileStage(
     workType: EtaWorkType,
     entries: readonly EtaInventoryEntry[],
@@ -472,7 +480,10 @@ export class EtaPredictor {
     mode: EtaSimulationMode,
     nowMs = Temporal.Now.instant().epochMilliseconds
   ): EtaSimulationSnapshot {
-    const useStageMode = this.#queueWorkerCount === 0 && mode === 'scanning';
+    const useStageMode =
+      this.#queueWorkerCount === 0 &&
+      this.#queueItems.length === 0 &&
+      (mode !== 'preview' || this.#buckets.size > 0);
     const { workerCount, result } = this.#computeSimulation(useStageMode);
     return {
       generatedAtMs: nowMs,

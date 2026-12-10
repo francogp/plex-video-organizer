@@ -17,7 +17,8 @@ const WORK_TYPE_KIND_CLASS: Readonly<Record<EtaWorkType, string>> = {
   scan_probe: 'vo-slot-seg--scan',
   volumedetect: 'vo-slot-seg--scan',
   verifier_scan_fs: 'vo-slot-seg--scan',
-  verifier_scan_probe: 'vo-slot-seg--scan'
+  verifier_scan_probe: 'vo-slot-seg--scan',
+  verifier_fix: 'vo-slot-seg--io'
 };
 
 const props = defineProps<{

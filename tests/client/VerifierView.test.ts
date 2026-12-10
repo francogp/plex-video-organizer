@@ -522,5 +522,38 @@ describe('VerifierView', () => {
 
     expect(wrapper.text()).toContain('Series A (2020) {tvdb-123}');
     expect(wrapper.text()).not.toContain('Heat (1995)');
+
+    // Idle/fixed ETA Plan button appears when rows are selected before starting fix
+    expect(wrapper.find('#verifier-status-bar-eta-fixed-btn').exists()).toBe(false);
+    const rowCheckbox = wrapper.find(
+      'input[type="checkbox"][aria-label="Select Series A (2020) {tvdb-123}"]'
+    );
+    await rowCheckbox.setValue(true);
+    const idleEtaBtn = wrapper.find('#verifier-status-bar-eta-fixed-btn');
+    expect(idleEtaBtn.exists()).toBe(true);
+    await idleEtaBtn.trigger('click');
+    expect(wrapper.emitted('open-eta-simulation')).toHaveLength(1);
+
+    const fixingWrapper = mount(VerifierView, {
+      props: {
+        state: {
+          ...state,
+          fixing: true,
+          progress: {
+            completed: 1,
+            total: 2,
+            percent: 50,
+            stageLabel: 'Moving to INPUT',
+            activeTasks: [{ slot: 0, fileName: 'cap2.mp4', percent: 50 }]
+          }
+        },
+        disabled: true
+      }
+    });
+    const etaBtn = fixingWrapper.find('#verifier-status-bar-eta-btn');
+    expect(etaBtn.exists()).toBe(true);
+    expect(etaBtn.text()).toContain('ETA Plan');
+    await etaBtn.trigger('click');
+    expect(fixingWrapper.emitted('open-eta-simulation')).toHaveLength(1);
   });
 });

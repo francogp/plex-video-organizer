@@ -1253,12 +1253,36 @@ async function applyEntrySteps(
 }
 
 /** Applies selected verification fixes using strict bottom-up rename order (`move-to-input` -> `file` -> `season-dir` -> `root-dir`). */
+function getVerifierEntryStepUnits(entry: VerifierEntry): number {
+  return Math.max(1, entry.steps.length);
+}
+
+/** Initializes `EtaPredictor` stage inventory for a batch of Verifier fix entries. */
+export function initVerifierFixEtaStage(
+  etaPredictor: EtaPredictor,
+  entries: readonly VerifierEntry[]
+): void {
+  if (entries.length === 0) {
+    return;
+  }
+  etaPredictor.initStageInventory(
+    'verifier_fix',
+    entries.map((entry) => ({
+      profile: 'default',
+      units: getVerifierEntryStepUnits(entry)
+    })),
+    1
+  );
+  etaPredictor.setActiveStage('verifier_fix');
+}
+
 export async function applyVerifierRenames(
   config: AppConfig,
   entries: readonly VerifierEntry[],
   onLog?: VerifierLogCallback,
   onProgress?: VerifierProgressCallback,
-  conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>
+  conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>,
+  etaPredictor?: EtaPredictor
 ): Promise<VerifierFixResult> {
   const mountPaths = buildMountPathsMap(config);
   let fixedEntries = 0;
@@ -1267,41 +1291,72 @@ export async function applyVerifierRenames(
   let renamedDirs = 0;
   let movedToInput = 0;
   const failures: VerifierFixFailure[] = [];
-  const totalSteps = entries.reduce((sum, entry) => sum + Math.max(1, entry.steps.length), 0);
+
+  const executableEntries: VerifierEntry[] = [];
+  for (const entry of entries) {
+    const hasCollision = entry.issues.includes('DESTINATION_COLLISION');
+    const decision = hasCollision ? conflictResolutions?.[entry.id] : undefined;
+    if (hasCollision && decision === 'ignore') {
+      onLog?.('info', `Skipped conflict entry (${entry.currentRootName}) per user decision.`);
+      continue;
+    }
+    executableEntries.push(entry);
+  }
+
+  const totalSteps = executableEntries.reduce(
+    (sum, entry) => sum + getVerifierEntryStepUnits(entry),
+    0
+  );
   const startedAtMs = performance.now();
 
+  if (etaPredictor && executableEntries.length > 0) {
+    initVerifierFixEtaStage(etaPredictor, executableEntries);
+  }
+
+  const initialEta = etaPredictor?.getEstimate();
   onProgress?.({
     completed: 0,
     total: totalSteps,
     percent: 0,
     stageLabel: 'Applying bottom-up renames...',
-    activeTasks: []
+    activeTasks: [],
+    etaSeconds: initialEta?.etaSeconds,
+    etaState: initialEta?.etaState
   });
 
   await runTrackedSlotPool({
-    items: entries,
+    items: executableEntries,
     concurrency: 1,
     describeTask: (entry) => ({
       fileName: entry.currentRootName,
       stageLabel: entry.category
     }),
-    getItemUnits: (entry) => Math.max(1, entry.steps.length),
+    getItemUnits: getVerifierEntryStepUnits,
     runItem: async (entry, ctx): Promise<void> => {
       const hasCollision = entry.issues.includes('DESTINATION_COLLISION');
       const decision = hasCollision ? conflictResolutions?.[entry.id] : undefined;
-      if (hasCollision && decision === 'ignore') {
-        onLog?.('info', `Skipped conflict entry (${entry.currentRootName}) per user decision.`);
-        return;
-      }
       const libraryRoot = mountPaths[entry.category];
+      const stepUnits = getVerifierEntryStepUnits(entry);
+      const taskId = `verifier_fix:${entry.id}`;
+      etaPredictor?.startTask(taskId, 'verifier_fix', 'default', stepUnits);
+
+      const trackedCtx: TrackedItemContext = {
+        ...ctx,
+        reportFraction(fraction, taskOverride) {
+          etaPredictor?.recordTaskProgress(taskId, fraction * stepUnits);
+          ctx.reportFraction(fraction, taskOverride);
+        }
+      };
+
       const counts = await applyEntrySteps(
         libraryRoot,
         config.inputDir,
         entry,
         onLog,
         hasCollision && decision === 'overwrite',
-        ctx
+        trackedCtx
       );
+      etaPredictor?.completeTask(taskId);
       renamedFiles += counts.renamedFiles;
       renamedDirs += counts.renamedDirs;
       renamedSteps += counts.renamedFiles + counts.renamedDirs;
@@ -1309,6 +1364,7 @@ export async function applyVerifierRenames(
       fixedEntries += 1;
     },
     onItemError: (entry, _idx, err): void => {
+      etaPredictor?.skipTask(`verifier_fix:${entry.id}`);
       const msg = err instanceof Error ? err.message : String(err);
       onLog?.('error', `Failed to fix ${entry.currentRootName}: ${msg}`);
       failures.push({
@@ -1319,17 +1375,17 @@ export async function applyVerifierRenames(
     },
     onSnapshot: (snap): void => {
       const activeStage = snap.activeTasks[0]?.stageLabel ?? 'Applying bottom-up renames...';
+      const etaEstimate = etaPredictor?.getEstimate();
       onProgress?.({
         completed: snap.completedUnits,
         total: snap.totalUnits,
         percent: Math.min(100, Math.round(snap.overallFraction * 100)),
         stageLabel: activeStage,
         activeTasks: snap.activeTasks,
-        etaSeconds: computeEtaSeconds(
-          startedAtMs,
-          snap.overallFraction * snap.totalUnits,
-          snap.totalUnits
-        )
+        etaSeconds: etaPredictor
+          ? etaEstimate?.etaSeconds
+          : computeEtaSeconds(startedAtMs, snap.overallFraction * snap.totalUnits, snap.totalUnits),
+        etaState: etaEstimate?.etaState
       });
     }
   });

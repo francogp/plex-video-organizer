@@ -83,6 +83,9 @@ const UTF8_BOM_SECOND = 0xbb;
 const UTF8_BOM_THIRD = 0xbf;
 const UTF16LE_BOM_FIRST = 0xff;
 const UTF16LE_BOM_SECOND = 0xfe;
+const MKV_MIN_RESERVE_INDEX_BYTES = 131_072;
+const MKV_RESERVE_INDEX_BYTES_PER_HOUR = 262_144;
+const SECONDS_PER_HOUR = 3600;
 
 function resolveIsoCode(rawLang?: string): Iso639_2Code {
   if (!rawLang) {
@@ -622,6 +625,23 @@ function resolveAudioEncoderArgs(
   return args;
 }
 
+function isAviInput(item: ScannedItem): boolean {
+  const rawFormat = item.probe.formatName.trim().toLowerCase();
+  if (rawFormat && rawFormat !== 'unknown') {
+    const tokens = rawFormat.split(',').map((token) => token.trim());
+    return tokens.includes('avi');
+  }
+  return path.extname(item.sourcePath).toLowerCase() === '.avi';
+}
+
+function computeMkvReserveIndexBytes(durationSeconds: number): number {
+  const safeSeconds = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
+  return Math.max(
+    MKV_MIN_RESERVE_INDEX_BYTES,
+    Math.ceil(safeSeconds / SECONDS_PER_HOUR) * MKV_RESERVE_INDEX_BYTES_PER_HOUR
+  );
+}
+
 /** Builds deterministic shell-free `ffmpeg` arguments for lossless V/A MKV remuxing (with optional audio normalization). */
 export function buildFfmpegRemuxArgs(
   item: ScannedItem,
@@ -629,13 +649,20 @@ export function buildFfmpegRemuxArgs(
   resolvedSubInputs: readonly { readonly sub: ExternalSubtitleFile; readonly inputPath: string }[],
   loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>
 ): readonly string[] {
-  const args: string[] = ['-y', '-threads', '0', '-i', item.sourcePath];
+  const args: string[] = ['-y', '-threads', '0'];
+  if (isAviInput(item)) {
+    args.push('-fflags', '+genpts');
+  }
+  args.push('-i', item.sourcePath);
 
   for (const entry of resolvedSubInputs) {
     args.push('-i', entry.inputPath);
   }
 
   args.push('-map', '0:V:0', '-c:v', 'copy');
+  if (item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4') {
+    args.push('-bsf:v', 'mpeg4_unpack_bframes');
+  }
 
   const norm = item.trackSelection.audioNormalization ?? DEFAULT_AUDIO_NORMALIZATION;
   const includedAudio = item.trackSelection.audioTracks.filter((t) => t.include);
@@ -744,7 +771,18 @@ export function buildFfmpegRemuxArgs(
     args.push('-metadata', `ORIGINAL_PATH=${item.relativePath}`);
   }
 
-  args.push('-progress', 'pipe:1', '-nostats', tempOutputPath);
+  args.push(
+    '-avoid_negative_ts',
+    'make_non_negative',
+    '-reserve_index_space',
+    String(computeMkvReserveIndexBytes(item.probe.durationSeconds)),
+    '-cues_to_front',
+    '1',
+    '-progress',
+    'pipe:1',
+    '-nostats',
+    tempOutputPath
+  );
   return args;
 }
 

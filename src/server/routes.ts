@@ -420,7 +420,16 @@ export function createRequestHandler(runner: JobRunner, distDir: string) {
       }
 
       if (method === 'GET' && pathname === '/api/eta/simulation') {
-        sendJson(res, HTTP_OK, await runner.getEtaSimulationSnapshot());
+        const hasVerifierScope = url.searchParams.has('verifierEntryIds');
+        const rawIds = url.searchParams.get('verifierEntryIds');
+        const verifierEntryIds = hasVerifierScope
+          ? (rawIds ?? '')
+              .split(',')
+              .map((id) => id.trim())
+              .filter(Boolean)
+              .map((id) => asVerifierEntryId(id))
+          : undefined;
+        sendJson(res, HTTP_OK, await runner.getEtaSimulationSnapshot(verifierEntryIds));
         return;
       }
 

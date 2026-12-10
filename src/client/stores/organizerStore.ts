@@ -741,8 +741,14 @@ export const useOrganizerStore = defineStore('organizer', () => {
     applyServerState(next);
   }
 
-  async function fetchEtaSimulation(): Promise<EtaSimulationSnapshot> {
-    return requestJson<EtaSimulationSnapshot>('/api/eta/simulation');
+  async function fetchEtaSimulation(
+    verifierEntryIds?: readonly VerifierEntryId[]
+  ): Promise<EtaSimulationSnapshot> {
+    const query =
+      verifierEntryIds !== undefined
+        ? `?verifierEntryIds=${encodeURIComponent(verifierEntryIds.join(','))}`
+        : '';
+    return requestJson<EtaSimulationSnapshot>(`/api/eta/simulation${query}`);
   }
 
   return {

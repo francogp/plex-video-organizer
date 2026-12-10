@@ -66,6 +66,7 @@ const emit = defineEmits<{
   'update:selectedIds': [entryIds: readonly VerifierEntryId[]];
   'dismiss-error': [];
   'resolve-conflict': [entry: VerifierEntry];
+  'open-eta-simulation': [];
 }>();
 
 const CATEGORY_LABELS: ReadonlyMap<OutputCategory, string> = new Map([
@@ -236,10 +237,12 @@ function categoryLabel(category: OutputCategory): string {
       v-model:filter-category="filterCategory"
       v-model:filter-non-mkv-only="filterNonMkvOnly"
       :state="props.state"
+      :can-inspect-eta="selectedIds.size > 0"
       :shown-count="visibleFilteredIndices.length"
       :total-count="props.state.entries.length"
       @dismiss-error="emit('dismiss-error')"
       @reset-columns="vTableRef?.resetColumns()"
+      @open-eta-simulation="emit('open-eta-simulation')"
     />
 
     <div class="vo-panel vo-verifier__table-panel">

@@ -44,7 +44,7 @@ export interface WorkflowStorePort {
   startJob(resolutions: Partial<Record<ItemId, ConflictDecision>>): Promise<void>;
   unlock(force: boolean): Promise<void>;
   drainJob(): Promise<void>;
-  fetchEtaSimulation(): Promise<EtaSimulationSnapshot>;
+  fetchEtaSimulation(verifierEntryIds?: readonly VerifierEntryId[]): Promise<EtaSimulationSnapshot>;
   fixVerifier(
     entryIds: readonly VerifierEntryId[],
     conflictResolutions: Partial<Record<VerifierEntryId, ConflictDecision>>
@@ -84,7 +84,7 @@ export interface OrganizerWorkflow {
   readonly etaSimulationData: Ref<EtaSimulationSnapshot | null>;
   readonly etaSimulationLoading: Ref<boolean>;
   readonly etaSimulationError: Ref<string | null>;
-  openEtaSimulation(): Promise<void>;
+  openEtaSimulation(verifierEntryIds?: readonly VerifierEntryId[]): Promise<void>;
   refreshEtaSimulation(): Promise<void>;
   closeEtaSimulation(): void;
   handleSearchSubtitles(item: ScannedItem): Promise<void>;
@@ -526,11 +526,13 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     }
   }
 
+  let etaSimulationVerifierIds: readonly VerifierEntryId[] | undefined;
+
   async function refreshEtaSimulation(): Promise<void> {
     etaSimulationLoading.value = true;
     etaSimulationError.value = null;
     try {
-      etaSimulationData.value = await store.fetchEtaSimulation();
+      etaSimulationData.value = await store.fetchEtaSimulation(etaSimulationVerifierIds);
     } catch (err) {
       etaSimulationError.value = err instanceof Error ? err.message : String(err);
     } finally {
@@ -538,7 +540,8 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     }
   }
 
-  async function openEtaSimulation(): Promise<void> {
+  async function openEtaSimulation(verifierEntryIds?: readonly VerifierEntryId[]): Promise<void> {
+    etaSimulationVerifierIds = verifierEntryIds;
     etaSimulationOpen.value = true;
     await refreshEtaSimulation();
   }

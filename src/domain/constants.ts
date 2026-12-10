@@ -645,7 +645,8 @@ export const ETA_WORK_TYPES = [
   'remux_copy',
   'finalize_io',
   'verifier_scan_fs',
-  'verifier_scan_probe'
+  'verifier_scan_probe',
+  'verifier_fix'
 ] as const;
 
 /** Canonical audio channel profile buckets for CPU-bound ETA estimation. */
@@ -714,7 +715,8 @@ export const ETA_DEFAULT_COLD_RATES: Readonly<Record<(typeof ETA_WORK_TYPES)[num
   remux_copy: DEFAULT_REMUX_COPY_MIB_PER_SEC * BYTES_PER_MIB,
   finalize_io: DEFAULT_FINALIZE_IO_MIB_PER_SEC * BYTES_PER_MIB,
   verifier_scan_fs: 3,
-  verifier_scan_probe: 3
+  verifier_scan_probe: 3,
+  verifier_fix: 4
 };
 
 /** Maximum number of server log entries retained in SQLite and UI state. */

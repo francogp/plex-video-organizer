@@ -134,6 +134,20 @@ const selectedVerifierHasMoveToInput = computed<boolean>(() => {
   );
 });
 
+const selectedExecutableVerifierIds = computed<readonly VerifierEntryId[]>(() => {
+  const entryById = new Map(props.store.verifierState.entries.map((entry) => [entry.id, entry]));
+  return wf.selectedVerifierIds.value.filter((id) => {
+    const entry = entryById.get(id);
+    if (!entry) {
+      return false;
+    }
+    return !(
+      entry.issues.includes('DESTINATION_COLLISION') &&
+      wf.verifierConflictResolutions.value[id] === 'ignore'
+    );
+  });
+});
+
 const activeJobSummaryText = computed<string>(() => {
   const job = props.store.activeJob;
   const label = formatPhaseLabel(props.store.phase);
@@ -256,7 +270,7 @@ const activeJobSummaryText = computed<string>(() => {
           @cancel="wf.handleCancelJob"
           @drain="wf.handleDrainJob"
           @dismiss-error="store.clearError()"
-          @open-eta-simulation="wf.openEtaSimulation"
+          @open-eta-simulation="() => wf.openEtaSimulation()"
           @skip-task="void store.skipScanTask($event).catch(() => undefined)"
         />
 
@@ -312,6 +326,7 @@ const activeJobSummaryText = computed<string>(() => {
         "
         @dismiss-error="store.clearVerifierErrors()"
         @resolve-conflict="wf.handleResolveVerifierConflict"
+        @open-eta-simulation="() => wf.openEtaSimulation(selectedExecutableVerifierIds)"
       />
     </div>
   </Transition>

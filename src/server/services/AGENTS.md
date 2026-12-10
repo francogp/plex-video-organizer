@@ -33,6 +33,7 @@ Backend Maintainers.
 - **Verifier Non-MKV Relocation (`libraryVerifierService.ts`)**: `applyEntrySteps` prevalidates all `move-to-input` destinations and `W_OK` permissions in `INPUT_DIR`, relocates non-MKV videos and companion subtitles via `moveTempOutputFile(..., false)` with `createWeightedSubStep` progress, and prunes emptied output folders via `pruneEmptyAncestors` while keeping `.mkv` folders intact.
 - Metadata candidate ranking (`scanMetadataService.ts` + `libraryCollision.ts`): `annotateAndPrioritizeCandidates` orders both `movie` and `tv` candidates deterministically by `(yearTier, titleTier, mountTier)` using `normalizeTitleForCollision` before falling back to `presentInLibrary` as a tie-breaker.
 - **Throttled Verifier SSE State Emissions**: `JobRunner.#withVerifierSession` throttles `#emitState()` calls inside `onProgress` to at most once every `150 ms` (using `performance.now()`, always flushing `stageLabel` changes and completion) so rapid folder scans do not flood SSE clients with full state payloads.
+- **Verifier ETA Preview Isolation & Stage Lifecycle**: `libraryVerifierService.ts` (`initVerifierFixEtaStage`) shares `verifier_fix` ETA stage initialization between idle preview and live runs; `routes.ts` and `jobRunner.ts` preserve empty `?verifierEntryIds=` scopes (returning an empty preview instead of falling back to the Organizer queue); `JobRunner.#withVerifierSession` clears `#activeEtaPredictor` in `finally`; and `verifierJobService.ts` calls `resetStages()` before post-fix rescans.
 
 ## Key Files
 
