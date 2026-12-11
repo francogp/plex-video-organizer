@@ -180,7 +180,7 @@ export async function downloadSubtitleCandidateForItem(
   deps: SubtitleServiceDeps = {}
 ): Promise<ExternalSubtitleFile> {
   const fetchFn = deps.fetchFn ?? fetch;
-  const resolvedUrl = await resolveOpenSubtitlesRestDownloadUrl(
+  const resolved = await resolveOpenSubtitlesRestDownloadUrl(
     candidate.downloadUrl,
     config.openSubtitlesApiKey,
     fetchFn,
@@ -190,11 +190,11 @@ export async function downloadSubtitleCandidateForItem(
     },
     candidate.remoteFileId
   );
-  if (!resolvedUrl) {
-    throw new Error('Could not resolve subtitle download URL (check OPENSUBTITLES_API_KEY).');
+  if (resolved.kind !== 'resolved') {
+    throw new Error(resolved.reason);
   }
 
-  const response = await fetchFn(resolvedUrl, {
+  const response = await fetchFn(resolved.url, {
     headers: createSubtitleHeaders('*/*'),
     signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
   });

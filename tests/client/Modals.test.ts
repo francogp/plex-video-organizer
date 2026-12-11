@@ -247,6 +247,97 @@ describe('Client Modals & App', () => {
     expect(text).toContain('AD');
   });
 
+  it('TrackInspectorModal toggles colliding external subtitles, updates External X/Y badge, and disables in bulk mode', async () => {
+    const extA = '/in/The.Office.s03e20.spa.srt';
+    const extB = '/in/The.Office.s03e20.spa.spa.srt';
+    const subItem = {
+      id: asItemId('ti-ext-sub-1'),
+      sourcePath: '/in/The.Office.s03e20.avi',
+      relativePath: 'The.Office.s03e20.avi',
+      fileName: 'The.Office.s03e20.avi',
+      mediaKind: 'tv' as const,
+      category: 'tv-shows' as const,
+      include: true,
+      parsedTitle: 'The Office',
+      tags: [],
+      probe: {
+        durationSeconds: 1300,
+        videoStreams: [{ index: 0, codecName: 'mpeg4', width: 640, height: 480 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'mp3',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: extA,
+          relativePath: 'The.Office.s03e20.spa.srt',
+          extension: '.srt' as const,
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        },
+        {
+          path: extB,
+          relativePath: 'The.Office.s03e20.spa.spa.srt',
+          extension: '.srt' as const,
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, language: asIso639_2Code('eng'), isDefault: true, include: true }
+        ],
+        subtitleMergeMode: 'selected-only' as const,
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [extA, extB],
+        needsUserPrompt: false
+      },
+      candidates: [],
+      warnings: []
+    };
+
+    const wrapper = mount(TrackInspectorModal, { props: { item: subItem } });
+    expect(wrapper.text()).toContain('External: 2');
+
+    // Uncheck the second colliding subtitle
+    const secondCheckbox = wrapper.find('#sub-ext-include-1');
+    await secondCheckbox.setValue(false);
+    expect(wrapper.text()).toContain('External: 1/2');
+    expect(wrapper.findAll('.vo-ext-row--excluded')).toHaveLength(1);
+    expect(wrapper.find('.vo-ext-row--excluded').text()).toContain('—');
+    expect(wrapper.find('#sub-ext-up-1').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('#sub-ext-down-1').attributes('disabled')).toBeDefined();
+
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    const emitted = wrapper.emitted('save');
+    expect(emitted?.[0]?.[0]).toMatchObject({
+      externalSubtitleOrder: [extA]
+    });
+
+    // Re-check restores External: 2
+    await wrapper.find('#sub-ext-include-1').setValue(true);
+    expect(wrapper.text()).toContain('External: 2');
+
+    // Bulk mode disables external subtitle checkboxes and reorder controls
+    const bulkWrapper = mount(TrackInspectorModal, {
+      props: { item: subItem, bulkCount: 5 }
+    });
+    expect(bulkWrapper.find('#sub-ext-include-0').attributes('disabled')).toBeDefined();
+    expect(bulkWrapper.find('#sub-ext-up-1').attributes('disabled')).toBeDefined();
+  });
+
   it('App mounts, fetches state, and toggles theme', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
@@ -332,7 +423,8 @@ describe('Client Modals & App', () => {
     const wrapper = mount(App);
     await flushPromises();
     const metaText = wrapper.find('.vo-progress__meta').text();
-    expect(metaText).toContain('Analyzing audio (6/10)');
+    expect(metaText).toMatch(/^Scanning \(scan\) · ETA 15m 0s \(\d{2}:\d{2}\) · Analyzing audio$/);
+    expect(metaText).not.toContain('6/10');
     expect(metaText).not.toContain('Supergirl.2026.2160p.mp4');
 
     const rows = wrapper.findAll('.vo-progress__files .vo-progress__file');

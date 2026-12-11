@@ -38,6 +38,7 @@ const WORK_UNIT_KIND_BY_TYPE: Readonly<Record<EtaWorkType, EtaWorkUnitKind>> = {
   scan_probe: 'entries',
   volumedetect: 'audio_seconds',
   loudnorm_p1: 'audio_seconds',
+  remux_video_transcode: 'audio_seconds',
   remux_loudnorm: 'audio_seconds',
   remux_peak_gain: 'audio_seconds',
   remux_copy: 'bytes',

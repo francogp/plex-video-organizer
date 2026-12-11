@@ -10,11 +10,15 @@ import {
   AUDIO_PEAK_SUGGEST_THRESHOLD_DB,
   AUDIO_SAFE_PEAK_CEILING_DB,
   CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
+  isLegacyTranscodeVideoCodec,
+  isMatroskaIncompatibleAudioCodec,
   LANGUAGE_CODE_MAP,
   type AudioOutputCodec,
   type AudioSuggestionKind,
   type ConvertibleTextSubtitleCodec,
-  type LanguageAlias
+  type LanguageAlias,
+  type LegacyTranscodeVideoCodec,
+  type MatroskaIncompatibleAudioCodec
 } from '../../../domain/constants.ts';
 import {
   asIso639_2Code,
@@ -606,8 +610,11 @@ function resolveAudioEncoderArgs(
 ): readonly string[] {
   const targetChannels = downmixStereo && channels > 2 ? 2 : channels;
   const normalizedSource = sourceCodec.toLowerCase();
-  const resolvedKey =
-    targetCodec === 'auto'
+  const isLegacyIncompatible =
+    targetCodec === 'auto' && isMatroskaIncompatibleAudioCodec(normalizedSource);
+  const resolvedKey = isLegacyIncompatible
+    ? 'aac'
+    : targetCodec === 'auto'
       ? SOURCE_AUDIO_ENCODER_MAP.has(normalizedSource)
         ? normalizedSource
         : 'ac3'
@@ -615,7 +622,15 @@ function resolveAudioEncoderArgs(
 
   const spec = SOURCE_AUDIO_ENCODER_MAP.get(resolvedKey) ?? SOURCE_AUDIO_ENCODER_MAP.get('ac3')!;
   const args = [`-c:a:${String(outIdx)}`, spec.encoder];
-  const bitrate = targetChannels > 2 ? spec.surroundBitrate : spec.stereoBitrate;
+  const bitrate = isLegacyIncompatible
+    ? targetChannels === 1
+      ? LEGACY_AUDIO_MONO_BITRATE
+      : targetChannels > 2
+        ? LEGACY_AUDIO_SURROUND_BITRATE
+        : LEGACY_AUDIO_STEREO_BITRATE
+    : targetChannels > 2
+      ? spec.surroundBitrate
+      : spec.stereoBitrate;
   if (bitrate) {
     args.push(`-b:a:${String(outIdx)}`, bitrate);
   }
@@ -656,9 +671,82 @@ const GENPTS_FALLBACK_EXTENSIONS: ReadonlySet<string> = new Set([
   '.flv'
 ]);
 
+const LEGACY_VIDEO_TRANSCODE_ARGS = [
+  '-c:v',
+  'libx264',
+  '-preset',
+  'medium',
+  '-crf',
+  '20',
+  '-pix_fmt',
+  'yuv420p',
+  '-fps_mode',
+  'passthrough',
+  '-vf',
+  'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+] as const;
+
+const STANDARD_AUDIO_SAMPLE_RATES: ReadonlySet<number> = new Set([32_000, 44_100, 48_000]);
+const LEGACY_AUDIO_FALLBACK_SAMPLE_RATE_HZ = '48000';
+const LEGACY_AUDIO_MONO_BITRATE = '96k';
+const LEGACY_AUDIO_STEREO_BITRATE = '128k';
+const LEGACY_AUDIO_SURROUND_BITRATE = '384k';
+
+export interface AutoTranscodeAudioEntry {
+  readonly streamOrder: number;
+  readonly from: MatroskaIncompatibleAudioCodec;
+  readonly to: Exclude<AudioOutputCodec, 'auto'>;
+}
+
+export interface AutoTranscodePlan {
+  readonly video?: { readonly from: LegacyTranscodeVideoCodec; readonly to: 'h264' };
+  readonly audio: readonly AutoTranscodeAudioEntry[];
+  readonly summary: string;
+}
+
+/** Resolves automatic compatibility transcoding requirements for legacy RealMedia streams. */
+export function resolveAutoTranscodePlan(item: ScannedItem): AutoTranscodePlan {
+  const rawVideoCodec = item.probe.videoStreams[0]?.codecName.toLowerCase();
+  const video =
+    rawVideoCodec && isLegacyTranscodeVideoCodec(rawVideoCodec)
+      ? { from: rawVideoCodec, to: 'h264' as const }
+      : undefined;
+
+  const normCodec = item.trackSelection.audioNormalization?.codec ?? 'auto';
+  const targetAudioCodec: Exclude<AudioOutputCodec, 'auto'> =
+    normCodec === 'auto' ? 'aac' : normCodec;
+  const audio: AutoTranscodeAudioEntry[] = [];
+  for (const track of item.trackSelection.audioTracks) {
+    if (!track.include) {
+      continue;
+    }
+    const stream = item.probe.audioStreams.find((s) => s.streamOrder === track.streamOrder);
+    const codec = stream?.codecName.toLowerCase();
+    if (codec && isMatroskaIncompatibleAudioCodec(codec)) {
+      audio.push({ streamOrder: track.streamOrder, from: codec, to: targetAudioCodec });
+    }
+  }
+
+  const summaryParts: string[] = [];
+  if (video) {
+    summaryParts.push(`${video.from} -> ${video.to}`);
+  }
+  const seenAudioPairs = new Set<string>();
+  for (const entry of audio) {
+    const pair = `${entry.from} -> ${entry.to}`;
+    if (!seenAudioPairs.has(pair)) {
+      seenAudioPairs.add(pair);
+      summaryParts.push(pair);
+    }
+  }
+
+  return { video, audio, summary: summaryParts.join(', ') };
+}
+
 export interface FfmpegRemuxOptions {
   readonly forceGenpts?: boolean;
   readonly disableMpeg4UnpackBframes?: boolean;
+  readonly videoThreads?: number;
 }
 
 const MISSING_TIMESTAMP_ERROR_REGEX =
@@ -695,6 +783,80 @@ function computeMkvReserveIndexBytes(durationSeconds: number): number {
   );
 }
 
+function resolveAudioFilterExpr(
+  norm: AudioNormalizationConfig,
+  gainDb: number,
+  measured: LoudnormMeasurements | undefined
+): string | null {
+  if (norm.mode === 'peak') {
+    return gainDb > 0 ? `volume=${String(gainDb)}dB` : null;
+  }
+  if (norm.mode === 'loudnorm') {
+    if (measured) {
+      return (
+        `loudnorm=I=${String(AUDIO_LOUDNORM_TARGET_I)}:TP=${String(AUDIO_LOUDNORM_TARGET_TP)}:LRA=${String(AUDIO_LOUDNORM_TARGET_LRA)}:` +
+        `measured_I=${measured.inputI}:measured_TP=${measured.inputTp}:measured_LRA=${measured.inputLra}:` +
+        `measured_thresh=${measured.inputThresh}:offset=${measured.targetOffset}:linear=true`
+      );
+    }
+    return `loudnorm=I=${String(AUDIO_LOUDNORM_TARGET_I)}:TP=${String(AUDIO_LOUDNORM_TARGET_TP)}:LRA=${String(AUDIO_LOUDNORM_TARGET_LRA)}`;
+  }
+  return null;
+}
+
+interface AppendAudioStreamRemuxOptions {
+  readonly args: string[];
+  readonly item: ScannedItem;
+  readonly track: ScannedItem['trackSelection']['audioTracks'][number];
+  readonly outIdx: number;
+  readonly norm: AudioNormalizationConfig;
+  readonly needsPerStreamAudio: boolean;
+  readonly loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>;
+}
+
+function appendAudioStreamRemuxArgs(options: AppendAudioStreamRemuxOptions): void {
+  const { args, item, track, outIdx, norm, needsPerStreamAudio, loudnormByStreamOrder } = options;
+  args.push('-map', `0:a:${String(track.streamOrder)}`);
+  args.push(`-metadata:s:a:${String(outIdx)}`, `language=${track.language}`);
+
+  if (!needsPerStreamAudio) {
+    return;
+  }
+
+  const probeStream = item.probe.audioStreams.find(
+    (s): boolean => s.streamOrder === track.streamOrder
+  );
+  const channels = probeStream?.channels ?? 2;
+  const sourceCodec = probeStream?.codecName ?? 'ac3';
+  const needsIncompatibleTranscode = isMatroskaIncompatibleAudioCodec(sourceCodec.toLowerCase());
+  const analysis = item.probe.audioAnalysis?.find(
+    (a): boolean => a.streamOrder === track.streamOrder
+  );
+  const filterExpr = resolveAudioFilterExpr(
+    norm,
+    analysis?.recommendedGainDb ?? 0,
+    loudnormByStreamOrder?.get(track.streamOrder)
+  );
+  const needsDownmix = norm.downmixStereo && channels > 2;
+  if (!filterExpr && !needsDownmix && !needsIncompatibleTranscode) {
+    args.push(`-c:a:${String(outIdx)}`, 'copy');
+    return;
+  }
+
+  if (filterExpr) {
+    args.push(`-filter:a:${String(outIdx)}`, filterExpr);
+  }
+  args.push(
+    ...resolveAudioEncoderArgs(sourceCodec, norm.codec, outIdx, channels, norm.downmixStereo)
+  );
+  if (
+    needsIncompatibleTranscode &&
+    (!probeStream?.sampleRateHz || !STANDARD_AUDIO_SAMPLE_RATES.has(probeStream.sampleRateHz))
+  ) {
+    args.push(`-ar:a:${String(outIdx)}`, LEGACY_AUDIO_FALLBACK_SAMPLE_RATE_HZ);
+  }
+}
+
 /** Builds deterministic shell-free `ffmpeg` arguments for lossless V/A MKV remuxing (with optional audio normalization). */
 export function buildFfmpegRemuxArgs(
   item: ScannedItem,
@@ -703,7 +865,12 @@ export function buildFfmpegRemuxArgs(
   loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>,
   options?: FfmpegRemuxOptions
 ): readonly string[] {
-  const args: string[] = ['-y', '-threads', '0'];
+  const autoTranscode = resolveAutoTranscodePlan(item);
+  const threadCount =
+    autoTranscode.video && options?.videoThreads && options.videoThreads > 0
+      ? String(Math.floor(options.videoThreads))
+      : '0';
+  const args: string[] = ['-y', '-threads', threadCount];
   if (needsGenptsInput(item, options)) {
     args.push('-fflags', '+genpts');
   }
@@ -713,69 +880,37 @@ export function buildFfmpegRemuxArgs(
     args.push('-i', entry.inputPath);
   }
 
-  args.push('-map', '0:V:0', '-c:v', 'copy');
-  if (
-    !options?.disableMpeg4UnpackBframes &&
-    item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4'
-  ) {
-    args.push('-bsf:v', 'mpeg4_unpack_bframes');
+  if (autoTranscode.video) {
+    args.push('-map', '0:V:0', ...LEGACY_VIDEO_TRANSCODE_ARGS);
+  } else {
+    args.push('-map', '0:V:0', '-c:v', 'copy');
+    if (
+      !options?.disableMpeg4UnpackBframes &&
+      item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4'
+    ) {
+      args.push('-bsf:v', 'mpeg4_unpack_bframes');
+    }
   }
 
   const norm = item.trackSelection.audioNormalization ?? DEFAULT_AUDIO_NORMALIZATION;
   const includedAudio = item.trackSelection.audioTracks.filter((t) => t.include);
-  const needsPerStreamAudio = norm.mode !== 'copy' || norm.downmixStereo;
+  const needsPerStreamAudio =
+    norm.mode !== 'copy' || norm.downmixStereo || autoTranscode.audio.length > 0;
 
   if (!needsPerStreamAudio) {
     args.push('-c:a', 'copy');
   }
 
   includedAudio.forEach((track, outIdx): void => {
-    args.push('-map', `0:a:${String(track.streamOrder)}`);
-    args.push(`-metadata:s:a:${String(outIdx)}`, `language=${track.language}`);
-
-    if (!needsPerStreamAudio) {
-      return;
-    }
-
-    const probeStream = item.probe.audioStreams.find(
-      (s): boolean => s.streamOrder === track.streamOrder
-    );
-    const channels = probeStream?.channels ?? 2;
-    const sourceCodec = probeStream?.codecName ?? 'ac3';
-    const analysis = item.probe.audioAnalysis?.find(
-      (a): boolean => a.streamOrder === track.streamOrder
-    );
-
-    let filterExpr: string | null = null;
-    if (norm.mode === 'peak') {
-      const gainDb = analysis?.recommendedGainDb ?? 0;
-      if (gainDb > 0) {
-        filterExpr = `volume=${String(gainDb)}dB`;
-      }
-    } else if (norm.mode === 'loudnorm') {
-      const measured = loudnormByStreamOrder?.get(track.streamOrder);
-      if (measured) {
-        filterExpr =
-          `loudnorm=I=${String(AUDIO_LOUDNORM_TARGET_I)}:TP=${String(AUDIO_LOUDNORM_TARGET_TP)}:LRA=${String(AUDIO_LOUDNORM_TARGET_LRA)}:` +
-          `measured_I=${measured.inputI}:measured_TP=${measured.inputTp}:measured_LRA=${measured.inputLra}:` +
-          `measured_thresh=${measured.inputThresh}:offset=${measured.targetOffset}:linear=true`;
-      } else {
-        filterExpr = `loudnorm=I=${String(AUDIO_LOUDNORM_TARGET_I)}:TP=${String(AUDIO_LOUDNORM_TARGET_TP)}:LRA=${String(AUDIO_LOUDNORM_TARGET_LRA)}`;
-      }
-    }
-
-    const needsDownmix = norm.downmixStereo && channels > 2;
-    if (!filterExpr && !needsDownmix) {
-      args.push(`-c:a:${String(outIdx)}`, 'copy');
-      return;
-    }
-
-    if (filterExpr) {
-      args.push(`-filter:a:${String(outIdx)}`, filterExpr);
-    }
-    args.push(
-      ...resolveAudioEncoderArgs(sourceCodec, norm.codec, outIdx, channels, norm.downmixStereo)
-    );
+    appendAudioStreamRemuxArgs({
+      args,
+      item,
+      track,
+      outIdx,
+      norm,
+      needsPerStreamAudio,
+      loudnormByStreamOrder
+    });
   });
 
   if (includedAudio.length > 0) {

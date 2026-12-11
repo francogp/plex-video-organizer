@@ -471,6 +471,40 @@ export type ConvertibleTextSubtitleCodec = (typeof CONVERTIBLE_TEXT_SUBTITLE_COD
 export const CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET: ReadonlySet<ConvertibleTextSubtitleCodec> =
   new Set<ConvertibleTextSubtitleCodec>(CONVERTIBLE_TEXT_SUBTITLE_CODECS);
 
+/** Audio codecs that FFmpeg's Matroska muxer cannot stream-copy and must transcode. */
+const MATROSKA_INCOMPATIBLE_AUDIO_CODECS = [
+  'cook',
+  'sipr',
+  'atrac3',
+  'atrac3p',
+  'ra_144',
+  'ra_288',
+  'ralf'
+] as const;
+export type MatroskaIncompatibleAudioCodec = (typeof MATROSKA_INCOMPATIBLE_AUDIO_CODECS)[number];
+const MATROSKA_INCOMPATIBLE_AUDIO_CODEC_SET: ReadonlySet<MatroskaIncompatibleAudioCodec> = new Set(
+  MATROSKA_INCOMPATIBLE_AUDIO_CODECS
+);
+
+/** Returns true when `codec` is a RealAudio/Matroska-incompatible codec requiring transcoding. */
+export function isMatroskaIncompatibleAudioCodec(
+  codec: string
+): codec is MatroskaIncompatibleAudioCodec {
+  return MATROSKA_INCOMPATIBLE_AUDIO_CODEC_SET.has(codec as MatroskaIncompatibleAudioCodec);
+}
+
+/** Legacy video codecs automatically transcoded to H.264 for MKV/Plex Direct Play compatibility. */
+const LEGACY_TRANSCODE_VIDEO_CODECS = ['rv10', 'rv20', 'rv30', 'rv40'] as const;
+export type LegacyTranscodeVideoCodec = (typeof LEGACY_TRANSCODE_VIDEO_CODECS)[number];
+const LEGACY_TRANSCODE_VIDEO_CODEC_SET: ReadonlySet<LegacyTranscodeVideoCodec> = new Set(
+  LEGACY_TRANSCODE_VIDEO_CODECS
+);
+
+/** Returns true when `codec` is a legacy RealVideo codec requiring H.264 transcoding. */
+export function isLegacyTranscodeVideoCodec(codec: string): codec is LegacyTranscodeVideoCodec {
+  return LEGACY_TRANSCODE_VIDEO_CODEC_SET.has(codec as LegacyTranscodeVideoCodec);
+}
+
 /** Resolution normalization map (lowercased input -> Plex bracket tag). */
 export const RESOLUTION_TAG_MAP = {
   '480p': '480p',
@@ -665,6 +699,7 @@ export const ETA_WORK_TYPES = [
   'scan_probe',
   'volumedetect',
   'loudnorm_p1',
+  'remux_video_transcode',
   'remux_loudnorm',
   'remux_peak_gain',
   'remux_copy',
@@ -735,6 +770,7 @@ export const ETA_DEFAULT_COLD_RATES: Readonly<Record<(typeof ETA_WORK_TYPES)[num
   scan_probe: 3,
   volumedetect: 30,
   loudnorm_p1: 1,
+  remux_video_transcode: 0.5,
   remux_loudnorm: 1.4,
   remux_peak_gain: 2.5,
   remux_copy: DEFAULT_REMUX_COPY_MIB_PER_SEC * BYTES_PER_MIB,

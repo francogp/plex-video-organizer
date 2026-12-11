@@ -5,6 +5,7 @@ const BYTES_PER_MIB = 1024 * 1024;
 
 export const ETA_WORK_TYPE_SHORT_LABELS: Readonly<Record<EtaWorkType, string>> = {
   loudnorm_p1: 'Pass 1',
+  remux_video_transcode: 'Transcode',
   remux_loudnorm: 'Pass 2',
   remux_peak_gain: 'Peak',
   remux_copy: 'Copy',

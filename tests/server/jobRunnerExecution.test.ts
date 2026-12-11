@@ -8,11 +8,18 @@ import {
   asClientId,
   asImdbId,
   asIso639_2Code,
+  asItemId,
+  asJobId,
   asTvdbId,
   type MediaProbeSummary,
+  type ScannedItem,
   type SseProgressEvent
 } from '../../src/domain/types.ts';
 import { loadConfig } from '../../src/server/config.ts';
+import {
+  buildIdleEtaSimulationSnapshot,
+  executeMoveJob
+} from '../../src/server/services/jobExecutionService.ts';
 
 const MOCK_PROBE: MediaProbeSummary = {
   formatName: 'matroska',
@@ -2280,6 +2287,167 @@ describe('JobRunner execution pipeline', () => {
       expect(rescannedAuto.trackSelection.skipAutoSubtitles).toBe(true);
       expect(searchSubsSpy).not.toHaveBeenCalled();
       expect(downloadSubSpy).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('classifies legacy RealMedia ETA work types in resolveRemuxSpec and logs Transcoding stage in executeMoveJob', async () => {
+    const baseItem: ScannedItem = {
+      id: asItemId('rmvb-eta-1'),
+      sourcePath: '/input/Spartacus.s01e02.rmvb',
+      relativePath: 'Spartacus.s01e02.rmvb',
+      fileName: 'Spartacus.s01e02.rmvb',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      include: true,
+      parsedTitle: 'Spartacus',
+      tags: [],
+      probe: {
+        formatName: 'rm',
+        durationSeconds: 3000,
+        sizeBytes: 200_000_000,
+        bitrateBps: 500_000,
+        videoStreams: [{ index: 1, codecName: 'rv40', width: 624, height: 352 }],
+        audioStreams: [
+          {
+            index: 0,
+            streamOrder: 0,
+            codecName: 'cook',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      episodeOrder: 'aired',
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-rmvb-exec-'));
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const tvDir = path.join(tmpDir, 'tv');
+      const backupDir = path.join(tmpDir, 'backup');
+      const configDir = path.join(tmpDir, 'config');
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(tvDir, { recursive: true });
+      await fs.mkdir(backupDir, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+
+      const peakRmvbItem: ScannedItem = {
+        ...baseItem,
+        id: asItemId('rmvb-eta-2'),
+        trackSelection: {
+          ...baseItem.trackSelection,
+          audioNormalization: { mode: 'peak', codec: 'auto', downmixStereo: false }
+        }
+      };
+      const audioOnlyCookItem: ScannedItem = {
+        ...baseItem,
+        id: asItemId('rmvb-eta-3'),
+        probe: {
+          ...baseItem.probe,
+          videoStreams: [{ index: 1, codecName: 'h264', width: 1920, height: 1080 }]
+        }
+      };
+      const modernCopyItem: ScannedItem = {
+        ...baseItem,
+        id: asItemId('rmvb-eta-4'),
+        probe: {
+          ...baseItem.probe,
+          videoStreams: [{ index: 1, codecName: 'h264', width: 1920, height: 1080 }],
+          audioStreams: [
+            {
+              index: 0,
+              streamOrder: 0,
+              codecName: 'aac',
+              language: asIso639_2Code('eng'),
+              channels: 2,
+              isDefault: true
+            }
+          ]
+        }
+      };
+
+      const simSnap = await buildIdleEtaSimulationSnapshot({
+        configDir,
+        items: [baseItem, peakRmvbItem, audioOnlyCookItem, modernCopyItem],
+        conflictResolutions: {}
+      });
+      const stepTypesByItemId = new Map(
+        simSnap.slots
+          .flatMap((slot) => slot.items)
+          .map((simItem) => [simItem.itemId, simItem.steps.map((s) => s.workType)])
+      );
+      expect(stepTypesByItemId.get(baseItem.id)).toContain('remux_video_transcode');
+      expect(stepTypesByItemId.get(peakRmvbItem.id)).toContain('remux_video_transcode');
+      expect(stepTypesByItemId.get(audioOnlyCookItem.id)).toContain('remux_peak_gain');
+      expect(stepTypesByItemId.get(modernCopyItem.id)).toContain('remux_copy');
+
+      const srcPath = path.join(inputDir, 'Spartacus.s01e02.rmvb');
+      await fs.writeFile(srcPath, 'rmvb-data');
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        BACKUP_DIR: backupDir,
+        MOVIES_DIR: path.join(tmpDir, 'movies'),
+        ANIMATED_MOVIES_DIR: path.join(tmpDir, 'amovies'),
+        TV_SHOWS_DIR: tvDir,
+        ANIMATED_SERIES_DIR: path.join(tmpDir, 'aseries')
+      });
+
+      const logs: string[] = [];
+      const stages: string[] = [];
+      const destPath = path.join(tvDir, 'Spartacus (2010)', 'Season 01', 'Spartacus.mkv');
+      let completedCount = 0;
+
+      await executeMoveJob({
+        config: cfg,
+        jobId: asJobId('job-rmvb'),
+        toProcess: [{ ...baseItem, sourcePath: srcPath }],
+        projectedByItemId: { [baseItem.id]: destPath },
+        conflictResolutions: {},
+        existingCollisionByItemId: {},
+        isCancelled: () => false,
+        createChildTracker: () => () => undefined,
+        onLog: (_level, msg) => logs.push(msg),
+        onProgress: (ev) => {
+          if (ev.stageLabel) {
+            stages.push(ev.stageLabel);
+          }
+        },
+        onFinalizeMovedItems: async () => undefined,
+        onComplete: async (movedCount) => {
+          completedCount = movedCount;
+        },
+        onError: async (msg) => {
+          throw new Error(msg);
+        }
+      });
+
+      expect(completedCount).toBe(1);
+      expect(stages).toContain('Transcoding');
+      expect(
+        logs.some((l) =>
+          l.includes(
+            'Transcoding legacy codecs (rv40 -> h264, cook -> aac) for Spartacus.s01e02.rmvb'
+          )
+        )
+      ).toBe(true);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

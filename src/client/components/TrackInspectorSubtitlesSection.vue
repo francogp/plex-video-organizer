@@ -23,14 +23,23 @@ const props = defineProps<{
   readonly includedInternalSubtitles: readonly number[];
   readonly externalSubtitleOrder: readonly string[];
   readonly skipAutoSubtitles: boolean;
+  readonly isBulkMode?: boolean;
 }>();
 
 const emit = defineEmits<{
   'set-merge-mode': [mode: SubtitleMergeMode];
   'toggle-internal': [streamOrder: number, checked: boolean];
   'move-external': [idx: number, delta: -1 | 1];
+  'toggle-external': [extPath: string, checked: boolean];
   'toggle-skip-auto-subtitles': [skip: boolean];
 }>();
+
+interface DisplayExternalSubtitleRow {
+  readonly path: string;
+  readonly sub: ExternalSubtitleFile;
+  readonly included: boolean;
+  readonly includedIndex: number;
+}
 
 const internalStreamsExpanded = ref(false);
 const extSubsListRef = ref<HTMLElement | null>(null);
@@ -58,6 +67,54 @@ const externalSubByPath = computed(() => {
   return map;
 });
 
+const displayExternalSubtitles = computed<readonly DisplayExternalSubtitleRow[]>(() => {
+  const rows: DisplayExternalSubtitleRow[] = [];
+  const includedSet = new Set<string>();
+
+  for (const extPath of props.externalSubtitleOrder) {
+    if (includedSet.has(extPath)) {
+      continue;
+    }
+    const sub = externalSubByPath.value.get(extPath);
+    if (!sub) {
+      continue;
+    }
+    includedSet.add(extPath);
+    rows.push({
+      path: extPath,
+      sub,
+      included: true,
+      includedIndex: rows.length
+    });
+  }
+
+  for (const sub of props.externalSubtitles) {
+    if (includedSet.has(sub.path)) {
+      continue;
+    }
+    rows.push({
+      path: sub.path,
+      sub,
+      included: false,
+      includedIndex: -1
+    });
+  }
+
+  return rows;
+});
+
+const includedExternalCount = computed<number>(
+  () => displayExternalSubtitles.value.filter((row) => row.included).length
+);
+
+const externalBadgeLabel = computed<string>(() => {
+  const total = displayExternalSubtitles.value.length;
+  const included = includedExternalCount.value;
+  return included < total
+    ? `External: ${String(included)}/${String(total)}`
+    : `External: ${String(total)}`;
+});
+
 function mergeModeDescription(mode: SubtitleMergeMode): string {
   switch (mode) {
     case 'keep-and-add': {
@@ -67,7 +124,7 @@ function mergeModeDescription(mode: SubtitleMergeMode): string {
       return 'Replaces embedded subtitles with external subtitle files when available.';
     }
     case 'selected-only': {
-      return 'Includes only the embedded subtitles you check below plus external files.';
+      return 'Includes only the embedded and external subtitles you check below.';
     }
   }
 }
@@ -86,7 +143,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
       <h3>Subtitle Merge Strategy</h3>
       <div class="vo-sub-counts">
         <span class="vo-badge">Internal: {{ props.subtitleStreams.length }}</span>
-        <span class="vo-badge">External: {{ props.externalSubtitles.length }}</span>
+        <span class="vo-badge">{{ externalBadgeLabel }}</span>
       </div>
     </div>
 
@@ -171,7 +228,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
       </div>
 
       <div
-        v-if="props.subtitleStreams.length > 0 || props.externalSubtitleOrder.length > 0"
+        v-if="props.subtitleStreams.length > 0 || displayExternalSubtitles.length > 0"
         class="vo-operator-row vo-sub-rail-body"
       >
         <div
@@ -224,40 +281,60 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           </div>
         </Transition>
 
-        <div v-if="props.externalSubtitleOrder.length > 0" ref="extSubsListRef" class="vo-sub-list">
+        <p v-if="props.isBulkMode && displayExternalSubtitles.length > 0" class="vo-hint">
+          External subtitle selection and order apply per individual item and are disabled in bulk
+          edit mode.
+        </p>
+
+        <div v-if="displayExternalSubtitles.length > 0" ref="extSubsListRef" class="vo-sub-list">
           <div
-            v-for="(extPath, idx) in props.externalSubtitleOrder"
-            :key="extPath"
+            v-for="(row, rowIdx) in displayExternalSubtitles"
+            :key="row.path"
             class="vo-ext-row"
+            :class="{ 'vo-ext-row--excluded': !row.included }"
           >
             <div class="vo-actions vo-ext-actions">
+              <label :for="`sub-ext-include-${String(rowIdx)}`" class="vo-ext-check-label">
+                <input
+                  :id="`sub-ext-include-${String(rowIdx)}`"
+                  type="checkbox"
+                  :checked="row.included"
+                  :disabled="Boolean(props.isBulkMode)"
+                  :aria-label="`Include external subtitle ${row.path}`"
+                  @change="
+                    emit('toggle-external', row.path, ($event.target as HTMLInputElement).checked)
+                  "
+                />
+              </label>
               <button
-                :id="`sub-ext-up-${String(idx)}`"
+                :id="`sub-ext-up-${String(rowIdx)}`"
                 type="button"
                 class="vo-btn vo-btn--xs"
-                :disabled="idx === 0"
+                :disabled="Boolean(props.isBulkMode) || !row.included || row.includedIndex <= 0"
                 title="Move up"
-                @click="handleMoveExternal(idx, -1)"
+                @click="handleMoveExternal(row.includedIndex, -1)"
               >
                 <span aria-hidden="true">↑</span> Up
               </button>
               <button
-                :id="`sub-ext-down-${String(idx)}`"
+                :id="`sub-ext-down-${String(rowIdx)}`"
                 type="button"
                 class="vo-btn vo-btn--xs"
-                :disabled="idx === props.externalSubtitleOrder.length - 1"
+                :disabled="
+                  Boolean(props.isBulkMode) ||
+                  !row.included ||
+                  row.includedIndex >= includedExternalCount - 1
+                "
                 title="Move down"
-                @click="handleMoveExternal(idx, 1)"
+                @click="handleMoveExternal(row.includedIndex, 1)"
               >
                 <span aria-hidden="true">↓</span> Down
               </button>
             </div>
             <span class="vo-mono vo-ext-path">
-              {{ idx + 1 }}.
-              <span v-if="externalSubByPath.get(extPath)" class="vo-badge vo-mono">{{
-                externalSubByPath.get(extPath)!.language
-              }}</span>
-              {{ extPath }}
+              {{ row.included ? `${String(row.includedIndex + 1)}.` : '—' }}
+              <span class="vo-badge vo-mono">{{ row.sub.language }}</span>
+              {{ row.path }}
             </span>
           </div>
         </div>
@@ -375,5 +452,15 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
   font-size: var(--vo-text-xs);
   flex: 1 1 200px;
   overflow-wrap: anywhere;
+}
+
+.vo-ext-check-label {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.vo-ext-row--excluded {
+  opacity: 0.55;
 }
 </style>

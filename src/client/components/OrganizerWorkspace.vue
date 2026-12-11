@@ -161,8 +161,9 @@ const activeJobSummaryText = computed<string>(() => {
   }
   const etaText = formatEta(job.etaSeconds, job.etaState);
   const etaPart = etaText ? ` · ${etaText}` : '';
-  const stagePart = job.stageLabel ? ` · ${job.stageLabel}` : '';
-  return `${label} (${job.jobId}) · ${String(job.completedItems)}/${String(job.totalItems)} (${String(job.currentPercent)}%)${etaPart}${stagePart}`;
+  const cleanStage = job.stageLabel ? job.stageLabel.replace(/\s+\(\d+\/\d+\)$/, '').trim() : '';
+  const stagePart = cleanStage ? ` · ${cleanStage}` : '';
+  return `${label} (${job.jobId})${etaPart}${stagePart}`;
 });
 </script>
 

@@ -17,6 +17,7 @@ import {
   measureLoudnormPass1,
   normalizeSubtitleToUtf8,
   probeMedia,
+  resolveAutoTranscodePlan,
   runFfmpegRemux
 } from '../../src/server/services/media/ffmpegRunner.ts';
 
@@ -987,5 +988,146 @@ describe('ffmpegRunner', () => {
       const edgeReserveIdx = edgeArgs.indexOf('-reserve_index_space');
       expect(edgeArgs[edgeReserveIdx + 1]).toBe('131072');
     }
+  });
+
+  it('auto-transcodes legacy RealMedia codecs (rv40->h264, cook/atrac3->aac) with selective copy and explicit codec override', () => {
+    const rmvbItem: ScannedItem = {
+      id: asItemId('i-rmvb'),
+      sourcePath: '/input/Spartacus.s01e02.rmvb',
+      relativePath: 'Spartacus.s01e02.rmvb',
+      fileName: 'Spartacus.s01e02.rmvb',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      include: true,
+      parsedTitle: 'Spartacus',
+      tags: [],
+      probe: {
+        formatName: 'rm',
+        durationSeconds: 3180,
+        sizeBytes: 183_000_000,
+        bitrateBps: 459_000,
+        videoStreams: [{ index: 1, codecName: 'rv40', width: 624, height: 352 }],
+        audioStreams: [
+          {
+            index: 0,
+            streamOrder: 0,
+            codecName: 'cook',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            sampleRateHz: 22_050,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      episodeOrder: 'aired',
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const plan = resolveAutoTranscodePlan(rmvbItem);
+    expect(plan).toEqual({
+      video: { from: 'rv40', to: 'h264' },
+      audio: [{ streamOrder: 0, from: 'cook', to: 'aac' }],
+      summary: 'rv40 -> h264, cook -> aac'
+    });
+
+    const rmvbArgs = buildFfmpegRemuxArgs(rmvbItem, '/input/out.tmp.mkv', [], undefined, {
+      videoThreads: 2
+    });
+    expect(rmvbArgs).toContain('-fflags');
+    expect(rmvbArgs).toContain('+genpts');
+    expect(rmvbArgs).not.toContain('mpeg4_unpack_bframes');
+    expect(rmvbArgs).not.toContain('copy');
+    const threadsIdx = rmvbArgs.indexOf('-threads');
+    expect(rmvbArgs[threadsIdx + 1]).toBe('2');
+    expect(rmvbArgs).toContain('libx264');
+    expect(rmvbArgs).toContain('-fps_mode');
+    expect(rmvbArgs).toContain('passthrough');
+    expect(rmvbArgs).toContain('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    expect(rmvbArgs).toContain('-c:a:0');
+    expect(rmvbArgs).toContain('aac');
+    expect(rmvbArgs).toContain('-b:a:0');
+    expect(rmvbArgs).toContain('128k');
+    expect(rmvbArgs).toContain('-ar:a:0');
+    expect(rmvbArgs).toContain('48000');
+
+    // Mixed tracks: cook transcodes to aac while mp3 stays stream-copied
+    const mixedArgs = buildFfmpegRemuxArgs(
+      {
+        ...rmvbItem,
+        probe: {
+          ...rmvbItem.probe,
+          audioStreams: [
+            rmvbItem.probe.audioStreams[0]!,
+            {
+              index: 2,
+              streamOrder: 1,
+              codecName: 'mp3',
+              language: asIso639_2Code('spa'),
+              channels: 2,
+              sampleRateHz: 48_000,
+              isDefault: false
+            }
+          ]
+        },
+        trackSelection: {
+          ...rmvbItem.trackSelection,
+          audioTracks: [
+            { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true },
+            { streamOrder: 1, include: true, language: asIso639_2Code('spa'), isDefault: false }
+          ]
+        }
+      },
+      '/input/mixed.tmp.mkv',
+      []
+    );
+    expect(mixedArgs[mixedArgs.indexOf('-c:a:0') + 1]).toBe('aac');
+    expect(mixedArgs[mixedArgs.indexOf('-c:a:1') + 1]).toBe('copy');
+
+    // Explicit AudioOutputCodec ('flac') + peak normalization on rv40 + atrac3
+    const explicitArgs = buildFfmpegRemuxArgs(
+      {
+        ...rmvbItem,
+        probe: {
+          ...rmvbItem.probe,
+          audioStreams: [
+            {
+              ...rmvbItem.probe.audioStreams[0]!,
+              codecName: 'atrac3',
+              sampleRateHz: 44_100
+            }
+          ],
+          audioAnalysis: [
+            {
+              streamOrder: 0,
+              meanVolumeDb: -18,
+              maxVolumeDb: -6,
+              suggestion: 'peak-gain',
+              recommendedGainDb: 5
+            }
+          ]
+        },
+        trackSelection: {
+          ...rmvbItem.trackSelection,
+          audioNormalization: { mode: 'peak', codec: 'flac', downmixStereo: false }
+        }
+      },
+      '/input/explicit.tmp.mkv',
+      []
+    );
+    expect(explicitArgs).toContain('libx264');
+    expect(explicitArgs[explicitArgs.indexOf('-c:a:0') + 1]).toBe('flac');
+    expect(explicitArgs).not.toContain('-ar:a:0');
   });
 });

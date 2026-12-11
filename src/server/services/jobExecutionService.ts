@@ -55,6 +55,7 @@ import {
   measureLoudnormPass1,
   normalizeSubtitleToUtf8,
   probeMedia,
+  resolveAutoTranscodePlan,
   runFfmpegRemux,
   type FfmpegRemuxOptions,
   type LoudnormMeasurements
@@ -124,17 +125,29 @@ function resolveTrackChannelProfile(
 }
 
 function resolveRemuxSpec(item: ScannedItem): {
-  readonly workType: Extract<EtaWorkType, 'remux_loudnorm' | 'remux_peak_gain' | 'remux_copy'>;
+  readonly workType: Extract<
+    EtaWorkType,
+    'remux_video_transcode' | 'remux_loudnorm' | 'remux_peak_gain' | 'remux_copy'
+  >;
   readonly profile: EtaChannelProfile;
   readonly totalUnits: number;
   readonly trackCount: number;
 } {
+  const autoTranscode = resolveAutoTranscodePlan(item);
   const mode = item.trackSelection.audioNormalization?.mode ?? 'copy';
   const includedTracks = item.trackSelection.audioTracks.filter((t) => t.include);
   const trackCount = Math.max(1, includedTracks.length);
   const durationSec = Math.max(1, item.probe.durationSeconds);
   const sizeBytes = Math.max(1, item.probe.sizeBytes);
   const profile = resolveDominantAudioProfile(item);
+  if (autoTranscode.video) {
+    return {
+      workType: 'remux_video_transcode',
+      profile: 'default',
+      totalUnits: durationSec,
+      trackCount: 1
+    };
+  }
   if (mode === 'loudnorm') {
     return {
       workType: 'remux_loudnorm',
@@ -143,7 +156,7 @@ function resolveRemuxSpec(item: ScannedItem): {
       trackCount
     };
   }
-  if (mode === 'peak') {
+  if (mode === 'peak' || autoTranscode.audio.length > 0) {
     return {
       workType: 'remux_peak_gain',
       profile,
@@ -340,12 +353,141 @@ async function pruneEmptyOldParentDirs(config: AppConfig, oldFilePath: string): 
   }
 }
 
+async function resolveJobItemInputs(options: {
+  readonly config: AppConfig;
+  readonly jobId: JobId;
+  readonly item: ScannedItem;
+}): Promise<{
+  readonly resolvedItem: ScannedItem;
+  readonly tempMkvPath: string;
+  readonly subInputs: readonly {
+    readonly sub: ScannedItem['externalSubtitles'][number];
+    readonly inputPath: string;
+  }[];
+  readonly tempCreatedSubs: readonly string[];
+}> {
+  const { config, jobId, item } = options;
+  const resolvedSourcePath = await resolvePortableInputPath(
+    config,
+    item.sourcePath,
+    item.relativePath
+  );
+  const resolvedSubByStoredPath = new Map<string, (typeof item.externalSubtitles)[number]>();
+  const resolvedExternalSubtitles = await Promise.all(
+    item.externalSubtitles.map(async (sub) => {
+      const resolvedSubPath = await resolvePortableInputPath(config, sub.path, sub.relativePath);
+      const resolvedSub = resolvedSubPath === sub.path ? sub : { ...sub, path: resolvedSubPath };
+      resolvedSubByStoredPath.set(sub.path, resolvedSub);
+      return resolvedSub;
+    })
+  );
+  const resolvedItem: ScannedItem = {
+    ...item,
+    sourcePath: resolvedSourcePath,
+    externalSubtitles: resolvedExternalSubtitles
+  };
+  const sourceDir = path.dirname(resolvedItem.sourcePath);
+  const baseNoExt = path.basename(resolvedItem.sourcePath, path.extname(resolvedItem.sourcePath));
+  const serverTag = resolveServerTag(config.serverId);
+  const tempMkvPath = path.join(
+    sourceDir,
+    buildOrganizingTempFileName(baseNoExt, serverTag, jobId, resolvedItem.id)
+  );
+  const subInputs: {
+    readonly sub: ScannedItem['externalSubtitles'][number];
+    readonly inputPath: string;
+  }[] = [];
+  const tempCreatedSubs: string[] = [];
+  for (const subPath of resolvedItem.trackSelection.externalSubtitleOrder) {
+    const subObj = resolvedSubByStoredPath.get(subPath);
+    if (!subObj) {
+      continue;
+    }
+    const normalized = await normalizeSubtitleToUtf8(subObj, sourceDir);
+    if (normalized.tempCreated) {
+      tempCreatedSubs.push(normalized.tempCreated);
+    }
+    subInputs.push({ sub: subObj, inputPath: normalized.inputPath });
+  }
+  return { resolvedItem, tempMkvPath, subInputs, tempCreatedSubs };
+}
+
+async function runRemuxWithTimestampFallback(options: {
+  readonly resolvedItem: ScannedItem;
+  readonly tempMkvPath: string;
+  readonly subInputs: readonly {
+    readonly sub: ScannedItem['externalSubtitles'][number];
+    readonly inputPath: string;
+  }[];
+  readonly loudnormByStreamOrder: ReadonlyMap<number, LoudnormMeasurements> | undefined;
+  readonly videoThreads: number | undefined;
+  readonly isCancelled: () => boolean;
+  readonly onLog: (level: LogLevel, message: string) => void;
+  readonly invokeRemux: (remuxArgs: readonly string[]) => Promise<void>;
+}): Promise<void> {
+  const {
+    resolvedItem,
+    tempMkvPath,
+    subInputs,
+    loudnormByStreamOrder,
+    videoThreads,
+    isCancelled,
+    onLog,
+    invokeRemux
+  } = options;
+  const baseRemuxOptions: FfmpegRemuxOptions | undefined = videoThreads
+    ? { videoThreads }
+    : undefined;
+  const args = buildFfmpegRemuxArgs(
+    resolvedItem,
+    tempMkvPath,
+    subInputs,
+    loudnormByStreamOrder,
+    baseRemuxOptions
+  );
+  try {
+    await invokeRemux(args);
+  } catch (remuxErr) {
+    if (isCancelled() || !isMissingTimestampRemuxError(remuxErr)) {
+      throw remuxErr;
+    }
+    const fallbackOptions: FfmpegRemuxOptions | null = !args.includes('+genpts')
+      ? { forceGenpts: true, ...(videoThreads ? { videoThreads } : {}) }
+      : args.includes('mpeg4_unpack_bframes')
+        ? {
+            forceGenpts: true,
+            disableMpeg4UnpackBframes: true,
+            ...(videoThreads ? { videoThreads } : {})
+          }
+        : null;
+    if (!fallbackOptions) {
+      throw remuxErr;
+    }
+    try {
+      await fs.rm(tempMkvPath, { force: true });
+    } catch (rmErr) {
+      const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
+      onLog('warn', `Failed to remove partial temp file "${tempMkvPath}": ${msg}`);
+    }
+    onLog('info', `Retrying remux for ${resolvedItem.fileName} with timestamp recovery...`);
+    const fallbackArgs = buildFfmpegRemuxArgs(
+      resolvedItem,
+      tempMkvPath,
+      subInputs,
+      loudnormByStreamOrder,
+      fallbackOptions
+    );
+    await invokeRemux(fallbackArgs);
+  }
+}
+
 async function processSingleJobItem(options: {
   readonly config: AppConfig;
   readonly jobId: JobId;
   readonly attempt: JobRetryAttempt;
   readonly item: ScannedItem;
   readonly slot: number;
+  readonly workerCount: number;
   readonly destPath: string;
   readonly allowOverwrite: boolean;
   readonly oldExistingPath: string | undefined;
@@ -367,6 +509,7 @@ async function processSingleJobItem(options: {
     attempt,
     item,
     slot,
+    workerCount,
     destPath,
     allowOverwrite,
     oldExistingPath,
@@ -378,57 +521,34 @@ async function processSingleJobItem(options: {
     onProgress
   } = options;
 
-  const resolvedSourcePath = await resolvePortableInputPath(
+  const { resolvedItem, tempMkvPath, subInputs, tempCreatedSubs } = await resolveJobItemInputs({
     config,
-    item.sourcePath,
-    item.relativePath
-  );
-  const resolvedSubByStoredPath = new Map<string, (typeof item.externalSubtitles)[number]>();
-  const resolvedExternalSubtitles = await Promise.all(
-    item.externalSubtitles.map(async (sub) => {
-      const resolvedSubPath = await resolvePortableInputPath(config, sub.path, sub.relativePath);
-      const resolvedSub = resolvedSubPath === sub.path ? sub : { ...sub, path: resolvedSubPath };
-      resolvedSubByStoredPath.set(sub.path, resolvedSub);
-      return resolvedSub;
-    })
-  );
-  const resolvedItem: ScannedItem = {
-    ...item,
-    sourcePath: resolvedSourcePath,
-    externalSubtitles: resolvedExternalSubtitles
-  };
+    jobId,
+    item
+  });
+  createdTempSubs.push(...tempCreatedSubs);
 
-  const sourceDir = path.dirname(resolvedItem.sourcePath);
-  const baseNoExt = path.basename(resolvedItem.sourcePath, path.extname(resolvedItem.sourcePath));
-  const serverTag = resolveServerTag(config.serverId);
-  const tempMkvPath = path.join(
-    sourceDir,
-    buildOrganizingTempFileName(baseNoExt, serverTag, jobId, resolvedItem.id)
-  );
-
-  const subInputs: {
-    readonly sub: (typeof item.externalSubtitles)[number];
-    readonly inputPath: string;
-  }[] = [];
-  for (const subPath of resolvedItem.trackSelection.externalSubtitleOrder) {
-    const subObj = resolvedSubByStoredPath.get(subPath);
-    if (!subObj) {
-      continue;
-    }
-    const normalized = await normalizeSubtitleToUtf8(subObj, sourceDir);
-    if (normalized.tempCreated) {
-      createdTempSubs.push(normalized.tempCreated);
-    }
-    subInputs.push({ sub: subObj, inputPath: normalized.inputPath });
-  }
+  const autoTranscode = resolveAutoTranscodePlan(resolvedItem);
+  const hasAutoTranscode = Boolean(autoTranscode.video) || autoTranscode.audio.length > 0;
+  const videoThreads = autoTranscode.video
+    ? Math.max(1, Math.floor(os.cpus().length / Math.max(1, workerCount)))
+    : undefined;
+  const initialStageLabel = hasAutoTranscode ? 'Transcoding' : 'Remuxing';
 
   onProgress(
     { slot, itemId: resolvedItem.id, fileName: resolvedItem.fileName, percent: 0 },
     0,
     'remuxing',
-    'Remuxing'
+    initialStageLabel
   );
-  onLog('info', `Remuxing ${resolvedItem.fileName} -> ${path.basename(destPath)}`);
+  if (hasAutoTranscode) {
+    onLog(
+      'info',
+      `Transcoding legacy codecs (${autoTranscode.summary}) for ${resolvedItem.fileName} -> ${path.basename(destPath)}`
+    );
+  } else {
+    onLog('info', `Remuxing ${resolvedItem.fileName} -> ${path.basename(destPath)}`);
+  }
 
   const norm = resolvedItem.trackSelection.audioNormalization;
   const hasLoudnorm = norm?.mode === 'loudnorm';
@@ -479,7 +599,9 @@ async function processSingleJobItem(options: {
     }
   );
 
-  const remuxStageLabel = hasLoudnorm ? 'Loudnorm Pass 2/2 (Remuxing)' : 'Remuxing';
+  const remuxStageLabel = hasLoudnorm
+    ? `Loudnorm Pass 2/2 (${initialStageLabel})`
+    : initialStageLabel;
   const invokeRemux = (remuxArgs: readonly string[]): Promise<void> =>
     runFfmpegRemux(
       remuxArgs,
@@ -510,38 +632,17 @@ async function processSingleJobItem(options: {
       createChildTracker()
     );
 
-  const args = buildFfmpegRemuxArgs(resolvedItem, tempMkvPath, subInputs, loudnormByStreamOrder);
   try {
-    try {
-      await invokeRemux(args);
-    } catch (remuxErr) {
-      if (isCancelled() || !isMissingTimestampRemuxError(remuxErr)) {
-        throw remuxErr;
-      }
-      const fallbackOptions: FfmpegRemuxOptions | null = !args.includes('+genpts')
-        ? { forceGenpts: true }
-        : args.includes('mpeg4_unpack_bframes')
-          ? { forceGenpts: true, disableMpeg4UnpackBframes: true }
-          : null;
-      if (!fallbackOptions) {
-        throw remuxErr;
-      }
-      try {
-        await fs.rm(tempMkvPath, { force: true });
-      } catch (rmErr) {
-        const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
-        onLog('warn', `Failed to remove partial temp file "${tempMkvPath}": ${msg}`);
-      }
-      onLog('info', `Retrying remux for ${resolvedItem.fileName} with timestamp recovery...`);
-      const fallbackArgs = buildFfmpegRemuxArgs(
-        resolvedItem,
-        tempMkvPath,
-        subInputs,
-        loudnormByStreamOrder,
-        fallbackOptions
-      );
-      await invokeRemux(fallbackArgs);
-    }
+    await runRemuxWithTimestampFallback({
+      resolvedItem,
+      tempMkvPath,
+      subInputs,
+      loudnormByStreamOrder,
+      videoThreads,
+      isCancelled,
+      onLog,
+      invokeRemux
+    });
 
     if (isCancelled()) {
       etaPredictor?.skipTask(remuxTaskId);
@@ -565,7 +666,15 @@ async function processSingleJobItem(options: {
       'Verifying'
     );
     onLog('info', `Verifying ${destFileName}...`);
-    await probeMedia(tempMkvPath);
+    const verifiedProbe = await probeMedia(tempMkvPath);
+    if (
+      autoTranscode.video &&
+      (verifiedProbe.videoStreams.length === 0 || verifiedProbe.durationSeconds <= 0)
+    ) {
+      throw new Error(
+        `Transcoded output verification failed for ${destFileName}: missing video stream or zero duration.`
+      );
+    }
 
     onProgress(
       { slot, itemId: resolvedItem.id, fileName: `${destFileName} · Moving` },
@@ -817,6 +926,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
           attempt,
           item,
           slot,
+          workerCount,
           destPath,
           allowOverwrite: conflictResolutions[item.id] === 'overwrite',
           oldExistingPath: existingCollisionByItemId[item.id],

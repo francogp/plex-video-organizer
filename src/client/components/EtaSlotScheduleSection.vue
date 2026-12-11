@@ -10,6 +10,7 @@ const PERCENT_SCALE = 100;
 
 const WORK_TYPE_KIND_CLASS: Readonly<Record<EtaWorkType, string>> = {
   loudnorm_p1: 'vo-slot-seg--p1',
+  remux_video_transcode: 'vo-slot-seg--p2',
   remux_loudnorm: 'vo-slot-seg--p2',
   remux_peak_gain: 'vo-slot-seg--peak',
   remux_copy: 'vo-slot-seg--peak',

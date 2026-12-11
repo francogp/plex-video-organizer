@@ -495,7 +495,7 @@ describe('subtitles & verifier tag recalculation', () => {
       undefined,
       osRestResults[0]?.remoteFileId
     );
-    expect(resolvedLink).toBe('https://dl.example/555.srt');
+    expect(resolvedLink).toEqual({ kind: 'resolved', url: 'https://dl.example/555.srt' });
 
     const subdlResults = await searchSubdlSubtitles(
       {
@@ -940,7 +940,38 @@ describe('subtitles & verifier tag recalculation', () => {
           },
           { ...cfg, openSubtitlesApiKey: undefined }
         )
-      ).rejects.toThrow('Could not resolve subtitle download URL');
+      ).rejects.toThrow('OPENSUBTITLES_API_KEY is not configured.');
+
+      await expect(
+        downloadSubtitleCandidateForItem(
+          scannedItem,
+          {
+            id: 'os-quota-1',
+            provider: 'opensubtitles-rest',
+            language: asIso639_2Code('spa'),
+            variant: 'neutral',
+            releaseName: 'a.srt',
+            downloadUrl: 'https://api.opensubtitles.com/api/v1/download?file_id=999',
+            remoteFileId: 999,
+            hashMatch: false,
+            score: 80
+          },
+          { ...cfg, openSubtitlesApiKey: 'os-key' },
+          {
+            fetchFn: async () =>
+              new Response(
+                JSON.stringify({
+                  message: 'You have downloaded your allowed 5 subtitles for 24h.',
+                  remaining: 0,
+                  reset_time: '23 hours and 42 minutes'
+                }),
+                { status: 406 }
+              )
+          }
+        )
+      ).rejects.toThrow(
+        'OpenSubtitles REST download failed (HTTP 406): You have downloaded your allowed 5 subtitles for 24h. (remaining: 0, reset: 23 hours and 42 minutes)'
+      );
 
       const emptyZip = buildMinimalZip('readme.txt', Buffer.from('no subs here'));
       await expect(
@@ -1136,7 +1167,7 @@ describe('subtitles & verifier tag recalculation', () => {
         undefined,
         -1
       )
-    ).resolves.toBeNull();
+    ).resolves.toMatchObject({ kind: 'error' });
     await expect(
       resolveOpenSubtitlesRestDownloadUrl(
         'https://api.opensubtitles.com/api/v1/download',
@@ -1145,7 +1176,7 @@ describe('subtitles & verifier tag recalculation', () => {
         undefined,
         901
       )
-    ).resolves.toBeNull();
+    ).resolves.toMatchObject({ kind: 'error' });
     await expect(
       resolveOpenSubtitlesRestDownloadUrl(
         'https://api.opensubtitles.com/api/v1/download',
@@ -1154,7 +1185,11 @@ describe('subtitles & verifier tag recalculation', () => {
         undefined,
         901
       )
-    ).resolves.toBeNull();
+    ).resolves.toEqual({
+      kind: 'error',
+      httpStatus: 404,
+      reason: 'OpenSubtitles REST download failed (HTTP 404).'
+    });
 
     const podnapisiRes = await searchPodnapisiSubtitles(
       {
@@ -1216,7 +1251,7 @@ describe('subtitles & verifier tag recalculation', () => {
         },
         902
       )
-    ).resolves.toBe('https://cdn.os/auth-sub.srt');
+    ).resolves.toEqual({ kind: 'resolved', url: 'https://cdn.os/auth-sub.srt' });
     expect(loginCount).toBe(2);
     expect(downloadAuthHeader).toBe('Bearer jwt-2');
 

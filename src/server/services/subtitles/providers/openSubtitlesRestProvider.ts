@@ -13,6 +13,7 @@ import {
 const OS_API_BASE_URL = 'https://api.opensubtitles.com/api/v1';
 const OS_USER_AGENT = 'plex-video-organizer v1.0';
 const HTTP_UNAUTHORIZED = 401;
+const MAX_ERROR_SNIPPET_LENGTH = 200;
 
 interface CachedAuthSession {
   readonly token: string;
@@ -48,7 +49,15 @@ interface OpenSubtitlesApiResponse {
 
 interface OpenSubtitlesDownloadResponse {
   readonly link?: string;
+  readonly message?: string;
+  readonly remaining?: number;
+  readonly reset_time?: string;
+  readonly reset_time_utc?: string;
 }
+
+export type OpenSubtitlesDownloadUrlResult =
+  | { readonly kind: 'resolved'; readonly url: string }
+  | { readonly kind: 'error'; readonly reason: string; readonly httpStatus?: number };
 
 /** Searches Spanish subtitles via the official OpenSubtitles REST v1 API when an API key is set. */
 export async function searchOpenSubtitlesRest(
@@ -180,6 +189,36 @@ async function postDownloadRequest(
   });
 }
 
+function formatOpenSubtitlesDownloadError(status: number, bodyText: string): string {
+  const trimmed = bodyText.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as OpenSubtitlesDownloadResponse;
+      const details: string[] = [];
+      if (typeof parsed.remaining === 'number') {
+        details.push(`remaining: ${String(parsed.remaining)}`);
+      }
+      const reset = parsed.reset_time?.trim() || parsed.reset_time_utc?.trim();
+      if (reset) {
+        details.push(`reset: ${reset}`);
+      }
+      const msg = parsed.message?.trim();
+      if (msg) {
+        const suffix = details.length > 0 ? ` (${details.join(', ')})` : '';
+        return `OpenSubtitles REST download failed (HTTP ${String(status)}): ${msg}${suffix}`;
+      }
+    } catch {
+      // Non-JSON response body; fall through to raw snippet.
+    }
+    const snippet =
+      trimmed.length > MAX_ERROR_SNIPPET_LENGTH
+        ? `${trimmed.slice(0, MAX_ERROR_SNIPPET_LENGTH)}...`
+        : trimmed;
+    return `OpenSubtitles REST download failed (HTTP ${String(status)}): ${snippet}`;
+  }
+  return `OpenSubtitles REST download failed (HTTP ${String(status)}).`;
+}
+
 /** Resolves a temporary download URL from an OpenSubtitles REST `remoteFileId` when present. */
 export async function resolveOpenSubtitlesRestDownloadUrl(
   downloadUrl: string,
@@ -187,15 +226,15 @@ export async function resolveOpenSubtitlesRestDownloadUrl(
   fetchFn: FetchLike = fetch,
   credentials?: OpenSubtitlesCredentials,
   remoteFileId?: number
-): Promise<string | null> {
+): Promise<OpenSubtitlesDownloadUrlResult> {
   if (remoteFileId === undefined) {
-    return downloadUrl;
+    return { kind: 'resolved', url: downloadUrl };
   }
   if (!apiKey) {
-    return null;
+    return { kind: 'error', reason: 'OPENSUBTITLES_API_KEY is not configured.' };
   }
   if (!Number.isInteger(remoteFileId) || remoteFileId <= 0) {
-    return null;
+    return { kind: 'error', reason: 'Invalid OpenSubtitles remote file_id.' };
   }
 
   let session = await getOrCreateAuthSession(apiKey, credentials, fetchFn);
@@ -206,9 +245,25 @@ export async function resolveOpenSubtitlesRestDownloadUrl(
       response = await postDownloadRequest(apiKey, remoteFileId, session, fetchFn);
     }
   }
+  const bodyText = await response.text();
   if (!response.ok) {
-    return null;
+    return {
+      kind: 'error',
+      httpStatus: response.status,
+      reason: formatOpenSubtitlesDownloadError(response.status, bodyText)
+    };
   }
-  const payload = (await response.json()) as OpenSubtitlesDownloadResponse;
-  return payload.link ?? null;
+  try {
+    const payload = JSON.parse(bodyText) as OpenSubtitlesDownloadResponse;
+    if (payload.link) {
+      return { kind: 'resolved', url: payload.link };
+    }
+  } catch {
+    // Malformed JSON on 2xx; handled by fallback reason below.
+  }
+  return {
+    kind: 'error',
+    httpStatus: response.status,
+    reason: formatOpenSubtitlesDownloadError(response.status, bodyText)
+  };
 }

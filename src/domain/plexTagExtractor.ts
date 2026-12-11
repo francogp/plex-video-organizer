@@ -1,4 +1,8 @@
-import { RESOLUTION_TAG_MAP, type ResolutionToken } from './constants.ts';
+import {
+  isLegacyTranscodeVideoCodec,
+  RESOLUTION_TAG_MAP,
+  type ResolutionToken
+} from './constants.ts';
 import { extractPrimaryAudioTag, hasEffectiveSpanishAudio } from './plexAudioTagExtractor.ts';
 import type { MediaProbeSummary, PlexTagContext } from './types.ts';
 
@@ -59,6 +63,9 @@ function inferResolutionFromProbe(probe?: MediaProbeSummary): string | undefined
 function extractVideoCodecTag(rawName: string, probe?: MediaProbeSummary): string | undefined {
   const codecName = probe?.videoStreams[0]?.codecName.toLowerCase();
   if (codecName) {
+    if (isLegacyTranscodeVideoCodec(codecName)) {
+      return 'H.264';
+    }
     const mapped = VIDEO_CODEC_TAG_MAP.get(codecName);
     if (mapped) {
       return mapped;

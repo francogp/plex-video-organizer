@@ -1,3 +1,4 @@
+import { isMatroskaIncompatibleAudioCodec } from './constants.ts';
 import type {
   AudioStreamInfo,
   MediaProbeSummary,
@@ -71,6 +72,9 @@ function formatAudioCodecLabel(
     return AUDIO_CODEC_TAG_MAP.get(overrideCodec) ?? overrideCodec.toUpperCase();
   }
   const baseCodec = stream.codecName.toLowerCase();
+  if (isMatroskaIncompatibleAudioCodec(baseCodec)) {
+    return 'AAC';
+  }
   const profileLower = `${stream.profile ?? ''} ${stream.title ?? ''}`.toLowerCase();
   const hasAtmos = profileLower.includes('atmos') || /\batmos\b/i.test(rawName);
   if (baseCodec === 'truehd') {

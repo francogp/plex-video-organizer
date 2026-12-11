@@ -113,13 +113,26 @@ function moveExternalSubtitle(idx: number, delta: -1 | 1): void {
   }
   const nextIdx = idx + delta;
   const list = [...draft.value.externalSubtitleOrder];
-  if (nextIdx < 0 || nextIdx >= list.length) {
+  if (idx < 0 || idx >= list.length || nextIdx < 0 || nextIdx >= list.length) {
     return;
   }
   const current = list[idx]!;
   list[idx] = list[nextIdx]!;
   list[nextIdx] = current;
   draft.value = { ...draft.value, externalSubtitleOrder: list };
+}
+
+function toggleExternalSubtitle(extPath: string, checked: boolean): void {
+  if (!draft.value) {
+    return;
+  }
+  const current = draft.value.externalSubtitleOrder;
+  const nextOrder = checked
+    ? current.includes(extPath)
+      ? current
+      : [...current, extPath]
+    : current.filter((p): boolean => p !== extPath);
+  draft.value = { ...draft.value, externalSubtitleOrder: nextOrder };
 }
 
 function handleSave(): void {
@@ -182,9 +195,11 @@ function handleSave(): void {
         :included-internal-subtitles="draft.includedInternalSubtitles"
         :external-subtitle-order="draft.externalSubtitleOrder"
         :skip-auto-subtitles="Boolean(draft.skipAutoSubtitles)"
+        :is-bulk-mode="isBulkMode"
         @set-merge-mode="setMergeMode"
         @toggle-internal="toggleInternalSubtitle"
         @move-external="moveExternalSubtitle"
+        @toggle-external="toggleExternalSubtitle"
         @toggle-skip-auto-subtitles="setSkipAutoSubtitles"
       />
     </template>

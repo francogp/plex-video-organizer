@@ -9,7 +9,7 @@ Backend Maintainers.
 ## Local Contracts
 
 - All adapters share `applyMediaTypeAndEpisodeParams` in `providerTypes.ts` and enforce strict request timeouts via `AbortSignal.timeout`.
-- `openSubtitlesRestProvider.ts` supports optional JWT login (`POST /api/v1/login`) with `OPENSUBTITLES_USERNAME` / `OPENSUBTITLES_PASSWORD` and `401` token refresh retry before `POST /api/v1/download`.
+- `openSubtitlesRestProvider.ts` supports optional JWT login (`POST /api/v1/login`) with `OPENSUBTITLES_USERNAME` / `OPENSUBTITLES_PASSWORD` and `401` token refresh retry before `POST /api/v1/download`, and returns the discriminated union `OpenSubtitlesDownloadUrlResult` (`kind: 'resolved' | 'error'`) from `resolveOpenSubtitlesRestDownloadUrl` to propagate HTTP status plus `message`, `remaining`, and `reset_time` / `reset_time_utc` on download failures.
 
 ## Key Files
 
