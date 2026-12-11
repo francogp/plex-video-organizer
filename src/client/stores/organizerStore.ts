@@ -162,7 +162,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
     applyThemeToDocument(theme.value);
   }
 
-  function applyServerState(state: OrganizerStatePayload): void {
+  function applyServerState(
+    state: OrganizerStatePayload,
+    options?: { readonly allowRevisionRollback?: boolean }
+  ): void {
+    if (options?.allowRevisionRollback === false && state.revision < revision.value) {
+      return;
+    }
     phase.value = state.phase;
     serverInitStatus.value = state.initStatus ?? 'ready';
     if (state.ffmpegVersion !== undefined) {
@@ -449,7 +455,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
       },
       onState: (payload): void => {
         lastSseActivityAt = performance.now();
-        applyServerState(payload);
+        applyServerState(payload, { allowRevisionRollback: false });
       },
       onProgress: (prog): void => {
         lastSseActivityAt = performance.now();
@@ -507,7 +513,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
             })
           })
         );
-        applyServerState(state);
+        applyServerState(state, { allowRevisionRollback: false });
       });
     } catch (err: unknown) {
       savedConflictResolutions.value = previous;
@@ -632,7 +638,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
           body: JSON.stringify({ revision: revision.value, patch })
         })
       );
-      applyServerState(next);
+      applyServerState(next, { allowRevisionRollback: false });
     });
   }
 
@@ -655,7 +661,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
             body: JSON.stringify({ revision: revision.value, itemIds, patch })
           })
         );
-        applyServerState(next);
+        applyServerState(next, { allowRevisionRollback: false });
       } finally {
         bulkMutationLabel.value = null;
       }
@@ -734,7 +740,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
       method: 'POST',
       body: JSON.stringify({ revision: revision.value, candidate })
     });
-    applyServerState(res.state);
+    applyServerState(res.state, { allowRevisionRollback: false });
     return res.downloaded;
   }
 
@@ -772,14 +778,16 @@ export const useOrganizerStore = defineStore('organizer', () => {
       method: 'POST',
       body: JSON.stringify({ force })
     });
-    applyServerState(next);
+    preflightConflicts.value = [];
+    preflightDiskSpace.value = [];
+    applyServerState(next, { allowRevisionRollback: false });
   }
 
   async function drainJob(): Promise<void> {
     const next = await requestJson<OrganizerStatePayload>('/api/jobs/drain', {
       method: 'POST'
     });
-    applyServerState(next);
+    applyServerState(next, { allowRevisionRollback: false });
   }
 
   async function fetchEtaSimulation(

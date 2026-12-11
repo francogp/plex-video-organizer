@@ -605,6 +605,16 @@ describe('StatusPanels', () => {
       stageText: 'Analyzing audio',
       displayName: 'Movie.mkv'
     });
+    expect(
+      parseTaskDisplay(
+        { slot: 0, fileName: 'Episode.mpg', stageLabel: 'Analyzing audio' },
+        'Fetching Spanish subtitles (32/249)'
+      )
+    ).toEqual({
+      slotLabel: 'Slot 1',
+      stageText: 'Analyzing audio',
+      displayName: 'Episode.mpg'
+    });
 
     expect(
       formatOverallBarLabel({
@@ -729,6 +739,7 @@ describe('StatusPanels', () => {
     const wrapper = mount(ParallelTasksList, {
       props: {
         canSkip: true,
+        stageLabel: 'Fetching Spanish subtitles (32/249)',
         tasks: [
           {
             slot: 0,
@@ -752,6 +763,10 @@ describe('StatusPanels', () => {
     });
 
     expect(wrapper.findAll('.vo-progress__file')).toHaveLength(2);
+    const stageBadges = wrapper.findAll('.vo-progress__stage-badge');
+    expect(stageBadges).toHaveLength(2);
+    expect(stageBadges[0]?.text()).toBe('Analyzing audio');
+    expect(stageBadges[1]?.text()).toBe('Fetching metadata');
     expect(wrapper.find('#parallel-task-skip-audio-1').exists()).toBe(true);
     expect(wrapper.find('#parallel-task-skip-meta-1').exists()).toBe(false);
     wrapper.unmount();

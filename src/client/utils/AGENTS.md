@@ -9,6 +9,7 @@ Frontend Maintainers.
 ## Local Contracts
 
 - Wrap all `localStorage` and `sessionStorage` calls in `try/catch` for restricted browser contexts.
+- Per-task stage precedence (`progressDisplay.ts`): `parseTaskDisplay(task, fallbackStageLabel)` MUST prioritize `task.stageLabel` (stripped of any trailing `(completed/total)` count) over both an inline ` · ` filename suffix and the job-level `fallbackStageLabel`, so concurrent lanes (e.g. `Analyzing audio` alongside `Fetching Spanish subtitles`) never display the wrong stage badge on individual slot cards.
 
 ## Key Files
 

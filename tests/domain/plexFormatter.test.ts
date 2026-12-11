@@ -9,6 +9,7 @@ import {
   formatMovieRelativePath,
   formatTitleWithYear,
   formatTvRelativePath,
+  mergeDeduplicatedCandidates,
   parseProviderReference,
   resolveContainedOutputPath,
   sanitizePlexSegment
@@ -467,5 +468,33 @@ describe('plexFormatter', () => {
       tvdbId: undefined,
       tmdbId: undefined
     });
+  });
+
+  it('mergeDeduplicatedCandidates deduplicates identical candidates across sources while preserving priority', () => {
+    const manual = {
+      source: 'manual' as const,
+      title: 'Malcolm in the Middle',
+      year: 2000,
+      imdbId: asImdbId('tt0212671'),
+      tvdbId: asTvdbId('73838')
+    };
+    const tvdb = {
+      source: 'tvdb' as const,
+      title: 'Malcolm in the Middle',
+      year: 2000,
+      imdbId: asImdbId('tt0212671'),
+      tvdbId: asTvdbId('73838')
+    };
+    const differentYear = {
+      source: 'tvdb' as const,
+      title: 'Malcolm in the Middle',
+      year: 2001,
+      imdbId: asImdbId('tt0212671'),
+      tvdbId: asTvdbId('73838')
+    };
+    expect(mergeDeduplicatedCandidates([manual], [tvdb, differentYear])).toEqual([
+      manual,
+      differentYear
+    ]);
   });
 });

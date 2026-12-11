@@ -100,8 +100,10 @@ describe('ffmpegRunner', () => {
     expect(args).toContain('copy');
     expect(args).toContain('-c:a');
     expect(args).toContain('0:V:0');
+    expect(args).toContain('-disposition:a:0');
     expect(args).toContain('-disposition:a:1');
     expect(args).toContain('default');
+    expect(args).not.toContain('-disposition:a');
     expect(args).toContain('-c:s:0');
     expect(args).toContain('srt');
     expect(args).toContain('hearing_impaired');
@@ -844,6 +846,40 @@ describe('ffmpegRunner', () => {
     );
     expect(misnamedMkvArgs).not.toContain('-fflags');
     expect(misnamedMkvArgs).not.toContain('+genpts');
+
+    // 3b. MPEG-1 Program Stream (.mpg and misnamed .avi) receives -fflags +genpts without mpeg4_unpack_bframes
+    const mpegPsArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Dirty Magazine.avi',
+        probe: {
+          ...baseItem.probe,
+          formatName: 'mpeg',
+          videoStreams: [{ index: 0, codecName: 'mpeg1video', width: 352, height: 240 }]
+        }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    const mpegInputIdx = mpegPsArgs.indexOf('-i');
+    expect(mpegPsArgs.slice(mpegInputIdx - 2, mpegInputIdx + 1)).toEqual([
+      '-fflags',
+      '+genpts',
+      '-i'
+    ]);
+    expect(mpegPsArgs).not.toContain('mpeg4_unpack_bframes');
+
+    const unknownMpgArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Family Reunion.mpg',
+        probe: { ...baseItem.probe, formatName: 'unknown' }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    expect(unknownMpgArgs).toContain('-fflags');
+    expect(unknownMpgArgs).toContain('+genpts');
 
     // 4. MP4 & MKV Cues reservation scaling + unconditional make_non_negative
     const mp4LongArgs = buildFfmpegRemuxArgs(

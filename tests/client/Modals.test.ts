@@ -14,6 +14,7 @@ import SubtitlePreviewModal from '../../src/client/components/SubtitlePreviewMod
 import TrackInspectorModal from '../../src/client/components/TrackInspectorModal.vue';
 import { useGsapMotion } from '../../src/client/composables/useGsapMotion.ts';
 import {
+  asImdbId,
   asIso639_2Code,
   asItemId,
   asTvdbId,
@@ -509,6 +510,66 @@ describe('Client Modals & App', () => {
       await firstButton.trigger('click');
     }
     expect(wrapper.emitted('apply')?.[0]?.[0]).toEqual(cand2021);
+  });
+
+  it('MetadataSearchModal reuses existing matching candidate on Apply Manual Values without duplicating', async () => {
+    const existing = {
+      source: 'tvdb' as const,
+      title: 'Malcolm in the Middle',
+      year: 2000,
+      imdbId: asImdbId('tt0212671'),
+      tvdbId: asTvdbId('73838')
+    };
+    const wrapper = mount(MetadataSearchModal, {
+      props: {
+        item: {
+          id: asItemId('malcolm-1'),
+          sourcePath: '/in/Malcolm.avi',
+          relativePath: 'Malcolm.avi',
+          fileName: 'Malcolm.avi',
+          mediaKind: 'tv',
+          category: 'tv-shows',
+          parsedTitle: 'Malcolm in the Middle',
+          parsedYear: 2000,
+          tags: [],
+          warnings: [],
+          include: true,
+          episodeOrder: 'aired',
+          candidates: [existing],
+          selectedMetadata: existing,
+          externalSubtitles: [],
+          probe: {
+            formatName: 'avi',
+            durationSeconds: 1300,
+            sizeBytes: 200_000_000,
+            bitrateBps: 1_200_000,
+            videoStreams: [],
+            audioStreams: [],
+            subtitleStreams: []
+          },
+          trackSelection: {
+            audioTracks: [],
+            subtitleMergeMode: 'keep-and-add',
+            includedInternalSubtitles: [],
+            externalSubtitleOrder: [],
+            needsUserPrompt: false
+          }
+        },
+        bulkCount: 150,
+        searchFn: async () => []
+      }
+    });
+
+    const applyManualBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Apply Manual Values'));
+    expect(applyManualBtn).toBeDefined();
+    await applyManualBtn!.trigger('click');
+
+    const applyCalls = wrapper.emitted('apply');
+    expect(applyCalls).toHaveLength(1);
+    expect(applyCalls?.[0]?.[0]).toEqual(existing);
+    expect(applyCalls?.[0]?.[2]).toEqual([existing]);
   });
 
   it('SubtitlePreviewModal renders video and track URLs and emits close', async () => {

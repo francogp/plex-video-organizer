@@ -625,13 +625,43 @@ function resolveAudioEncoderArgs(
   return args;
 }
 
-function isAviInput(item: ScannedItem): boolean {
+const GENPTS_FORMAT_TOKENS: ReadonlySet<string> = new Set([
+  'avi',
+  'mpeg',
+  'mpegts',
+  'mpegvideo',
+  'svcd',
+  'vcd',
+  'vob',
+  'asf',
+  'rm',
+  'flv'
+]);
+
+const GENPTS_FALLBACK_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.avi',
+  '.mpg',
+  '.mpeg',
+  '.m2v',
+  '.mpv',
+  '.vob',
+  '.ts',
+  '.m2ts',
+  '.mts',
+  '.dat',
+  '.wmv',
+  '.asf',
+  '.rm',
+  '.rmvb',
+  '.flv'
+]);
+
+function needsGenptsInput(item: ScannedItem): boolean {
   const rawFormat = item.probe.formatName.trim().toLowerCase();
   if (rawFormat && rawFormat !== 'unknown') {
-    const tokens = rawFormat.split(',').map((token) => token.trim());
-    return tokens.includes('avi');
+    return rawFormat.split(',').some((token) => GENPTS_FORMAT_TOKENS.has(token.trim()));
   }
-  return path.extname(item.sourcePath).toLowerCase() === '.avi';
+  return GENPTS_FALLBACK_EXTENSIONS.has(path.extname(item.sourcePath).toLowerCase());
 }
 
 function computeMkvReserveIndexBytes(durationSeconds: number): number {
@@ -650,7 +680,7 @@ export function buildFfmpegRemuxArgs(
   loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>
 ): readonly string[] {
   const args: string[] = ['-y', '-threads', '0'];
-  if (isAviInput(item)) {
+  if (needsGenptsInput(item)) {
     args.push('-fflags', '+genpts');
   }
   args.push('-i', item.sourcePath);
@@ -722,9 +752,13 @@ export function buildFfmpegRemuxArgs(
   });
 
   if (includedAudio.length > 0) {
-    args.push('-disposition:a', '0');
-    const defaultIdx = includedAudio.findIndex((t) => t.isDefault);
-    args.push(`-disposition:a:${String(Math.max(0, defaultIdx))}`, 'default');
+    const defaultIdx = Math.max(
+      0,
+      includedAudio.findIndex((t) => t.isDefault)
+    );
+    includedAudio.forEach((_track, outIdx): void => {
+      args.push(`-disposition:a:${String(outIdx)}`, outIdx === defaultIdx ? 'default' : '0');
+    });
   }
 
   let outSubIdx = 0;

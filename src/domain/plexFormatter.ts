@@ -227,12 +227,12 @@ export function mergeDeduplicatedCandidates(
   const merged: MetadataCandidate[] = [];
   for (const list of lists) {
     for (const cand of list) {
-      const idPart = cand.tvdbId
-        ? `tvdb:${cand.tvdbId}`
-        : cand.imdbId
-          ? `imdb:${cand.imdbId}`
-          : 'id:none';
-      const key = `${cand.source}|${idPart}|${cand.title.toLowerCase()}`;
+      const normalizedTitle = cand.title.trim().toLowerCase();
+      const yearPart = cand.year !== undefined ? String(cand.year) : '';
+      const imdbPart = cand.imdbId?.toLowerCase() ?? '';
+      const tvdbPart = cand.tvdbId ?? '';
+      const tmdbPart = cand.tmdbId ?? '';
+      const key = `${normalizedTitle}|${yearPart}|${imdbPart}|${tvdbPart}|${tmdbPart}`;
       if (!seen.has(key)) {
         seen.add(key);
         merged.push(cand);

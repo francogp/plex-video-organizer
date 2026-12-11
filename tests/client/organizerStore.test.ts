@@ -586,6 +586,7 @@ describe('organizerStore', () => {
         data: JSON.stringify(
           makeBaseState({
             phase: 'ERROR',
+            revision: 13,
             lastError: 'ffprobe not found',
             logs: [
               {
@@ -1324,5 +1325,119 @@ describe('organizerStore', () => {
 
     saveActiveTab('organizer');
     expect(getInitialActiveTab()).toBe('organizer');
+  });
+
+  it('ignores out-of-order SSE state rollbacks after unlock and clears stale preflight conflicts', async () => {
+    const listeners = new Map<string, (ev: MessageEvent) => void>();
+    class MockEventSource {
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        listeners.set(type, cb);
+      }
+      close = vi.fn();
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+
+    const validItem: ScannedItem = {
+      id: asItemId('ep-valid'),
+      sourcePath: '/in/Show.s01e01.mkv',
+      relativePath: 'Show.s01e01.mkv',
+      fileName: 'Show.s01e01.mkv',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      parsedTitle: 'Show',
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      candidates: [],
+      selectedMetadata: {
+        source: 'tvdb',
+        title: 'Show',
+        tvdbId: asTvdbId('12345')
+      },
+      externalSubtitles: [],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 100,
+        bitrateBps: 100,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const store = useOrganizerStore();
+    store.connectSse();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/api/jobs/unlock')) {
+        return new Response(
+          JSON.stringify(makeBaseState({ phase: 'READY', revision: 5, items: [validItem] })),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/preflight')) {
+        return new Response(
+          JSON.stringify({
+            revision: 4,
+            ok: false,
+            diskSpace: [],
+            conflicts: [
+              {
+                itemId: asItemId('ep-valid'),
+                kind: 'existing-file',
+                destinationPath: '/out/Show.mkv',
+                incoming: validItem.probe
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify(makeBaseState({ phase: 'READY', revision: 2, items: [validItem] })),
+        { status: 200 }
+      );
+    });
+
+    await store.fetchState();
+    await store.runPreflight();
+    expect(store.hasUnresolvedConflicts).toBe(true);
+
+    await store.unlock(false);
+    expect(store.revision).toBe(5);
+    expect(store.hasUnresolvedConflicts).toBe(false);
+    expect(store.canProcessQueue).toBe(true);
+
+    // Out-of-order stale SSE frame with lower revision (4 < 5) and unmatched item must be ignored
+    listeners.get('state')?.(
+      new MessageEvent('state', {
+        data: JSON.stringify(
+          makeBaseState({
+            phase: 'READY',
+            revision: 4,
+            items: [{ ...validItem, selectedMetadata: undefined }]
+          })
+        )
+      })
+    );
+    expect(store.revision).toBe(5);
+    expect(store.canProcessQueue).toBe(true);
+
+    // Authoritative GET /api/state (e.g. after server restart) can still reset to lower revision
+    await store.fetchState();
+    expect(store.revision).toBe(2);
+
+    store.disconnectSse();
+    vi.unstubAllGlobals();
   });
 });

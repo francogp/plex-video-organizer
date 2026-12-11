@@ -26,6 +26,7 @@ export function parseTaskDisplay(
   fallbackStageLabel?: string
 ): ParsedTaskDisplay {
   const slotLabel = `Slot ${String(task.slot + 1)}`;
+  const explicitStage = task.stageLabel ? stripTrailingCount(task.stageLabel) : '';
   const separator = ' · ';
   const sepIdx = task.fileName.lastIndexOf(separator);
   if (sepIdx > 0) {
@@ -33,14 +34,14 @@ export function parseTaskDisplay(
     const suffixStage = stripTrailingCount(task.fileName.slice(sepIdx + separator.length));
     return {
       slotLabel,
-      stageText: suffixStage || undefined,
+      stageText: explicitStage || suffixStage || undefined,
       displayName: baseName || task.fileName
     };
   }
   const cleanFallback = fallbackStageLabel ? stripTrailingCount(fallbackStageLabel) : '';
   return {
     slotLabel,
-    stageText: cleanFallback || undefined,
+    stageText: explicitStage || cleanFallback || undefined,
     displayName: task.fileName
   };
 }

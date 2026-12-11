@@ -73,8 +73,8 @@ function isSelectedCandidate(cand: MetadataCandidate): boolean {
     return false;
   }
   return (
-    selected.source === cand.source &&
-    selected.title.toLowerCase() === cand.title.toLowerCase() &&
+    selected.title.trim().toLowerCase() === cand.title.trim().toLowerCase() &&
+    selected.year === cand.year &&
     selected.tvdbId === cand.tvdbId &&
     selected.imdbId === cand.imdbId
   );
@@ -128,6 +128,17 @@ function handleApplyManual(): void {
     tvdbId: cleanTvdb ? asTvdbId(cleanTvdb) : undefined,
     source: 'manual'
   };
+  const existingMatch = results.value.find(
+    (cand) =>
+      cand.title.trim().toLowerCase() === manualCandidate.title.toLowerCase() &&
+      cand.year === manualCandidate.year &&
+      (cand.imdbId?.toLowerCase() ?? undefined) === manualCandidate.imdbId?.toLowerCase() &&
+      cand.tvdbId === manualCandidate.tvdbId
+  );
+  if (existingMatch) {
+    emit('apply', existingMatch, episodeOrder.value, results.value);
+    return;
+  }
   emit(
     'apply',
     manualCandidate,
