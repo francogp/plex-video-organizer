@@ -4,8 +4,9 @@ import {
   buildEtaStageId,
   buildEtaStageStepId,
   computeQueueEta,
-  computeTrimmedMedian,
+  computeRecencyWeightedMedian,
   convertFfmpegSpeedToRate,
+  getWorkUnitKind,
   isFfmpegSpeedWarm,
   updateEmaRate,
   type EtaBucketKey,
@@ -16,6 +17,7 @@ import {
   type EtaRateEntry
 } from '../../domain/eta.ts';
 import type {
+  EtaActiveStage,
   EtaChannelProfile,
   EtaSimulationMode,
   EtaSimulationSnapshot,
@@ -63,6 +65,7 @@ interface MutableBucket {
   baselineSampleCount: number;
   liveRate: number | undefined;
   liveSamples: number;
+  completedLiveSamples: number;
   poolConcurrency: number;
   pendingTaskCount: number;
 }
@@ -81,6 +84,8 @@ interface MutableQueueItem {
   readonly fileName: string;
   readonly steps: MutableQueueStep[];
   activeSlot: number | undefined;
+  activeStage: EtaActiveStage | undefined;
+  finalizeWaitSeq: number | undefined;
   completed: boolean;
   skipped: boolean;
 }
@@ -104,6 +109,8 @@ interface ActiveTaskRecord {
   readonly stepId: EtaStepId | undefined;
   inFlightUnits: number;
   skippedBucketUnits: number;
+  finalizeWaitStartMs: number | undefined;
+  finalizeWaitAccumulatedMs: number;
   state: 'active' | 'completed' | 'skipped';
 }
 
@@ -128,6 +135,7 @@ export class EtaPredictor {
   readonly #queueItemById = new Map<ItemId, MutableQueueItem>();
   #queueWorkerCount = 0;
   #activeWorkType: EtaWorkType | undefined;
+  #finalizeWaitSeq = 0;
 
   public constructor(options: {
     readonly db?: ScanCacheDb | null;
@@ -185,11 +193,13 @@ export class EtaPredictor {
 
   /** Initializes a full item/step simulation plan for multi-stage queue processing. */
   public initQueuePlan(items: readonly EtaQueuePlanItemInput[], workerCount: number): void {
+    this.#preloadHostBaselines();
     this.#queueItems.length = 0;
     this.#queueItemById.clear();
     this.#queueWorkerCount = Math.max(1, Math.floor(workerCount));
     this.#buckets.clear();
     this.#pendingFollowupStages.clear();
+    this.#finalizeWaitSeq = 0;
 
     const totalsByBucket = new Map<
       EtaBucketKey,
@@ -222,6 +232,8 @@ export class EtaPredictor {
         fileName: input.fileName,
         steps,
         activeSlot: undefined,
+        activeStage: undefined,
+        finalizeWaitSeq: undefined,
         completed: false,
         skipped: false
       };
@@ -257,6 +269,7 @@ export class EtaPredictor {
     this.#tasks.clear();
     this.#pendingFollowupStages.clear();
     this.#activeWorkType = undefined;
+    this.#finalizeWaitSeq = 0;
   }
 
   /** Removes all buckets and active tasks for `workType` (e.g. when audio analysis is cancelled). */
@@ -301,10 +314,15 @@ export class EtaPredictor {
     if (!this.#buckets.has(key) && totalUnits > 0) {
       this.#buckets.set(key, this.#createBucket(workType, profile, totalUnits, 1, 1));
     }
-    if (binding?.itemId !== undefined && binding.slot !== undefined) {
+    if (binding?.itemId !== undefined) {
       const queueItem = this.#queueItemById.get(binding.itemId);
       if (queueItem) {
-        queueItem.activeSlot = binding.slot;
+        if (binding.slot !== undefined) {
+          queueItem.activeSlot = binding.slot;
+        }
+        if (workType !== 'finalize_io') {
+          queueItem.activeStage = 'stage1';
+        }
       }
     }
     this.#tasks.set(taskId, {
@@ -319,6 +337,8 @@ export class EtaPredictor {
       stepId: binding?.stepId,
       inFlightUnits: 0,
       skippedBucketUnits: 0,
+      finalizeWaitStartMs: undefined,
+      finalizeWaitAccumulatedMs: 0,
       state: 'active'
     });
   }
@@ -336,6 +356,9 @@ export class EtaPredictor {
     if (Number.isFinite(completedUnits)) {
       task.inFlightUnits = Math.min(task.totalUnits, Math.max(0, completedUnits));
     }
+    if (getWorkUnitKind(task.workType) !== 'audio_seconds') {
+      return;
+    }
     const elapsedSec = Math.max(0, (this.#now() - task.startMs) / MS_PER_SECOND);
     if (isFfmpegSpeedWarm(liveSpeed, outTimeSec, elapsedSec)) {
       const converted = convertFfmpegSpeedToRate(task.workType, liveSpeed, task.context);
@@ -345,6 +368,50 @@ export class EtaPredictor {
         bucket.liveSamples += 1;
       }
     }
+  }
+
+  #forEachActiveFinalizeTask(
+    itemId: ItemId,
+    fn: (task: ActiveTaskRecord, nowMs: number) => void
+  ): void {
+    const nowMs = this.#now();
+    for (const task of this.#tasks.values()) {
+      if (task.itemId === itemId && task.workType === 'finalize_io' && task.state === 'active') {
+        fn(task, nowMs);
+      }
+    }
+  }
+
+  #clearItemExecutionState(item: MutableQueueItem): void {
+    item.activeSlot = undefined;
+    item.activeStage = undefined;
+    item.finalizeWaitSeq = undefined;
+  }
+
+  public markItemFinalizeWaiting(itemId: ItemId): void {
+    const item = this.#queueItemById.get(itemId);
+    if (item && !item.completed && !item.skipped) {
+      item.activeStage = 'finalize_waiting';
+      item.finalizeWaitSeq = ++this.#finalizeWaitSeq;
+    }
+    this.#forEachActiveFinalizeTask(itemId, (task, nowMs): void => {
+      if (task.finalizeWaitStartMs === undefined) {
+        task.finalizeWaitStartMs = nowMs;
+      }
+    });
+  }
+
+  public markItemFinalizeActive(itemId: ItemId): void {
+    const item = this.#queueItemById.get(itemId);
+    if (item && !item.completed && !item.skipped) {
+      item.activeStage = 'finalize_active';
+    }
+    this.#forEachActiveFinalizeTask(itemId, (task, nowMs): void => {
+      if (task.finalizeWaitStartMs !== undefined) {
+        task.finalizeWaitAccumulatedMs += Math.max(0, nowMs - task.finalizeWaitStartMs);
+        task.finalizeWaitStartMs = undefined;
+      }
+    });
   }
 
   #finishTaskStep(
@@ -365,7 +432,14 @@ export class EtaPredictor {
     if (!task || task.state !== 'active') {
       return;
     }
-    const elapsedMs = Math.max(0, this.#now() - task.startMs);
+    const nowMs = this.#now();
+    const openWaitMs =
+      task.finalizeWaitStartMs !== undefined ? Math.max(0, nowMs - task.finalizeWaitStartMs) : 0;
+    const elapsedMs = Math.max(
+      0,
+      nowMs - task.startMs - task.finalizeWaitAccumulatedMs - openWaitMs
+    );
+    task.finalizeWaitStartMs = undefined;
     const bucket = this.#finishTaskStep(task, 'completed');
     if (bucket) {
       bucket.completedUnits += task.totalUnits;
@@ -375,6 +449,7 @@ export class EtaPredictor {
         if (Number.isFinite(rate) && rate > 0) {
           bucket.liveRate = updateEmaRate(bucket.liveRate, rate, ETA_EMA_ALPHA);
           bucket.liveSamples += 1;
+          bucket.completedLiveSamples += 1;
           this.#pendingFlush.push({
             hostKey: this.#hostKey,
             workType: task.workType,
@@ -422,7 +497,7 @@ export class EtaPredictor {
       return;
     }
     item.completed = true;
-    item.activeSlot = undefined;
+    this.#clearItemExecutionState(item);
     for (const step of item.steps) {
       step.completedUnits = step.totalUnits;
     }
@@ -469,7 +544,7 @@ export class EtaPredictor {
       }
     }
     item.skipped = true;
-    item.activeSlot = undefined;
+    this.#clearItemExecutionState(item);
   }
 
   public resetItemForRetry(itemId: ItemId): void {
@@ -478,7 +553,7 @@ export class EtaPredictor {
     if (!item) {
       return;
     }
-    item.activeSlot = undefined;
+    this.#clearItemExecutionState(item);
     for (const step of item.steps) {
       step.completedUnits = 0;
     }
@@ -531,7 +606,7 @@ export class EtaPredictor {
     }
     const groups = this.#db.getAllEtaSamplesForHost(this.#hostKey);
     for (const group of groups) {
-      const rate = computeTrimmedMedian(group.samples);
+      const rate = computeRecencyWeightedMedian(group.samples);
       if (rate !== undefined && rate > 0) {
         const key = buildEtaBucketKey(group.workType, group.profile);
         this.#hostBaselines.set(key, {
@@ -553,6 +628,7 @@ export class EtaPredictor {
         baselineRate: baseline.rate,
         baselineSampleCount: baseline.sampleCount,
         liveSamples: 0,
+        completedLiveSamples: 0,
         observedFraction: 0
       });
     }
@@ -568,6 +644,7 @@ export class EtaPredictor {
         baselineSampleCount: bucket.baselineSampleCount || (existing?.baselineSampleCount ?? 0),
         liveRate: bucket.liveRate,
         liveSamples: bucket.liveSamples,
+        completedLiveSamples: bucket.completedLiveSamples,
         observedFraction
       });
     }
@@ -600,6 +677,8 @@ export class EtaPredictor {
       itemId: item.itemId,
       fileName: item.fileName,
       activeSlot: item.activeSlot,
+      activeStage: item.activeStage,
+      finalizeWaitSeq: item.finalizeWaitSeq,
       completed: item.completed,
       skipped: item.skipped,
       steps: item.steps.map((step) => ({
@@ -627,7 +706,8 @@ export class EtaPredictor {
           items: this.#buildQueueStates(),
           workerCount,
           rateIndex,
-          pendingFollowupStages: 0
+          pendingFollowupStages: 0,
+          serializeFinalizeIo: true
         })
       };
     }
@@ -797,6 +877,7 @@ export class EtaPredictor {
       baselineSampleCount: baseline?.sampleCount ?? 0,
       liveRate: undefined,
       liveSamples: 0,
+      completedLiveSamples: 0,
       poolConcurrency: Math.max(1, poolConcurrency),
       pendingTaskCount
     };

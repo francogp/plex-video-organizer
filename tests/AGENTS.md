@@ -13,7 +13,7 @@ Project Maintainers and QA Engineering Agents.
 ## Key Files
 
 - [index.test.ts](index.test.ts): Initial baseline test suite.
-- [domain/eta.test.ts](domain/eta.test.ts): Pure ETA domain kernel, trimmed median, EMA, and stage-aware calculation tests.
+- [domain/eta.test.ts](domain/eta.test.ts): Pure ETA domain kernel, recency-weighted median, pace-space EMA, Blocking-Full DES, and stage-aware calculation tests.
 - [domain/libraryVerifier.test.ts](domain/libraryVerifier.test.ts): Pure library Plex compliance, naming, and folder verification tests.
 - [domain/plexFormatter.test.ts](domain/plexFormatter.test.ts): Pure Plex naming, edition, multi-version, and tag formatting tests.
 - [server/config.test.ts](server/config.test.ts): Environment configuration and mount path validation tests.

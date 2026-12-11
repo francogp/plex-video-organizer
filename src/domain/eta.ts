@@ -1,22 +1,23 @@
 import {
+  ETA_BASELINE_RANK_DECAY,
+  ETA_BAYESIAN_PRIOR_STRENGTH,
   ETA_COPY_FROM_IO_FACTOR,
   ETA_DEFAULT_COLD_RATES,
   ETA_EMA_ALPHA,
   ETA_FALLBACK_CALIBRATING_THRESHOLD,
-  ETA_LIVE_WEIGHT_MAX,
+  ETA_INFLIGHT_LIVE_WEIGHT_MAX,
   ETA_MULTI_TRACK_CONTENTION_FACTOR,
   ETA_PEAK_FROM_LOUDNORM_FACTOR,
   ETA_PROFILE_CHANNEL_FACTORS,
   ETA_REMUX_LOUDNORM_FROM_P1_FACTOR,
   ETA_SPIKE_CLAMP_FACTOR,
-  ETA_TRIM_FRACTION,
-  ETA_TRIM_THRESHOLD,
   ETA_WARMUP_ELAPSED_SEC,
   ETA_WARMUP_OUT_TIME_SEC
 } from './constants.ts';
 import {
   asEtaStageId,
   asEtaStepId,
+  type EtaActiveStage,
   type EtaChannelProfile,
   type EtaRateDiagnostic,
   type EtaRateSource,
@@ -76,6 +77,7 @@ export interface EtaRateEntry {
   readonly baselineSampleCount: number;
   readonly liveRate?: number;
   readonly liveSamples: number;
+  readonly completedLiveSamples: number;
   readonly observedFraction: number;
 }
 
@@ -101,6 +103,8 @@ export interface EtaQueueItemState {
   readonly itemId: EtaSimulationEntryId;
   readonly fileName: string;
   readonly activeSlot?: number;
+  readonly activeStage?: EtaActiveStage;
+  readonly finalizeWaitSeq?: number;
   readonly completed: boolean;
   readonly skipped: boolean;
   readonly steps: readonly EtaQueueStepState[];
@@ -111,6 +115,7 @@ export interface EtaQueueComputationInput {
   readonly workerCount: number;
   readonly rateIndex: ReadonlyMap<EtaBucketKey, EtaRateEntry>;
   readonly pendingFollowupStages?: number;
+  readonly serializeFinalizeIo?: boolean;
 }
 
 export interface EtaQueueComputationResult {
@@ -189,27 +194,37 @@ export function resolveChannelProfile(channels?: number): EtaChannelProfile {
   return 'surround';
 }
 
-/** Computes a 10% trimmed median (or plain median when N < 10) from positive throughput samples. */
-export function computeTrimmedMedian(samples: readonly number[]): number | undefined {
-  const valid = samples
-    .filter((value): boolean => Number.isFinite(value) && value > 0)
-    .toSorted((a, b): number => a - b);
-  if (valid.length === 0) {
+/** Computes an exponentially rank-decayed weighted median in pace space (`1 / throughput`) from newest-first samples. */
+export function computeRecencyWeightedMedian(samples: readonly number[]): number | undefined {
+  const weighted: { readonly pace: number; readonly weight: number }[] = [];
+  let totalWeight = 0;
+  let rank = 0;
+  for (const value of samples) {
+    if (!Number.isFinite(value) || value <= 0) {
+      continue;
+    }
+    const weight = ETA_BASELINE_RANK_DECAY ** rank;
+    rank += 1;
+    totalWeight += weight;
+    weighted.push({ pace: 1 / value, weight });
+  }
+  if (weighted.length === 0 || totalWeight <= 0) {
     return undefined;
   }
-  const trimCount =
-    valid.length >= ETA_TRIM_THRESHOLD ? Math.floor(valid.length * ETA_TRIM_FRACTION) : 0;
-  const trimmed = valid.slice(trimCount, valid.length - trimCount);
-  const mid = Math.floor(trimmed.length / 2);
-  if (trimmed.length % 2 === 1) {
-    return trimmed[mid];
+  weighted.sort((a, b): number => a.pace - b.pace);
+  const threshold = totalWeight * 0.5;
+  let cumulativeWeight = 0;
+  for (const entry of weighted) {
+    cumulativeWeight += entry.weight;
+    if (cumulativeWeight >= threshold) {
+      return entry.pace > 0 ? 1 / entry.pace : undefined;
+    }
   }
-  const low = trimmed[mid - 1];
-  const high = trimmed[mid];
-  return low !== undefined && high !== undefined ? (low + high) / 2 : trimmed[0];
+  const last = weighted.at(-1);
+  return last && last.pace > 0 ? 1 / last.pace : undefined;
 }
 
-/** Updates an exponential moving average rate while symmetrically clamping extreme spikes. */
+/** Updates an exponential moving average rate in pace space (`1 / rate`) while symmetrically clamping extreme spikes. */
 export function updateEmaRate(
   previousRate: number | undefined,
   sampleRate: number,
@@ -221,17 +236,21 @@ export function updateEmaRate(
   if (previousRate === undefined || !Number.isFinite(previousRate) || previousRate <= 0) {
     return sampleRate;
   }
-  const minAllowed = previousRate / ETA_SPIKE_CLAMP_FACTOR;
-  const maxAllowed = previousRate * ETA_SPIKE_CLAMP_FACTOR;
-  const clamped = Math.min(maxAllowed, Math.max(minAllowed, sampleRate));
-  return alpha * clamped + (1 - alpha) * previousRate;
+  const prevPace = 1 / previousRate;
+  const samplePace = 1 / sampleRate;
+  const minAllowedPace = prevPace / ETA_SPIKE_CLAMP_FACTOR;
+  const maxAllowedPace = prevPace * ETA_SPIKE_CLAMP_FACTOR;
+  const clampedPace = Math.min(maxAllowedPace, Math.max(minAllowedPace, samplePace));
+  const nextPace = alpha * clampedPace + (1 - alpha) * prevPace;
+  return nextPace > 0 ? 1 / nextPace : previousRate;
 }
 
-/** Blends historical baseline rate with live EMA rate using observed stage completion weight. */
+/** Blends historical baseline rate with live EMA rate in pace space (harmonic mean) using Empirical Bayes shrinkage. */
 function blendRates(
   baselineRate: number | undefined,
   liveRate: number | undefined,
-  observedFraction: number
+  observedFraction: number,
+  completedLiveSamples: number
 ): number | undefined {
   const validBaseline =
     baselineRate !== undefined && Number.isFinite(baselineRate) && baselineRate > 0
@@ -247,8 +266,12 @@ function blendRates(
     return validBaseline;
   }
   const clampedFraction = Math.min(1, Math.max(0, observedFraction));
-  const liveWeight = Math.min(ETA_LIVE_WEIGHT_MAX, ETA_LIVE_WEIGHT_MAX * clampedFraction);
-  return liveWeight * validLive + (1 - liveWeight) * validBaseline;
+  const liveWeight =
+    completedLiveSamples > 0
+      ? completedLiveSamples / (completedLiveSamples + ETA_BAYESIAN_PRIOR_STRENGTH)
+      : Math.min(ETA_INFLIGHT_LIVE_WEIGHT_MAX, ETA_INFLIGHT_LIVE_WEIGHT_MAX * clampedFraction);
+  const blendedPace = liveWeight / validLive + (1 - liveWeight) / validBaseline;
+  return blendedPace > 0 ? 1 / blendedPace : validLive;
 }
 
 function findWorkTypeEntry(
@@ -261,7 +284,8 @@ function findWorkTypeEntry(
     const exactRate = blendRates(
       exactEntry.baselineRate,
       exactEntry.liveRate,
-      exactEntry.observedFraction
+      exactEntry.observedFraction,
+      exactEntry.completedLiveSamples
     );
     if (exactRate !== undefined) {
       return { entry: exactEntry, rate: exactRate, exact: true };
@@ -275,7 +299,12 @@ function findWorkTypeEntry(
     if (!candidate) {
       continue;
     }
-    const rate = blendRates(candidate.baselineRate, candidate.liveRate, candidate.observedFraction);
+    const rate = blendRates(
+      candidate.baselineRate,
+      candidate.liveRate,
+      candidate.observedFraction,
+      candidate.completedLiveSamples
+    );
     if (rate !== undefined) {
       return { entry: candidate, rate, exact: false };
     }
@@ -518,9 +547,13 @@ function evaluateQueueItem(
 function assignItemToSlot(
   slot: { totalSeconds: number; items: EtaSimulatedSlotItem[] },
   evaluated: SimulatedItemAccumulator,
-  status: EtaSimulatedSlotItem['status']
+  status: EtaSimulatedSlotItem['status'],
+  overrideTotalSeconds?: number
 ): void {
-  slot.totalSeconds += evaluated.remainingSeconds;
+  slot.totalSeconds =
+    overrideTotalSeconds !== undefined
+      ? Math.max(slot.totalSeconds, overrideTotalSeconds)
+      : slot.totalSeconds + evaluated.remainingSeconds;
   slot.items.push({
     itemId: evaluated.item.itemId,
     fileName: evaluated.item.fileName,
@@ -529,6 +562,161 @@ function assignItemToSlot(
     remainingSeconds: evaluated.remainingSeconds,
     steps: evaluated.evaluatedSteps
   });
+}
+
+interface DesJobEntry {
+  readonly order: number;
+  readonly slotIndex: number;
+  readonly evaluated: SimulatedItemAccumulator;
+  readonly stage1Sec: number;
+  readonly finalizeSec: number;
+}
+
+interface DesEvent {
+  readonly time: number;
+  readonly kind: 'FINALIZE_END' | 'STAGE1_END';
+  readonly entry: DesJobEntry;
+}
+
+function splitStageDurations(evaluated: SimulatedItemAccumulator): {
+  readonly stage1Sec: number;
+  readonly finalizeSec: number;
+} {
+  let stage1Sec = 0;
+  let finalizeSec = 0;
+  for (const step of evaluated.evaluatedSteps) {
+    if (step.workType === 'finalize_io') {
+      finalizeSec += step.remainingSeconds;
+    } else {
+      stage1Sec += step.remainingSeconds;
+    }
+  }
+  return { stage1Sec, finalizeSec };
+}
+
+function popNextDesEvent(events: DesEvent[]): DesEvent | undefined {
+  let bestIdx = 0;
+  for (let i = 1; i < events.length; i += 1) {
+    const candidate = events[i]!;
+    const best = events[bestIdx]!;
+    if (candidate.time !== best.time) {
+      if (candidate.time < best.time) {
+        bestIdx = i;
+      }
+      continue;
+    }
+    if (candidate.kind !== best.kind) {
+      if (candidate.kind === 'FINALIZE_END') {
+        bestIdx = i;
+      }
+      continue;
+    }
+    if (candidate.entry.order < best.entry.order) {
+      bestIdx = i;
+    }
+  }
+  const [picked] = events.splice(bestIdx, 1);
+  return picked;
+}
+
+function simulateBlockingFinalizeSchedule(
+  slotBuckets: Array<{ totalSeconds: number; items: EtaSimulatedSlotItem[] }>,
+  activeItems: readonly SimulatedItemAccumulator[],
+  pendingItems: readonly SimulatedItemAccumulator[]
+): void {
+  const workerCount = slotBuckets.length;
+  const events: DesEvent[] = [];
+  const finalizeLockQueue: DesJobEntry[] = [];
+  const waitingEntries: { readonly seq: number; readonly entry: DesJobEntry }[] = [];
+  const occupiedSlots = new Set<number>();
+  let finalizeBusy = false;
+  let nextOrder = 0;
+  let pendingIdx = 0;
+
+  const createDesJobEntry = (
+    slotIndex: number,
+    evaluated: SimulatedItemAccumulator
+  ): DesJobEntry => {
+    const { stage1Sec, finalizeSec } = splitStageDurations(evaluated);
+    return { order: nextOrder++, slotIndex, evaluated, stage1Sec, finalizeSec };
+  };
+
+  for (const active of activeItems) {
+    const slotIndex = active.item.activeSlot!;
+    occupiedSlots.add(slotIndex);
+    assignItemToSlot(slotBuckets[slotIndex]!, active, 'active', 0);
+    const stage: EtaActiveStage = active.item.activeStage ?? 'stage1';
+    const entry = createDesJobEntry(slotIndex, active);
+    if (stage === 'finalize_active') {
+      finalizeBusy = true;
+      events.push({ time: Math.max(0, entry.finalizeSec), kind: 'FINALIZE_END', entry });
+    } else if (stage === 'finalize_waiting') {
+      waitingEntries.push({
+        seq: active.item.finalizeWaitSeq ?? Number.MAX_SAFE_INTEGER,
+        entry
+      });
+    } else {
+      events.push({ time: Math.max(0, entry.stage1Sec), kind: 'STAGE1_END', entry });
+    }
+  }
+
+  waitingEntries.sort((a, b): number => a.seq - b.seq || a.entry.order - b.entry.order);
+  for (const waiting of waitingEntries) {
+    finalizeLockQueue.push(waiting.entry);
+  }
+
+  const freeSlots: number[] = [];
+  for (let s = 0; s < workerCount; s += 1) {
+    if (!occupiedSlots.has(s)) {
+      freeSlots.push(s);
+    }
+  }
+
+  const dispatchPending = (now: number): void => {
+    while (freeSlots.length > 0 && pendingIdx < pendingItems.length) {
+      const slotIndex = freeSlots.shift()!;
+      const pending = pendingItems[pendingIdx++]!;
+      assignItemToSlot(slotBuckets[slotIndex]!, pending, 'pending', now);
+      const entry = createDesJobEntry(slotIndex, pending);
+      events.push({ time: now + Math.max(0, entry.stage1Sec), kind: 'STAGE1_END', entry });
+    }
+  };
+
+  const tryStartFinalize = (now: number): void => {
+    if (finalizeBusy || finalizeLockQueue.length === 0) {
+      return;
+    }
+    const nextEntry = finalizeLockQueue.shift()!;
+    finalizeBusy = true;
+    events.push({
+      time: now + Math.max(0, nextEntry.finalizeSec),
+      kind: 'FINALIZE_END',
+      entry: nextEntry
+    });
+  };
+
+  const releaseSlotAndDispatch = (slotIndex: number, now: number): void => {
+    slotBuckets[slotIndex]!.totalSeconds = Math.max(slotBuckets[slotIndex]!.totalSeconds, now);
+    freeSlots.push(slotIndex);
+    dispatchPending(now);
+  };
+
+  tryStartFinalize(0);
+  dispatchPending(0);
+
+  while (events.length > 0) {
+    const ev = popNextDesEvent(events)!;
+    if (ev.kind === 'FINALIZE_END') {
+      finalizeBusy = false;
+      tryStartFinalize(ev.time);
+      releaseSlotAndDispatch(ev.entry.slotIndex, ev.time);
+    } else if (ev.entry.finalizeSec <= 0) {
+      releaseSlotAndDispatch(ev.entry.slotIndex, ev.time);
+    } else {
+      finalizeLockQueue.push(ev.entry);
+      tryStartFinalize(ev.time);
+    }
+  }
 }
 
 /**
@@ -548,6 +736,7 @@ export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComput
   let remainingWorkSeconds = 0;
   let coldRemainingSeconds = 0;
   let nonDirectRemainingSeconds = 0;
+  let hasPositiveFinalizeIo = false;
 
   const activeItems: SimulatedItemAccumulator[] = [];
   const pendingItems: SimulatedItemAccumulator[] = [];
@@ -566,6 +755,13 @@ export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComput
     remainingWorkSeconds += evaluated.remainingSeconds;
     coldRemainingSeconds += evaluated.coldRemainingSeconds;
     nonDirectRemainingSeconds += evaluated.nonDirectRemainingSeconds;
+    if (
+      evaluated.evaluatedSteps.some(
+        (step): boolean => step.workType === 'finalize_io' && step.remainingSeconds > 0
+      )
+    ) {
+      hasPositiveFinalizeIo = true;
+    }
 
     if (item.activeSlot !== undefined && item.activeSlot >= 0 && item.activeSlot < workerCount) {
       activeItems.push(evaluated);
@@ -574,18 +770,22 @@ export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComput
     }
   }
 
-  for (const active of activeItems) {
-    assignItemToSlot(slotBuckets[active.item.activeSlot!]!, active, 'active');
-  }
-
-  for (const pending of pendingItems) {
-    let target = slotBuckets[0]!;
-    for (const candidate of slotBuckets) {
-      if (candidate.totalSeconds < target.totalSeconds) {
-        target = candidate;
-      }
+  if (input.serializeFinalizeIo && workerCount > 1 && hasPositiveFinalizeIo) {
+    simulateBlockingFinalizeSchedule(slotBuckets, activeItems, pendingItems);
+  } else {
+    for (const active of activeItems) {
+      assignItemToSlot(slotBuckets[active.item.activeSlot!]!, active, 'active');
     }
-    assignItemToSlot(target, pending, 'pending');
+
+    for (const pending of pendingItems) {
+      let target = slotBuckets[0]!;
+      for (const candidate of slotBuckets) {
+        if (candidate.totalSeconds < target.totalSeconds) {
+          target = candidate;
+        }
+      }
+      assignItemToSlot(target, pending, 'pending');
+    }
   }
 
   const maxSlotSeconds = slotBuckets.reduce((max, s) => Math.max(max, s.totalSeconds), 0);

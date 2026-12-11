@@ -744,16 +744,19 @@ export const ETA_SIMULATION_MODES = ['processing', 'scanning', 'preview'] as con
 /** Canonical step identifiers tracked per queue item in ETA simulation. */
 export const ETA_STEP_KINDS = ['p1', 'remux', 'finalize'] as const;
 
+/** Canonical execution stages for an active queue item in Blocking-Full DES simulation. */
+export const ETA_ACTIVE_STAGES = ['stage1', 'finalize_waiting', 'finalize_active'] as const;
+
 export const ETA_MAX_SAMPLES_PER_KEY = 1000;
 export const ETA_ORPHAN_HOST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ETA_WARMUP_OUT_TIME_SEC = 5;
 export const ETA_WARMUP_ELAPSED_SEC = 2;
 export const ETA_MIN_SAMPLE_MS = 200;
 export const ETA_EMA_ALPHA = 0.3;
-export const ETA_LIVE_WEIGHT_MAX = 0.7;
+export const ETA_BAYESIAN_PRIOR_STRENGTH = 3;
+export const ETA_INFLIGHT_LIVE_WEIGHT_MAX = 0.25;
+export const ETA_BASELINE_RANK_DECAY = 0.92;
 export const ETA_FLUSH_BATCH_SIZE = 10;
-export const ETA_TRIM_THRESHOLD = 10;
-export const ETA_TRIM_FRACTION = 0.1;
 export const ETA_SPIKE_CLAMP_FACTOR = 3;
 export const ETA_PEAK_FROM_LOUDNORM_FACTOR = 1.5;
 export const ETA_REMUX_LOUDNORM_FROM_P1_FACTOR = 1.4;

@@ -522,7 +522,8 @@ describe('server/etaPredictor', () => {
       predictor.skipTask(remuxAttempt1);
       predictor.resetItemForRetry(item1);
 
-      // Attempt 2: Pass 1 liveRate becomes EMA(1, 3) = 1.6; at 50/100 units, observedFraction must be 0.5 (w = 0.35), NOT double-counted to 1.0 (w = 0.7)
+      // Attempt 2: Pass 1 pace EMA(1, 3): prevPace=1, samplePace=1/3 => nextPace=0.8 => liveRate=1.25.
+      // Attempt 1 completed 1 loudnorm_p1 task (completedLiveSamples=1) => w = 1/(1+3) = 0.25 => pace = 0.25/1.25 + 0.75/1 = 0.95 => rate ~ 1.0526
       const p1Attempt2 = buildEtaAttemptTaskId('p1', item1, 2, 0);
       predictor.startTask(
         p1Attempt2,
@@ -538,11 +539,11 @@ describe('server/etaPredictor', () => {
       const p1Diag = midP1Snap.rates.find(
         (r) => r.workType === 'loudnorm_p1' && r.profile === 'surround'
       );
-      expect(p1Diag?.effectiveRate).toBeCloseTo(1.21, 2);
+      expect(p1Diag?.effectiveRate).toBeCloseTo(1 / 0.95, 2);
       nowMs += 40_000;
       predictor.completeTask(p1Attempt2);
 
-      // Attempt 2 Remux: bucket.totalUnits must be restored to 100 so 50 in-flight gives observedFraction = 0.5 (effectiveRate = 0.35 * 3 + 0.65 * 1 = 1.7)
+      // Attempt 2 Remux: liveRate=3, in-flight w=0.125 => pace = 0.125/3 + 0.875/1 = 0.91667 => rate ~ 1.0909
       const remuxAttempt2 = buildEtaAttemptTaskId('remux', item1, 2);
       predictor.startTask(
         remuxAttempt2,
@@ -558,7 +559,7 @@ describe('server/etaPredictor', () => {
       const remuxDiag = midRemuxSnap.rates.find(
         (r) => r.workType === 'remux_loudnorm' && r.profile === 'surround'
       );
-      expect(remuxDiag?.effectiveRate).toBeCloseTo(1.7, 2);
+      expect(remuxDiag?.effectiveRate).toBeCloseTo(1.0909, 2);
 
       // Idempotent markItemSkipped decrements unstarted downstream steps cleanly without underflowing
       predictor.markItemSkipped(item2);
@@ -602,6 +603,103 @@ describe('server/etaPredictor', () => {
       const rescanSnap = predictor.getSimulationSnapshot('scanning', 1_700_000_002_000);
       expect(rescanSnap.rates.some((r) => r.workType === 'verifier_fix')).toBe(false);
       expect(rescanSnap.rates.some((r) => r.workType === 'verifier_scan_fs')).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('ignores ffmpeg speed= bursts for remux_copy, subtracts finalizeChain waitMs, and resets activeStage on retry', async () => {
+    const db = await openScanCacheDb('', ':memory:');
+    let nowMs = 1_000;
+    try {
+      const predictor = new EtaPredictor({ db, serverId: 'test', now: () => nowMs });
+      const itemId = asItemId('copy-item-1');
+      const remuxStepId = buildEtaStepId('remux', itemId);
+      const finalizeStepId = buildEtaStepId('finalize', itemId);
+      const sizeBytes = 100_000_000;
+
+      predictor.initQueuePlan(
+        [
+          {
+            itemId,
+            fileName: 'CopyTest.avi',
+            steps: [
+              {
+                stepId: remuxStepId,
+                workType: 'remux_copy',
+                profile: 'default',
+                totalUnits: sizeBytes
+              },
+              {
+                stepId: finalizeStepId,
+                workType: 'finalize_io',
+                profile: 'default',
+                totalUnits: sizeBytes
+              }
+            ]
+          }
+        ],
+        2
+      );
+
+      // 1. remux_copy recordTaskProgress with 500x speed= must NOT pollute liveRate
+      const remuxTask = buildEtaAttemptTaskId('remux', itemId, 1);
+      predictor.startTask(
+        remuxTask,
+        'remux_copy',
+        'default',
+        sizeBytes,
+        { mediaDurationSec: 1_000, itemSizeBytes: sizeBytes },
+        { itemId, stepId: remuxStepId, slot: 0 }
+      );
+      nowMs += 5_000;
+      predictor.recordTaskProgress(remuxTask, 50_000_000, 500, 500);
+      const midCopySnap = predictor.getSimulationSnapshot('processing', 1_700_000_000_000);
+      const copyRateMid = midCopySnap.rates.find((r) => r.workType === 'remux_copy');
+      expect(copyRateMid?.liveRate).toBeUndefined();
+
+      nowMs += 5_000;
+      predictor.completeTask(remuxTask);
+      const afterCopySnap = predictor.getSimulationSnapshot('processing', 1_700_000_001_000);
+      const copyRateDone = afterCopySnap.rates.find((r) => r.workType === 'remux_copy');
+      expect(copyRateDone?.liveRate).toBeCloseTo(sizeBytes / 10, -2);
+
+      // 2. finalize_io subtracts finalizeChain waitMs (30s waiting excluded from 10s active I/O)
+      const finTask = buildEtaAttemptTaskId('finalize', itemId, 1);
+      predictor.startTask(
+        finTask,
+        'finalize_io',
+        'default',
+        sizeBytes,
+        { itemSizeBytes: sizeBytes },
+        { itemId, stepId: finalizeStepId, slot: 0 }
+      );
+      nowMs += 5_000; // parallel move
+      predictor.markItemFinalizeWaiting(itemId);
+      nowMs += 30_000; // blocked waiting for finalizeChain lock
+      predictor.markItemFinalizeActive(itemId);
+      nowMs += 5_000; // active backup/cleanup
+      predictor.completeTask(finTask);
+
+      const afterFinSnap = predictor.getSimulationSnapshot('processing', 1_700_000_002_000);
+      const finRate = afterFinSnap.rates.find((r) => r.workType === 'finalize_io');
+      // Active time = 5s + 5s = 10s => 10_000_000 B/s (NOT 40s => 2_500_000 B/s)
+      expect(finRate?.liveRate).toBeCloseTo(sizeBytes / 10, -2);
+
+      // 3. resetItemForRetry clears activeStage cleanly
+      predictor.markItemFinalizeWaiting(itemId);
+      predictor.resetItemForRetry(itemId);
+      const retryRemux = buildEtaAttemptTaskId('remux', itemId, 2);
+      predictor.startTask(
+        retryRemux,
+        'remux_copy',
+        'default',
+        sizeBytes,
+        { mediaDurationSec: 1_000, itemSizeBytes: sizeBytes },
+        { itemId, stepId: remuxStepId, slot: 1 }
+      );
+      const retrySnap = predictor.getSimulationSnapshot('processing', 1_700_000_003_000);
+      expect(retrySnap.slots[1]?.items[0]?.fileName).toBe('CopyTest.avi');
     } finally {
       db.close();
     }

@@ -8,6 +8,7 @@ import {
   CONFLICT_MODAL_MODES,
   CONNECTION_STATUSES,
   EPISODE_ORDER_MODES,
+  ETA_ACTIVE_STAGES,
   ETA_CHANNEL_PROFILES,
   ETA_RATE_SOURCES,
   ETA_SIMULATED_ITEM_STATUSES,
@@ -551,6 +552,9 @@ export type EtaSimulationMode = v.InferOutput<typeof EtaSimulationModeSchema>;
 
 const EtaStepKindSchema = v.picklist(ETA_STEP_KINDS);
 export type EtaStepKind = v.InferOutput<typeof EtaStepKindSchema>;
+
+const EtaActiveStageSchema = v.picklist(ETA_ACTIVE_STAGES);
+export type EtaActiveStage = v.InferOutput<typeof EtaActiveStageSchema>;
 
 export interface EtaRateDiagnostic {
   readonly workType: EtaWorkType;

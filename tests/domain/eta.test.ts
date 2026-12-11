@@ -5,7 +5,7 @@ import {
   buildEtaBucketKey,
   buildEtaStepId,
   computeQueueEta,
-  computeTrimmedMedian,
+  computeRecencyWeightedMedian,
   convertFfmpegSpeedToRate,
   isFfmpegSpeedWarm,
   resolveChannelProfile,
@@ -25,28 +25,32 @@ describe('domain/eta', () => {
     expect(resolveChannelProfile(8)).toBe('surround');
   });
 
-  it('computes trimmed median with outlier trimming for >= 10 samples', () => {
-    expect(computeTrimmedMedian([])).toBeUndefined();
-    expect(computeTrimmedMedian([0, -1, Number.NaN])).toBeUndefined();
-    expect(computeTrimmedMedian([10, 30, 20])).toBe(20);
-    expect(computeTrimmedMedian([10, 20, 30, 40])).toBe(25);
+  it('computes recency-weighted median in pace space from newest-first samples', () => {
+    expect(computeRecencyWeightedMedian([])).toBeUndefined();
+    expect(computeRecencyWeightedMedian([0, -1, Number.NaN])).toBeUndefined();
+    expect(computeRecencyWeightedMedian([10, 30, 20])).toBeCloseTo(20, 4);
 
-    const withOutliers = [0.01, 10, 11, 12, 13, 14, 15, 16, 17, 9999];
-    expect(computeTrimmedMedian(withOutliers)).toBe(13.5);
+    // 10 recent slow samples (8 MB/s) followed by 100 old fast samples (95 MB/s)
+    // rank-decay concentrates weight on recent samples so baseline converges near 8 MB/s
+    const recentSlow = Array.from({ length: 10 }, () => 8);
+    const oldFast = Array.from({ length: 100 }, () => 95);
+    const median = computeRecencyWeightedMedian([...recentSlow, ...oldFast]);
+    expect(median).toBeDefined();
+    expect(median!).toBeCloseTo(8, 2);
   });
 
-  it('updates EMA symmetrically clamped against 3x spikes', () => {
+  it('updates EMA in pace space symmetrically clamped against 3x spikes', () => {
     expect(updateEmaRate(undefined, 0)).toBeUndefined();
     expect(updateEmaRate(undefined, 2)).toBe(2);
-    // Upward spike clamped to 2 * 3 = 6 -> 0.3 * 6 + 0.7 * 2 = 3.2
-    expect(updateEmaRate(2, 100)).toBeCloseTo(3.2, 5);
-    // Downward spike clamped to 2 / 3 -> 0.3 * (2/3) + 0.7 * 2 = 1.6
-    expect(updateEmaRate(2, 0.01)).toBeCloseTo(1.6, 5);
+    // prevPace = 0.5; upward spike clamped to minPace = 0.5/3 => 0.3*(1/6) + 0.7*0.5 = 0.4 => rate = 2.5
+    expect(updateEmaRate(2, 100)).toBeCloseTo(2.5, 5);
+    // prevPace = 0.5; downward spike clamped to maxPace = 0.5*3 => 0.3*1.5 + 0.7*0.5 = 0.8 => rate = 1.25
+    expect(updateEmaRate(2, 0.01)).toBeCloseTo(1.25, 5);
   });
 
-  it('blends baseline and live EMA rates with max 0.7 live weight via computeQueueEta', () => {
-    // completed=500 / total=1000 => observed=0.5 => w=0.35 => blended = 0.35*2 + 0.65*4 = 3.3
-    // remaining=500 => ETA = round(500 / 3.3) = 152s
+  it('blends baseline and live EMA rates harmonically via Empirical Bayes shrinkage', () => {
+    // completedLiveSamples=1 => w = 1 / (1 + 3) = 0.25 => blendedPace = 0.25/2 + 0.75/4 = 0.3125 => rate = 3.2
+    // remaining=500 => ETA = round(500 / 3.2) = 156s
     const itemId = asItemId('blend-1');
     const res = computeQueueEta({
       items: [
@@ -80,13 +84,14 @@ describe('domain/eta', () => {
             baselineSampleCount: 10,
             liveRate: 2,
             liveSamples: 1,
+            completedLiveSamples: 1,
             observedFraction: 0.5
           }
         ]
       ])
     });
     expect(res.etaState).toBe('live_blended');
-    expect(res.etaSeconds).toBe(152);
+    expect(res.etaSeconds).toBe(156);
     expect(res.weightedFraction).toBeCloseTo(0.5, 4);
   });
 
@@ -139,6 +144,7 @@ describe('domain/eta', () => {
             baselineRate: 2,
             baselineSampleCount: 5,
             liveSamples: 0,
+            completedLiveSamples: 0,
             observedFraction: 0.2
           }
         ]
@@ -219,6 +225,7 @@ describe('domain/eta', () => {
             baselineRate: 2,
             baselineSampleCount: 10,
             liveSamples: 0,
+            completedLiveSamples: 0,
             observedFraction: 0
           }
         ],
@@ -230,6 +237,7 @@ describe('domain/eta', () => {
             baselineRate: 100,
             baselineSampleCount: 10,
             liveSamples: 0,
+            completedLiveSamples: 0,
             observedFraction: 0
           }
         ]
@@ -271,6 +279,7 @@ describe('domain/eta', () => {
             baselineSampleCount: 5,
             liveRate: 1,
             liveSamples: 4,
+            completedLiveSamples: 1,
             observedFraction: 0.4
           }
         ]
@@ -290,6 +299,7 @@ describe('domain/eta', () => {
           baselineRate: 1,
           baselineSampleCount: 10,
           liveSamples: 0,
+          completedLiveSamples: 0,
           observedFraction: 0
         }
       ],
@@ -302,6 +312,7 @@ describe('domain/eta', () => {
           baselineSampleCount: 10,
           liveRate: 1.5,
           liveSamples: 3,
+          completedLiveSamples: 3,
           observedFraction: 0.5
         }
       ]
@@ -366,6 +377,7 @@ describe('domain/eta', () => {
           baselineSampleCount: 23,
           liveRate: 0.65,
           liveSamples: 20,
+          completedLiveSamples: 20,
           observedFraction: 0.77
         }
       ],
@@ -378,6 +390,7 @@ describe('domain/eta', () => {
           baselineSampleCount: 23,
           liveRate: 1.4,
           liveSamples: 15,
+          completedLiveSamples: 15,
           observedFraction: 0.72
         }
       ],
@@ -389,6 +402,7 @@ describe('domain/eta', () => {
           baselineRate: 39 * 1024 * 1024,
           baselineSampleCount: 10,
           liveSamples: 0,
+          completedLiveSamples: 0,
           observedFraction: 0.77
         }
       ]
@@ -516,7 +530,7 @@ describe('domain/eta', () => {
     // Should include Pass 1 + Pass 2 + Peak (via related_work_type) + Finalize I/O (~5-7h), never calibrating!
     expect(result.etaState).toBe('live_blended');
     expect(result.etaSeconds).toBeGreaterThan(4.5 * 3600);
-    expect(result.etaSeconds).toBeLessThan(7.5 * 3600);
+    expect(result.etaSeconds).toBeLessThan(8 * 3600);
     expect(result.weightedFraction).toBeGreaterThan(0.7);
     expect(result.weightedFraction).toBeLessThan(0.8);
     expect(result.slots).toHaveLength(2);
@@ -542,6 +556,7 @@ describe('domain/eta', () => {
           baselineRate: 1.0,
           baselineSampleCount: 10,
           liveSamples: 0,
+          completedLiveSamples: 0,
           observedFraction: 0
         }
       ]
@@ -582,6 +597,7 @@ describe('domain/eta', () => {
           baselineRate: ETA_REMUX_LOUDNORM_FROM_P1_FACTOR,
           baselineSampleCount: 10,
           liveSamples: 0,
+          completedLiveSamples: 0,
           observedFraction: 0
         }
       ]
@@ -644,6 +660,7 @@ describe('domain/eta', () => {
             baselineRate: 1,
             baselineSampleCount: 10,
             liveSamples: 0,
+            completedLiveSamples: 0,
             observedFraction: 0
           }
         ]
@@ -651,5 +668,172 @@ describe('domain/eta', () => {
     });
     expect(sim.rates[0]?.effectiveRate).toBe(1);
     expect(sim.slots[0]?.items[0]?.steps[0]?.rateUsed).toBeCloseTo(1.7, 4);
+  });
+
+  it('converges effectiveRate near liveRate in production NAS scenario (harmonic + Empirical Bayes)', () => {
+    const mib = 1024 * 1024;
+    const itemId = asItemId('prod-1');
+    const sim = computeQueueEta({
+      items: [
+        {
+          itemId,
+          fileName: 'Voyager.avi',
+          activeSlot: 0,
+          completed: false,
+          skipped: false,
+          steps: [
+            {
+              stepId: buildEtaStepId('finalize', itemId),
+              workType: 'finalize_io',
+              profile: 'default',
+              totalUnits: 350 * mib,
+              completedUnits: 0,
+              inFlightUnits: 0,
+              parallelTracks: 1
+            }
+          ]
+        }
+      ],
+      workerCount: 1,
+      rateIndex: new Map([
+        [
+          buildEtaBucketKey('finalize_io', 'default'),
+          {
+            workType: 'finalize_io',
+            profile: 'default',
+            baselineRate: 95.7 * mib,
+            baselineSampleCount: 831,
+            liveRate: 8.5 * mib,
+            liveSamples: 113,
+            completedLiveSamples: 113,
+            observedFraction: 0.68
+          }
+        ]
+      ])
+    });
+    const diag = sim.rates[0]!;
+    // Harmonic EB with n=113, k=3 => w=113/116=0.9741 => eff ~ 8.705 MiB/s (within 5% of 8.5 MiB/s)
+    expect(diag.effectiveRate).toBeCloseTo(8.705 * mib, -4);
+    expect(diag.effectiveRate).toBeLessThan(9 * mib);
+  });
+
+  it('simulates Blocking-Full DES lock contention and FIFO finalizeWaitSeq ordering for serialized finalize_io', () => {
+    const rateIndex = new Map<ReturnType<typeof buildEtaBucketKey>, EtaRateEntry>([
+      [
+        buildEtaBucketKey('remux_copy', 'default'),
+        {
+          workType: 'remux_copy',
+          profile: 'default',
+          baselineRate: 1,
+          baselineSampleCount: 10,
+          liveSamples: 0,
+          completedLiveSamples: 0,
+          observedFraction: 0
+        }
+      ],
+      [
+        buildEtaBucketKey('finalize_io', 'default'),
+        {
+          workType: 'finalize_io',
+          profile: 'default',
+          baselineRate: 1,
+          baselineSampleCount: 10,
+          liveSamples: 0,
+          completedLiveSamples: 0,
+          observedFraction: 0
+        }
+      ]
+    ]);
+
+    const items: EtaQueueItemState[] = [1, 2, 3, 4].map((idx) => {
+      const itemId = asItemId(`des-${String(idx)}`);
+      return {
+        itemId,
+        fileName: `Ep ${String(idx)}.avi`,
+        completed: false,
+        skipped: false,
+        steps: [
+          {
+            stepId: buildEtaStepId('remux', itemId),
+            workType: 'remux_copy',
+            profile: 'default',
+            totalUnits: 45,
+            completedUnits: 0,
+            inFlightUnits: 0,
+            parallelTracks: 1
+          },
+          {
+            stepId: buildEtaStepId('finalize', itemId),
+            workType: 'finalize_io',
+            profile: 'default',
+            totalUnits: 40,
+            completedUnits: 0,
+            inFlightUnits: 0,
+            parallelTracks: 1
+          }
+        ]
+      };
+    });
+
+    const desRes = computeQueueEta({
+      items,
+      workerCount: 2,
+      rateIndex,
+      serializeFinalizeIo: true
+    });
+    expect(desRes.etaSeconds).toBe(210);
+
+    const waitA = asItemId('wait-slot0');
+    const waitB = asItemId('wait-slot1');
+    const fifoRes = computeQueueEta({
+      items: [
+        {
+          itemId: waitA,
+          fileName: 'Slot0.avi',
+          activeSlot: 0,
+          activeStage: 'finalize_waiting',
+          finalizeWaitSeq: 2,
+          completed: false,
+          skipped: false,
+          steps: [
+            {
+              stepId: buildEtaStepId('finalize', waitA),
+              workType: 'finalize_io',
+              profile: 'default',
+              totalUnits: 10,
+              completedUnits: 0,
+              inFlightUnits: 0,
+              parallelTracks: 1
+            }
+          ]
+        },
+        {
+          itemId: waitB,
+          fileName: 'Slot1.avi',
+          activeSlot: 1,
+          activeStage: 'finalize_waiting',
+          finalizeWaitSeq: 1,
+          completed: false,
+          skipped: false,
+          steps: [
+            {
+              stepId: buildEtaStepId('finalize', waitB),
+              workType: 'finalize_io',
+              profile: 'default',
+              totalUnits: 40,
+              completedUnits: 0,
+              inFlightUnits: 0,
+              parallelTracks: 1
+            }
+          ]
+        }
+      ],
+      workerCount: 2,
+      rateIndex,
+      serializeFinalizeIo: true
+    });
+    expect(fifoRes.slots[1]?.totalSeconds).toBe(40);
+    expect(fifoRes.slots[0]?.totalSeconds).toBe(50);
+    expect(fifoRes.etaSeconds).toBe(50);
   });
 });

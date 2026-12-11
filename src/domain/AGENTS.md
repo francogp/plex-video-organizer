@@ -23,7 +23,7 @@ Domain Layer Maintainers.
 
 - [constants.ts](constants.ts): Typed constants, extension sets, language maps, and Plex thresholds.
 - [concurrency.ts](concurrency.ts): Unified slot-tracked concurrent worker pool (`runTrackedSlotPool`, `createSlotTracker`, `createWeightedSubStep`, `clampFraction`, `clampPercent`).
-- [eta.ts](eta.ts): Pure unified queue-simulation ETA math kernel (`computeQueueEta`), hierarchical rate resolution, branded `EtaStepId`/`EtaStageId` builders, channel profile mapping, trimmed median, and EMA blending.
+- [eta.ts](eta.ts): Pure unified queue-simulation ETA math kernel (`computeQueueEta`), Blocking-Full DES scheduling, hierarchical rate resolution, branded `EtaStepId`/`EtaStageId` builders, channel profile mapping, recency-weighted median, and pace-space EMA blending.
 - [types.ts](types.ts): Branded IDs, Valibot schemas, and domain DTO interfaces.
 - [plexFormatter.ts](plexFormatter.ts): Deterministic Plex sanitization, `extractPlexIdTags`, `formatTitleWithYear`, split-part, edition, and movie/TV path formatting.
 - [plexAudioTagExtractor.ts](plexAudioTagExtractor.ts): Primary audio codec and channel layout tag formatting.

@@ -859,6 +859,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
 
     const enqueueItemFinalization = (completedItem: ScannedItem, slot: number): Promise<void> => {
       const next = finalizeChain.then(async () => {
+        etaPredictor?.markItemFinalizeActive(completedItem.id);
         emitSlotCleanupStage(slot, completedItem, 'Backing up & cleaning up', 'Cleaning up');
         await backupAndCleanupAfterJob(
           [completedItem],
@@ -952,6 +953,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
         }
         movedToOutput = true;
         emitSlotCleanupStage(slot, completedItem, 'Waiting for backup/cleanup', 'Cleaning up');
+        etaPredictor?.markItemFinalizeWaiting(completedItem.id);
         await enqueueItemFinalization(completedItem, slot);
         slotTracker.clearSlot(slot);
         slotStages[slot] = { active: false };
