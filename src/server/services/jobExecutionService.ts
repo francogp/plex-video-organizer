@@ -51,10 +51,12 @@ import {
 } from './fileMover.ts';
 import {
   buildFfmpegRemuxArgs,
+  isMissingTimestampRemuxError,
   measureLoudnormPass1,
   normalizeSubtitleToUtf8,
   probeMedia,
   runFfmpegRemux,
+  type FfmpegRemuxOptions,
   type LoudnormMeasurements
 } from './media/ffmpegRunner.ts';
 import { openScanCacheDb } from './scanCacheDb.ts';
@@ -478,10 +480,9 @@ async function processSingleJobItem(options: {
   );
 
   const remuxStageLabel = hasLoudnorm ? 'Loudnorm Pass 2/2 (Remuxing)' : 'Remuxing';
-  const args = buildFfmpegRemuxArgs(resolvedItem, tempMkvPath, subInputs, loudnormByStreamOrder);
-  try {
-    await runFfmpegRemux(
-      args,
+  const invokeRemux = (remuxArgs: readonly string[]): Promise<void> =>
+    runFfmpegRemux(
+      remuxArgs,
       resolvedItem.probe.durationSeconds,
       (percent, _eta, update): void => {
         const completedUnits =
@@ -508,6 +509,39 @@ async function processSingleJobItem(options: {
       },
       createChildTracker()
     );
+
+  const args = buildFfmpegRemuxArgs(resolvedItem, tempMkvPath, subInputs, loudnormByStreamOrder);
+  try {
+    try {
+      await invokeRemux(args);
+    } catch (remuxErr) {
+      if (isCancelled() || !isMissingTimestampRemuxError(remuxErr)) {
+        throw remuxErr;
+      }
+      const fallbackOptions: FfmpegRemuxOptions | null = !args.includes('+genpts')
+        ? { forceGenpts: true }
+        : args.includes('mpeg4_unpack_bframes')
+          ? { forceGenpts: true, disableMpeg4UnpackBframes: true }
+          : null;
+      if (!fallbackOptions) {
+        throw remuxErr;
+      }
+      try {
+        await fs.rm(tempMkvPath, { force: true });
+      } catch (rmErr) {
+        const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
+        onLog('warn', `Failed to remove partial temp file "${tempMkvPath}": ${msg}`);
+      }
+      onLog('info', `Retrying remux for ${resolvedItem.fileName} with timestamp recovery...`);
+      const fallbackArgs = buildFfmpegRemuxArgs(
+        resolvedItem,
+        tempMkvPath,
+        subInputs,
+        loudnormByStreamOrder,
+        fallbackOptions
+      );
+      await invokeRemux(fallbackArgs);
+    }
 
     if (isCancelled()) {
       etaPredictor?.skipTask(remuxTaskId);

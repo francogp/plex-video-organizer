@@ -656,7 +656,30 @@ const GENPTS_FALLBACK_EXTENSIONS: ReadonlySet<string> = new Set([
   '.flv'
 ]);
 
-function needsGenptsInput(item: ScannedItem): boolean {
+export interface FfmpegRemuxOptions {
+  readonly forceGenpts?: boolean;
+  readonly disableMpeg4UnpackBframes?: boolean;
+}
+
+const MISSING_TIMESTAMP_ERROR_REGEX =
+  /can't write packet with unknown timestamp|timestamps are unset in a packet/i;
+
+/** Returns true when FFmpeg failed because Matroska rejected packets with unset PTS/DTS. */
+export function isMissingTimestampRemuxError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return MISSING_TIMESTAMP_ERROR_REGEX.test(msg);
+}
+
+function needsGenptsInput(item: ScannedItem, options?: FfmpegRemuxOptions): boolean {
+  if (options?.forceGenpts) {
+    return true;
+  }
+  if (
+    !options?.disableMpeg4UnpackBframes &&
+    item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4'
+  ) {
+    return true;
+  }
   const rawFormat = item.probe.formatName.trim().toLowerCase();
   if (rawFormat && rawFormat !== 'unknown') {
     return rawFormat.split(',').some((token) => GENPTS_FORMAT_TOKENS.has(token.trim()));
@@ -677,10 +700,11 @@ export function buildFfmpegRemuxArgs(
   item: ScannedItem,
   tempOutputPath: string,
   resolvedSubInputs: readonly { readonly sub: ExternalSubtitleFile; readonly inputPath: string }[],
-  loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>
+  loudnormByStreamOrder?: ReadonlyMap<number, LoudnormMeasurements>,
+  options?: FfmpegRemuxOptions
 ): readonly string[] {
   const args: string[] = ['-y', '-threads', '0'];
-  if (needsGenptsInput(item)) {
+  if (needsGenptsInput(item, options)) {
     args.push('-fflags', '+genpts');
   }
   args.push('-i', item.sourcePath);
@@ -690,7 +714,10 @@ export function buildFfmpegRemuxArgs(
   }
 
   args.push('-map', '0:V:0', '-c:v', 'copy');
-  if (item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4') {
+  if (
+    !options?.disableMpeg4UnpackBframes &&
+    item.probe.videoStreams[0]?.codecName.toLowerCase() === 'mpeg4'
+  ) {
     args.push('-bsf:v', 'mpeg4_unpack_bframes');
   }
 

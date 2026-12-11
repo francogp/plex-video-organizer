@@ -13,6 +13,7 @@ import {
   analyzeAudioVolume,
   buildFfmpegRemuxArgs,
   detectFfmpegVersion,
+  isMissingTimestampRemuxError,
   measureLoudnormPass1,
   normalizeSubtitleToUtf8,
   probeMedia,
@@ -839,13 +840,55 @@ describe('ffmpegRunner', () => {
       {
         ...baseItem,
         sourcePath: '/input/Misnamed.avi',
-        probe: { ...baseItem.probe, formatName: 'matroska,webm' }
+        probe: {
+          ...baseItem.probe,
+          formatName: 'matroska,webm',
+          videoStreams: [{ index: 0, codecName: 'h264', width: 1280, height: 720 }]
+        }
       },
       '/input/out.tmp.mkv',
       []
     );
     expect(misnamedMkvArgs).not.toContain('-fflags');
     expect(misnamedMkvArgs).not.toContain('+genpts');
+
+    const matroskaMpeg4Args = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Married.avi',
+        probe: { ...baseItem.probe, formatName: 'matroska,webm' }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    expect(matroskaMpeg4Args).toContain('-fflags');
+    expect(matroskaMpeg4Args).toContain('+genpts');
+    expect(matroskaMpeg4Args).toContain('mpeg4_unpack_bframes');
+
+    const recoveryFallbackArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Married.avi',
+        probe: { ...baseItem.probe, formatName: 'matroska,webm' }
+      },
+      '/input/out.tmp.mkv',
+      [],
+      undefined,
+      { forceGenpts: true, disableMpeg4UnpackBframes: true }
+    );
+    expect(recoveryFallbackArgs).toContain('-fflags');
+    expect(recoveryFallbackArgs).toContain('+genpts');
+    expect(recoveryFallbackArgs).not.toContain('mpeg4_unpack_bframes');
+
+    expect(
+      isMissingTimestampRemuxError(
+        new Error("[matroska] Can't write packet with unknown timestamp")
+      )
+    ).toBe(true);
+    expect(
+      isMissingTimestampRemuxError(new Error('Timestamps are unset in a packet for stream 0.'))
+    ).toBe(true);
+    expect(isMissingTimestampRemuxError(new Error('No space left on device'))).toBe(false);
 
     // 3b. MPEG-1 Program Stream (.mpg and misnamed .avi) receives -fflags +genpts without mpeg4_unpack_bframes
     const mpegPsArgs = buildFfmpegRemuxArgs(
