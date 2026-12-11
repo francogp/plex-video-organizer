@@ -3,9 +3,9 @@ import path from 'node:path';
 
 import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
-import { needsSpanishSubtitles } from '../../domain/plexAudioTagExtractor.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
+import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
 import { buildMergedTrackSelection } from '../../domain/trackSelection.ts';
 import {
   asJobId,

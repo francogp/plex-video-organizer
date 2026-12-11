@@ -12,7 +12,7 @@ import {
   MAX_JOB_RETRY_ATTEMPTS,
   MAX_SERVER_LOG_ENTRIES
 } from '../../domain/constants.ts';
-import { hasEffectiveSpanishAudio } from '../../domain/plexAudioTagExtractor.ts';
+import { hasEffectiveSpanishAudio } from '../../domain/spanishAudioDetector.ts';
 import { reapplyAudioFilterToItem } from '../../domain/trackSelection.ts';
 import {
   AudioLanguageCodeSchema,

@@ -857,6 +857,16 @@ function appendAudioStreamRemuxArgs(options: AppendAudioStreamRemuxOptions): voi
   }
 }
 
+function resolveExternalSubtitleCodec(sub: ExternalSubtitleFile): 'srt' | 'copy' {
+  if (sub.extension === '.srt' || sub.extension === '.vtt') {
+    return 'srt';
+  }
+  if (sub.extension === '.sub' && !sub.idxPairPath) {
+    return 'srt';
+  }
+  return 'copy';
+}
+
 /** Builds deterministic shell-free `ffmpeg` arguments for lossless V/A MKV remuxing (with optional audio normalization). */
 export function buildFfmpegRemuxArgs(
   item: ScannedItem,
@@ -952,7 +962,7 @@ export function buildFfmpegRemuxArgs(
 
   resolvedSubInputs.forEach((entry, inputOffset): void => {
     args.push('-map', `${String(inputOffset + 1)}:0`);
-    args.push(`-c:s:${String(outSubIdx)}`, 'copy');
+    args.push(`-c:s:${String(outSubIdx)}`, resolveExternalSubtitleCodec(entry.sub));
     args.push(`-metadata:s:s:${String(outSubIdx)}`, `language=${entry.sub.language}`);
     if (entry.sub.isForced) {
       args.push(`-disposition:s:${String(outSubIdx)}`, 'forced');

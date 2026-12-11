@@ -26,7 +26,9 @@ Domain Layer Maintainers.
 - [eta.ts](eta.ts): Pure unified queue-simulation ETA math kernel (`computeQueueEta`), hierarchical rate resolution, branded `EtaStepId`/`EtaStageId` builders, channel profile mapping, trimmed median, and EMA blending.
 - [types.ts](types.ts): Branded IDs, Valibot schemas, and domain DTO interfaces.
 - [plexFormatter.ts](plexFormatter.ts): Deterministic Plex sanitization, `extractPlexIdTags`, `formatTitleWithYear`, split-part, edition, and movie/TV path formatting.
-- [plexAudioTagExtractor.ts](plexAudioTagExtractor.ts): Primary audio codec/channel tag and Spanish audio detection helpers.
+- [plexAudioTagExtractor.ts](plexAudioTagExtractor.ts): Primary audio codec and channel layout tag formatting.
+- [spanishAudioDetector.ts](spanishAudioDetector.ts): Spanish audio detection helper (`hasEffectiveSpanishAudio`).
+- [spanishSubtitlePolicy.ts](spanishSubtitlePolicy.ts): Spanish subtitle auto-download need predicate (`needsSpanishSubtitles`).
 - [plexTagExtractor.ts](plexTagExtractor.ts): Deterministic Plex movie bracket tag extraction from filename, FFprobe, and track selection.
 - [trackSelection.ts](trackSelection.ts): Pure audio track selection helpers (`ensureValidAudioTrackSelection`, `buildFilteredAudioTracks`, `reapplyAudioFilterToItem`).
 - [libraryVerifier.ts](libraryVerifier.ts): Pure Plex library compliance verifier and bottom-up rename step planner.

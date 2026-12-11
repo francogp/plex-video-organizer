@@ -3,7 +3,8 @@ import {
   RESOLUTION_TAG_MAP,
   type ResolutionToken
 } from './constants.ts';
-import { extractPrimaryAudioTag, hasEffectiveSpanishAudio } from './plexAudioTagExtractor.ts';
+import { extractPrimaryAudioTag } from './plexAudioTagExtractor.ts';
+import { hasEffectiveSpanishAudio } from './spanishAudioDetector.ts';
 import type { MediaProbeSummary, PlexTagContext } from './types.ts';
 
 const RESOLUTION_REGEX = /\b(480p|720p|1080p|1440p|2160p|4320p|2k|4k|8k)\b/i;

@@ -8,7 +8,12 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 const spawnMock = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', () => ({ spawn: spawnMock }));
 
-import { asIso639_2Code, asItemId, type ScannedItem } from '../../src/domain/types.ts';
+import {
+  asIso639_2Code,
+  asItemId,
+  type ExternalSubtitleFile,
+  type ScannedItem
+} from '../../src/domain/types.ts';
 import {
   analyzeAudioVolume,
   buildFfmpegRemuxArgs,
@@ -1129,5 +1134,81 @@ describe('ffmpegRunner', () => {
     expect(explicitArgs).toContain('libx264');
     expect(explicitArgs[explicitArgs.indexOf('-c:a:0') + 1]).toBe('flac');
     expect(explicitArgs).not.toContain('-ar:a:0');
+
+    // External subtitle codec mapping: .srt/.vtt/standalone .sub -> srt; .ass/.ssa/VobSub .sub -> copy
+    const extSubs: ExternalSubtitleFile[] = [
+      {
+        path: '/in/Ep.spa.srt',
+        relativePath: 'Ep.spa.srt',
+        extension: '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/in/Ep.eng.vtt',
+        relativePath: 'Ep.eng.vtt',
+        extension: '.vtt',
+        language: asIso639_2Code('eng'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/in/Ep.por.sub',
+        relativePath: 'Ep.por.sub',
+        extension: '.sub',
+        language: asIso639_2Code('por'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/in/Ep.jpn.ass',
+        relativePath: 'Ep.jpn.ass',
+        extension: '.ass',
+        language: asIso639_2Code('jpn'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/in/Ep.fra.sub',
+        relativePath: 'Ep.fra.sub',
+        extension: '.sub',
+        idxPairPath: '/in/Ep.fra.idx',
+        language: asIso639_2Code('fra'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      }
+    ];
+    const subCodecArgs = buildFfmpegRemuxArgs(
+      {
+        ...rmvbItem,
+        probe: {
+          ...rmvbItem.probe,
+          videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }],
+          audioStreams: [
+            {
+              index: 1,
+              streamOrder: 0,
+              codecName: 'aac',
+              language: asIso639_2Code('eng'),
+              channels: 2,
+              isDefault: true
+            }
+          ]
+        }
+      },
+      '/input/subs.tmp.mkv',
+      extSubs.map((sub) => ({ sub, inputPath: sub.idxPairPath ?? sub.path }))
+    );
+    expect(subCodecArgs[subCodecArgs.indexOf('-c:s:0') + 1]).toBe('srt');
+    expect(subCodecArgs[subCodecArgs.indexOf('-c:s:1') + 1]).toBe('srt');
+    expect(subCodecArgs[subCodecArgs.indexOf('-c:s:2') + 1]).toBe('srt');
+    expect(subCodecArgs[subCodecArgs.indexOf('-c:s:3') + 1]).toBe('copy');
+    expect(subCodecArgs[subCodecArgs.indexOf('-c:s:4') + 1]).toBe('copy');
   });
 });

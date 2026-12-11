@@ -6,7 +6,7 @@ import {
   OUTPUT_CATEGORIES,
   type AudioNormalizationMode
 } from '../../domain/constants.ts';
-import { needsSpanishSubtitles } from '../../domain/plexAudioTagExtractor.ts';
+import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
 import type {
   AudioNormalizationConfig,
   AudioTrackAnalysis,

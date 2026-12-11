@@ -58,7 +58,7 @@ vi.mock('../../src/server/services/metadata/imdbClient.ts', async (importOrigina
 });
 
 import { buildMovieVerificationEntry } from '../../src/domain/libraryVerifier.ts';
-import { needsSpanishSubtitles } from '../../src/domain/plexAudioTagExtractor.ts';
+import { needsSpanishSubtitles } from '../../src/domain/spanishSubtitlePolicy.ts';
 import {
   asClientId,
   asImdbId,

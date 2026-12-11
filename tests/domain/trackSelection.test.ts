@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import { DEFAULT_AUDIO_PREFERRED_LANGUAGES } from '../../src/domain/constants.ts';
-import {
-  hasEffectiveSpanishAudio,
-  needsSpanishSubtitles
-} from '../../src/domain/plexAudioTagExtractor.ts';
+import { hasEffectiveSpanishAudio } from '../../src/domain/spanishAudioDetector.ts';
+import { needsSpanishSubtitles } from '../../src/domain/spanishSubtitlePolicy.ts';
 import {
   buildFilteredAudioTracks,
   buildMergedTrackSelection

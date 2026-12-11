@@ -466,7 +466,15 @@ export const LANGUAGE_CODE_MAP = {
 export type LanguageAlias = keyof typeof LANGUAGE_CODE_MAP;
 
 /** Subtitle text codecs incompatible with MKV copy that convert cleanly to SRT. */
-const CONVERTIBLE_TEXT_SUBTITLE_CODECS = ['mov_text', 'tx3g'] as const;
+const CONVERTIBLE_TEXT_SUBTITLE_CODECS = [
+  'mov_text',
+  'tx3g',
+  'microdvd',
+  'subviewer',
+  'subviewer1',
+  'sami',
+  'mpl2'
+] as const;
 export type ConvertibleTextSubtitleCodec = (typeof CONVERTIBLE_TEXT_SUBTITLE_CODECS)[number];
 export const CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET: ReadonlySet<ConvertibleTextSubtitleCodec> =
   new Set<ConvertibleTextSubtitleCodec>(CONVERTIBLE_TEXT_SUBTITLE_CODECS);
