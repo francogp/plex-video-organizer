@@ -917,4 +917,41 @@ describe('metadata clients', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('emits rate_limited diagnostic on OMDb request limit reached and includes retry-after on HTTP 429', async () => {
+    const diagnostics: MetadataDiagnostic[] = [];
+    const omdbLimitFetch = (async (input: string | URL | Request) => {
+      const url = getFetchUrl(input);
+      if (url.includes('omdbapi.com')) {
+        return new Response(
+          JSON.stringify({ Response: 'False', Error: 'Request limit reached!' }),
+          {
+            status: 200
+          }
+        );
+      }
+      return new Response(JSON.stringify({ d: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    await searchMovies('Dune', 2021, 'omdb-key', omdbLimitFetch, {
+      onDiagnostic: (d) => diagnostics.push(d)
+    });
+    expect(diagnostics.some((d) => d.provider === 'omdb' && d.kind === 'rate_limited')).toBe(true);
+
+    const tvmaze429Fetch = (async () =>
+      new Response('Too Many Requests', {
+        status: 429,
+        headers: { 'retry-after': '120' }
+      })) as typeof fetch;
+    const tvDiagnostics: MetadataDiagnostic[] = [];
+    await expect(
+      searchTvShows('Lost', undefined, tvmaze429Fetch, {
+        throwOnFailure: true,
+        onDiagnostic: (d) => tvDiagnostics.push(d)
+      })
+    ).rejects.toMatchObject({ kind: 'rate_limited', provider: 'tvmaze' });
+    expect(tvDiagnostics[0]?.message).toMatch(
+      /retry-after: 2m \(reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)/
+    );
+  });
 });

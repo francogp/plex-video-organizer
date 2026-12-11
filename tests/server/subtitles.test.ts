@@ -70,8 +70,10 @@ import {
 } from '../../src/domain/types.ts';
 import { loadConfig } from '../../src/server/config.ts';
 import { createRequestHandler } from '../../src/server/routes.ts';
+import { ApiRateLimitError } from '../../src/server/services/apiRateLimitGuard.ts';
 import { JobRunner } from '../../src/server/services/jobRunner.ts';
 import { scanLibrariesForCompliance } from '../../src/server/services/libraryVerifierService.ts';
+import { executeScanWorkflow } from '../../src/server/services/scanMetadataService.ts';
 import {
   type PreviewSpawnFn,
   streamSubtitlePreviewVtt,
@@ -1715,5 +1717,365 @@ describe('subtitles & verifier tag recalculation', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('throws ApiRateLimitError on HTTP 406/429 and stops auto-download loop with 1 error toast while retrying on rescan', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-sub-quota-loop-'));
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const configDir = path.join(tmpDir, 'config');
+      const moviesDir = path.join(tmpDir, 'movies');
+      const animatedMoviesDir = path.join(tmpDir, 'animated-movies');
+      const tvDir = path.join(tmpDir, 'tv');
+      const animatedSeriesDir = path.join(tmpDir, 'animated-series');
+      const backupDir = path.join(tmpDir, 'backup');
+      await Promise.all(
+        [
+          inputDir,
+          configDir,
+          moviesDir,
+          animatedMoviesDir,
+          tvDir,
+          animatedSeriesDir,
+          backupDir
+        ].map((dir) => fs.mkdir(dir, { recursive: true }))
+      );
+      for (let i = 1; i <= 5; i++) {
+        await fs.writeFile(
+          path.join(inputDir, `Movie ${String(i)} (2024).mkv`),
+          `video-${String(i)}`
+        );
+      }
+      const cfg = loadConfig({
+        INPUT_DIR: inputDir,
+        CONFIG_DIR: configDir,
+        MOVIES_DIR: moviesDir,
+        ANIMATED_MOVIES_DIR: animatedMoviesDir,
+        TV_SHOWS_DIR: tvDir,
+        ANIMATED_SERIES_DIR: animatedSeriesDir,
+        BACKUP_DIR: backupDir
+      });
+
+      const dummyItem: ScannedItem = {
+        id: asItemId('q-item'),
+        sourcePath: path.join(inputDir, 'Movie 1 (2024).mkv'),
+        relativePath: 'Movie 1 (2024).mkv',
+        fileName: 'Movie 1 (2024).mkv',
+        mediaKind: 'movie',
+        category: 'movies',
+        episodeOrder: 'aired',
+        parsedTitle: 'Movie 1',
+        parsedYear: 2024,
+        include: true,
+        tags: [],
+        probe: {
+          formatName: 'matroska',
+          durationSeconds: 120,
+          sizeBytes: 1_000_000,
+          bitrateBps: 2_000_000,
+          videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }],
+          audioStreams: [
+            {
+              index: 1,
+              streamOrder: 0,
+              codecName: 'aac',
+              language: asIso639_2Code('eng'),
+              channels: 2,
+              isDefault: true
+            }
+          ],
+          subtitleStreams: []
+        },
+        externalSubtitles: [],
+        candidates: [],
+        trackSelection: {
+          audioTracks: [
+            { streamOrder: 0, language: asIso639_2Code('eng'), include: true, isDefault: true }
+          ],
+          subtitleMergeMode: 'keep-and-add',
+          includedInternalSubtitles: [],
+          externalSubtitleOrder: [],
+          needsUserPrompt: false
+        },
+        warnings: []
+      };
+
+      await expect(
+        downloadSubtitleCandidateForItem(
+          dummyItem,
+          {
+            id: 'os-406',
+            provider: 'opensubtitles-rest',
+            language: asIso639_2Code('spa'),
+            variant: 'neutral',
+            releaseName: 'm.srt',
+            downloadUrl: 'https://api.opensubtitles.com/api/v1/download?file_id=123',
+            remoteFileId: 123,
+            hashMatch: false,
+            score: 80
+          },
+          { ...cfg, openSubtitlesApiKey: 'os-key' },
+          {
+            fetchFn: async () =>
+              new Response(
+                JSON.stringify({
+                  message: 'Quota exceeded',
+                  remaining: 0,
+                  reset_time: '05 hours and 36 minutes',
+                  reset_time_utc: '2026-12-12 00:00:00 UTC'
+                }),
+                { status: 406 }
+              )
+          }
+        )
+      ).rejects.toMatchObject({
+        name: 'ApiRateLimitError',
+        message: expect.stringMatching(
+          /05 hours and 36 minutes \(reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)/
+        )
+      });
+
+      await expect(
+        downloadSubtitleCandidateForItem(
+          dummyItem,
+          {
+            id: 'yify-429-http-date',
+            provider: 'yify',
+            language: asIso639_2Code('spa'),
+            variant: 'neutral',
+            releaseName: 'm.zip',
+            downloadUrl: 'https://example.com/m.zip',
+            hashMatch: false,
+            isArchive: true,
+            score: 50
+          },
+          cfg,
+          {
+            fetchFn: async () =>
+              new Response('Too Many Requests', {
+                status: 429,
+                headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }
+              })
+          }
+        )
+      ).rejects.toMatchObject({
+        name: 'ApiRateLimitError',
+        message: expect.stringMatching(
+          /YIFY Subtitles API.*reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/
+        )
+      });
+
+      await expect(
+        downloadSubtitleCandidateForItem(
+          dummyItem,
+          {
+            id: 'yify-429',
+            provider: 'yify',
+            language: asIso639_2Code('spa'),
+            variant: 'neutral',
+            releaseName: 'm.zip',
+            downloadUrl: 'https://example.com/m.zip',
+            hashMatch: false,
+            isArchive: true,
+            score: 50
+          },
+          cfg,
+          {
+            fetchFn: async () =>
+              new Response('Too Many Requests', { status: 429, headers: { 'retry-after': '3600' } })
+          }
+        )
+      ).rejects.toMatchObject({
+        name: 'ApiRateLimitError',
+        message: expect.stringMatching(
+          /YIFY Subtitles API.*reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/
+        )
+      });
+
+      // Search-time HTTP 429 on any subtitle provider (e.g. subdl) also throws ApiRateLimitError
+      await expect(
+        searchSpanishSubtitlesForItem(
+          dummyItem,
+          { ...cfg, subdlApiKey: 'subdl-key' },
+          {
+            computeHash: async () => ({ videoHash: '0123456789abcdef', videoSize: 1_000_000 }),
+            fetchFn: async (input) => {
+              const url =
+                typeof input === 'string'
+                  ? input
+                  : input instanceof URL
+                    ? input.toString()
+                    : input.url;
+              if (url.includes('api.subdl.com')) {
+                return new Response('Too Many Requests', {
+                  status: 429,
+                  headers: { 'retry-after': '120' }
+                });
+              }
+              return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });
+            }
+          }
+        )
+      ).rejects.toMatchObject({
+        name: 'ApiRateLimitError',
+        message: expect.stringMatching(/SubDL API.*reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+      });
+
+      let downloadAttempts = 0;
+      const runScanOnce = async (): Promise<{
+        readonly logs: readonly { readonly level: string; readonly message: string }[];
+        readonly completedItems: readonly ScannedItem[];
+      }> => {
+        const logs: { level: string; message: string }[] = [];
+        let completedItems: readonly ScannedItem[] = [];
+        await executeScanWorkflow({
+          config: cfg,
+          autoDownloadSubtitles: true,
+          preferredLanguages: ['eng', 'spa'],
+          audioPreferredLanguages: ['spa', 'eng'],
+          isCancelled: () => false,
+          isItemSkipped: () => false,
+          createChildTracker: () => () => undefined,
+          createScanChildTracker: () => () => undefined,
+          searchSubtitles: async (item) => [
+            {
+              id: `cand-${item.fileName}`,
+              provider: 'opensubtitles-rest',
+              language: asIso639_2Code('spa'),
+              variant: 'neutral',
+              releaseName: item.fileName,
+              downloadUrl: 'https://api.opensubtitles.com/api/v1/download?file_id=555',
+              remoteFileId: 555,
+              hashMatch: false,
+              score: 90
+            }
+          ],
+          downloadSubtitle: async () => {
+            downloadAttempts += 1;
+            throw new ApiRateLimitError(
+              'opensubtitles-rest',
+              'OpenSubtitles REST download failed (HTTP 406): Quota reached (remaining: 0, reset: 05 hours and 36 minutes)',
+              { httpStatus: 406, resetTime: '05 hours and 36 minutes' }
+            );
+          },
+          onLog: (level, message) => {
+            logs.push({ level, message });
+          },
+          onProgress: () => undefined,
+          onCompleted: async (items) => {
+            completedItems = items;
+          },
+          onCancelledItems: () => undefined,
+          onError: (msg) => {
+            throw new Error(`Unexpected scan error: ${msg}`);
+          }
+        });
+        return { logs, completedItems };
+      };
+
+      // Scan 1: stops immediately after hitting quota (at most SUBTITLE_DOWNLOAD_CONCURRENCY in-flight),
+      // emits exactly 1 error toast log and 0 per-file subtitle warn spam, and still completes scan.
+      const scan1 = await runScanOnce();
+      expect(scan1.completedItems).toHaveLength(5);
+      expect(downloadAttempts).toBeLessThanOrEqual(3);
+      const errorLogs1 = scan1.logs.filter((l) => l.level === 'error');
+      const subWarnLogs1 = scan1.logs.filter(
+        (l) => l.level === 'warn' && l.message.includes('Subtitle auto-download skipped')
+      );
+      expect(errorLogs1).toHaveLength(1);
+      expect(errorLogs1[0]?.message).toContain('[API Limit: OpenSubtitles REST API]');
+      expect(errorLogs1[0]?.message).toContain('05 hours and 36 minutes');
+      expect(subWarnLogs1).toHaveLength(0);
+
+      // Scan 2 (user manually rescans): tries fresh again, hits limit, and stops again cleanly.
+      const attemptsAfterScan1 = downloadAttempts;
+      const scan2 = await runScanOnce();
+      expect(scan2.completedItems).toHaveLength(5);
+      expect(downloadAttempts).toBeGreaterThan(attemptsAfterScan1);
+      expect(downloadAttempts - attemptsAfterScan1).toBeLessThanOrEqual(3);
+      expect(scan2.logs.filter((l) => l.level === 'error')).toHaveLength(1);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses parent_imdb_id for TV queries and falls back to episodeTitle for Season 00 specials', async () => {
+    const requestedUrls: string[] = [];
+    const results = await searchOpenSubtitlesRest(
+      {
+        mediaKind: 'tv',
+        title: 'Spartacus',
+        year: 2010,
+        imdbId: asImdbId('tt1442449'),
+        seasonNumber: 0,
+        episodeNumber: 1,
+        episodeTitle: 'Past Transgressions',
+        sourceFileName: 'Spartacus.Gods.of.the.Arena.s00e01.1080p.mkv'
+      },
+      'os-key',
+      async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.includes('parent_imdb_id=1442449')) {
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'wrong-movie',
+                attributes: {
+                  language: 'es',
+                  release: 'Il figlio di Spartacus (1962)',
+                  feature_details: {
+                    title: 'The Slave',
+                    movie_name: '1962 - The Slave'
+                  },
+                  files: [{ file_id: 101, file_name: 'slave.srt' }]
+                }
+              },
+              {
+                id: 'wrong-show',
+                attributes: {
+                  language: 'es',
+                  release: 'Other Show Past Transgressions',
+                  feature_details: {
+                    parent_title: 'Other Show',
+                    title: 'Past Transgressions'
+                  },
+                  files: [{ file_id: 102, file_name: 'other.srt' }]
+                }
+              },
+              {
+                id: 'spartacus-special',
+                attributes: {
+                  language: 'es',
+                  release: 'Spartacus.Gods.of.the.Arena.S01E01.Past.Transgressions.BluRay',
+                  download_count: 250,
+                  feature_details: {
+                    parent_title: 'Spartacus: Gods of the Arena',
+                    title: 'Past Transgressions',
+                    movie_name: 'Spartacus: Gods of the Arena - S01E01 Past Transgressions'
+                  },
+                  files: [{ file_id: 192474, file_name: 'spartacus.spa.srt' }]
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+    );
+
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[0]).toContain('parent_imdb_id=1442449');
+    expect(requestedUrls[0]).toContain('season_number=0');
+    expect(requestedUrls[1]).toContain('query=Past+Transgressions');
+    expect(requestedUrls[1]).toContain('type=episode');
+    expect(requestedUrls[1]).not.toContain('parent_imdb_id=');
+    expect(requestedUrls[1]).not.toContain('season_number=');
+    expect(results).toHaveLength(1);
+    expect(results[0]?.remoteFileId).toBe(192474);
   });
 });

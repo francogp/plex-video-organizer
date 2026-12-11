@@ -27,12 +27,22 @@ const emit = defineEmits<{
   clear: [];
 }>();
 
+type LogFilterMode = 'all' | 'errors';
+
 const autoScrollId = useId();
 const autoScroll = ref(getLogsAutoScrollPreference());
+const filterMode = ref<LogFilterMode>('all');
 const listRef = ref<ComponentPublicInstance | HTMLElement | null>(null);
+const errorLogs = computed<readonly SseLogEvent[]>(() =>
+  props.logs.filter((entry) => entry.level === 'error')
+);
+const errorCount = computed<number>(() => errorLogs.value.length);
+const filteredLogs = computed<readonly SseLogEvent[]>(() =>
+  filterMode.value === 'errors' ? errorLogs.value : props.logs
+);
 const logKeys = computed<readonly string[]>(() => {
   const seen = new Map<string, number>();
-  return props.logs.map((entry) => {
+  return filteredLogs.value.map((entry) => {
     const base = `${entry.timestamp}|${entry.level}|${entry.message}`;
     const count = (seen.get(base) ?? 0) + 1;
     seen.set(base, count);
@@ -52,7 +62,7 @@ function resolveListElement(): HTMLElement | null {
 }
 
 async function scrollLogsToLatest(): Promise<void> {
-  if (!autoScroll.value || props.logs.length === 0) {
+  if (!autoScroll.value || filteredLogs.value.length === 0) {
     return;
   }
   await nextTick();
@@ -71,7 +81,7 @@ function onLogsContainerEnter(el: Element, done: () => void): void {
 
 onMounted((): void => {
   const listEl = resolveListElement();
-  if (autoScroll.value && props.logs.length > 0 && listEl) {
+  if (autoScroll.value && filteredLogs.value.length > 0 && listEl) {
     smoothScrollToBottom(listEl, true);
   }
   animateStaggerList(listEl, '.vo-logs__item', true);
@@ -79,12 +89,13 @@ onMounted((): void => {
 
 watch(
   [
-    (): readonly SseLogEvent[] => props.logs,
-    (): number => props.logs.length,
-    (): SseLogEvent | undefined => props.logs.at(-1)
+    (): readonly SseLogEvent[] => filteredLogs.value,
+    (): number => filteredLogs.value.length,
+    (): SseLogEvent | undefined => filteredLogs.value.at(-1),
+    (): LogFilterMode => filterMode.value
   ],
   (): void => {
-    if (!autoScroll.value || props.logs.length === 0) {
+    if (!autoScroll.value || filteredLogs.value.length === 0) {
       return;
     }
     smoothScrollToBottom(resolveListElement(), false);
@@ -103,10 +114,38 @@ watch(autoScroll, (enabled: boolean): void => {
 <template>
   <section class="vo-logs vo-panel" aria-label="Server logs">
     <div class="vo-logs__header">
-      <h2>
-        Server Logs
-        <span class="vo-badge vo-badge--compact">{{ String(props.logs.length) }}</span>
-      </h2>
+      <div class="vo-logs__title-group">
+        <h2>
+          Server Logs
+          <span class="vo-badge vo-badge--compact">{{ String(props.logs.length) }}</span>
+        </h2>
+        <div class="vo-logs__filters" role="group" aria-label="Filter server logs">
+          <button
+            id="server-logs-filter-all-btn"
+            type="button"
+            class="vo-logs__filter-btn"
+            :class="{ 'vo-logs__filter-btn--active': filterMode === 'all' }"
+            :aria-pressed="filterMode === 'all'"
+            @click="filterMode = 'all'"
+          >
+            All
+          </button>
+          <button
+            id="server-logs-filter-errors-btn"
+            type="button"
+            class="vo-logs__filter-btn vo-logs__filter-btn--error"
+            :class="{
+              'vo-logs__filter-btn--active': filterMode === 'errors',
+              'vo-logs__filter-btn--has-errors': errorCount > 0
+            }"
+            :aria-pressed="filterMode === 'errors'"
+            @click="filterMode = 'errors'"
+          >
+            Errors
+            <span class="vo-badge vo-badge--compact">{{ String(errorCount) }}</span>
+          </button>
+        </div>
+      </div>
       <div class="vo-logs__actions">
         <label :for="autoScrollId" class="vo-logs__autoscroll">
           <input
@@ -130,8 +169,12 @@ watch(autoScroll, (enabled: boolean): void => {
       </div>
     </div>
     <Transition mode="out-in" :css="false" @enter="onLogsContainerEnter" @leave="animatePanelLeave">
-      <div v-if="props.logs.length === 0" key="empty" class="vo-logs__empty vo-mono">
-        No server logs yet. Click Scan Input or Process Queue to see activity.
+      <div v-if="filteredLogs.length === 0" key="empty" class="vo-logs__empty vo-mono">
+        {{
+          props.logs.length === 0
+            ? 'No server logs yet. Click Scan Input or Process Queue to see activity.'
+            : 'No error logs.'
+        }}
       </div>
       <TransitionGroup
         v-else
@@ -145,7 +188,7 @@ watch(autoScroll, (enabled: boolean): void => {
         @leave="animatePanelLeave"
       >
         <div
-          v-for="(entry, idx) in props.logs"
+          v-for="(entry, idx) in filteredLogs"
           :key="logKeys[idx]"
           role="listitem"
           class="vo-logs__item"
@@ -183,6 +226,53 @@ watch(autoScroll, (enabled: boolean): void => {
   h2 {
     margin: 0;
     font-size: var(--vo-text-md);
+  }
+}
+
+.vo-logs__title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--vo-space-3);
+}
+
+.vo-logs__filters {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
+  padding: var(--vo-space-1);
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background: var(--vo-bg);
+}
+
+.vo-logs__filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
+  padding: var(--vo-space-1) var(--vo-space-2);
+  border: 1px solid transparent;
+  border-radius: var(--vo-radius-sm);
+  background: transparent;
+  color: var(--vo-text-muted);
+  font-size: var(--vo-text-xs);
+  font-weight: var(--vo-weight-semibold);
+  cursor: pointer;
+
+  &--active {
+    background: var(--vo-surface-elevated);
+    color: var(--vo-text);
+    border-color: var(--vo-border-strong);
+  }
+
+  &--error.vo-logs__filter-btn--has-errors {
+    color: var(--vo-danger);
+  }
+
+  &--error.vo-logs__filter-btn--active {
+    background: color-mix(in sRGB, var(--vo-danger) 14%, var(--vo-surface-elevated));
+    color: var(--vo-danger);
+    border-color: color-mix(in sRGB, var(--vo-danger) 55%, var(--vo-border));
   }
 }
 

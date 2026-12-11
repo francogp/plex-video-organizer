@@ -32,6 +32,11 @@ import {
   type TvdbId
 } from '../../domain/types.ts';
 import { buildMountPathsMap, type AppConfig } from '../config.ts';
+import {
+  ApiRateLimitError,
+  createApiRateLimitGuard,
+  type ApiRateLimitGuard
+} from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
 import {
   buildAllMountLibraryLookup,
@@ -715,6 +720,53 @@ async function resolveDirectIdCandidate(
   return undefined;
 }
 
+async function searchItemFallbackMetadata(
+  item: ScannedItem,
+  seed: MetadataCandidate | undefined,
+  config: AppConfig,
+  lookupCache: Map<string, readonly MetadataCandidate[]>,
+  mountLookup: MountLibraryLookup,
+  lookupOptions: MetadataLookupOptions,
+  itemDiagnostics: readonly MetadataDiagnostic[],
+  metadataGuard?: ApiRateLimitGuard
+): Promise<readonly MetadataCandidate[]> {
+  const queries = buildFallbackSearchQueries(item.parsedTitle, item.fileName);
+  let fetched: readonly MetadataCandidate[] = [];
+  for (const query of queries) {
+    if (metadataGuard?.isAborted()) {
+      break;
+    }
+    const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
+    let result = lookupCache.get(lookupKey);
+    if (result === undefined) {
+      const rawResult =
+        item.mediaKind === 'movie'
+          ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
+          : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
+      result = annotateAndPrioritizeCandidates(
+        rawResult,
+        mountLookup,
+        item.parsedTitle,
+        item.parsedYear
+      );
+      if (result.length > 0 || itemDiagnostics.length === 0) {
+        lookupCache.set(lookupKey, result);
+      }
+    }
+    if (result.length > 0) {
+      fetched = result;
+      break;
+    }
+  }
+  const mergedRaw = fetched.map((cand) => ({
+    ...cand,
+    imdbId: cand.imdbId ?? seed?.imdbId,
+    tvdbId: cand.tvdbId ?? seed?.tvdbId,
+    tmdbId: cand.tmdbId ?? seed?.tmdbId
+  }));
+  return annotateAndPrioritizeCandidates(mergedRaw, mountLookup, item.parsedTitle, item.parsedYear);
+}
+
 async function resolveSingleItemMetadata(
   item: ScannedItem,
   config: AppConfig,
@@ -722,7 +774,8 @@ async function resolveSingleItemMetadata(
   lookupCache: Map<string, readonly MetadataCandidate[]>,
   mountLookup: MountLibraryLookup,
   reportedDiagnostics: Set<string>,
-  onLog: (level: LogLevel, message: string) => void
+  onLog: (level: LogLevel, message: string) => void,
+  metadataGuard?: ApiRateLimitGuard
 ): Promise<ScannedItem> {
   const itemDiagnostics: MetadataDiagnostic[] = [];
   const lookupOptions: MetadataLookupOptions = {
@@ -730,6 +783,10 @@ async function resolveSingleItemMetadata(
     onLog,
     onDiagnostic: (diagnostic) => {
       itemDiagnostics.push(diagnostic);
+      if (diagnostic.kind === 'rate_limited') {
+        metadataGuard?.trip(diagnostic.provider, diagnostic.message);
+        return;
+      }
       const dedupKey = `${diagnostic.provider}:${diagnostic.kind}`;
       if (!reportedDiagnostics.has(dedupKey)) {
         reportedDiagnostics.add(dedupKey);
@@ -748,59 +805,26 @@ async function resolveSingleItemMetadata(
     itemDiagnostics
   );
 
-  let candidates: readonly MetadataCandidate[];
-  let selectedMetadata: MetadataCandidate | undefined;
-  if (directMatch) {
-    candidates = annotateAndPrioritizeCandidates(
-      [directMatch],
-      mountLookup,
-      item.parsedTitle,
-      item.parsedYear
-    );
-    selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
-  } else {
-    const queries = buildFallbackSearchQueries(item.parsedTitle, item.fileName);
-    let fetched: readonly MetadataCandidate[] = [];
-    for (const query of queries) {
-      const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
-      let result = lookupCache.get(lookupKey);
-      if (result === undefined) {
-        const rawResult =
-          item.mediaKind === 'movie'
-            ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
-            : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
-        result = annotateAndPrioritizeCandidates(
-          rawResult,
-          mountLookup,
-          item.parsedTitle,
-          item.parsedYear
-        );
-        if (result.length > 0 || itemDiagnostics.length === 0) {
-          lookupCache.set(lookupKey, result);
-        }
-      }
-      if (result.length > 0) {
-        fetched = result;
-        break;
-      }
-    }
-
-    const mergedRaw = fetched.map((cand) => ({
-      ...cand,
-      imdbId: cand.imdbId ?? seed?.imdbId,
-      tvdbId: cand.tvdbId ?? seed?.tvdbId,
-      tmdbId: cand.tmdbId ?? seed?.tmdbId
-    }));
-    candidates = annotateAndPrioritizeCandidates(
-      mergedRaw,
-      mountLookup,
-      item.parsedTitle,
-      item.parsedYear
-    );
-    selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
-  }
+  const candidates = directMatch
+    ? annotateAndPrioritizeCandidates([directMatch], mountLookup, item.parsedTitle, item.parsedYear)
+    : await searchItemFallbackMetadata(
+        item,
+        seed,
+        config,
+        lookupCache,
+        mountLookup,
+        lookupOptions,
+        itemDiagnostics,
+        metadataGuard
+      );
+  const selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
   let episode = item.episode;
-  if (item.mediaKind === 'tv' && selectedMetadata?.tvdbId && episode) {
+  if (
+    !metadataGuard?.isAborted() &&
+    item.mediaKind === 'tv' &&
+    selectedMetadata?.tvdbId &&
+    episode
+  ) {
     episode = await enrichEpisodeTitle(
       selectedMetadata.tvdbId,
       item.episodeOrder,
@@ -1078,6 +1102,7 @@ async function autoDownloadMissingSpanishSubtitles(
     return items;
   }
 
+  const subtitleGuard = createApiRateLimitGuard(options.onLog, 'automatic subtitle download');
   const result = [...items];
   const total = missingIndices.length;
   emitter.updateSubtitles(0, total, 0, []);
@@ -1090,31 +1115,46 @@ async function autoDownloadMissingSpanishSubtitles(
         const item = result[idx]!;
         return { fileName: item.fileName, itemId: item.id };
       },
-      isCancelled: options.isCancelled,
+      isCancelled: (): boolean => options.isCancelled() || subtitleGuard.isAborted(),
       runItem: async (idx): Promise<void> => {
-        const item = result[idx]!;
-        const candidates = await options.searchSubtitles(
-          item,
-          options.config,
-          undefined,
-          options.onLog
-        );
-        const best = candidates[0];
-        if (!best) {
-          result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
+        if (subtitleGuard.isAborted()) {
           return;
         }
-        const downloaded = await options.downloadSubtitle(item, best, options.config);
-        options.onRecordAutoDownloadedSubtitle?.({
-          ...buildAutoSubtitleKey(options.config, downloaded),
-          itemRelativePath: normalizePosixRelativePath(item.relativePath),
-          provider: best.provider
-        });
-        result[idx] = attachDownloadedSubtitle(item, downloaded, best, 'auto');
-        options.onLog(
-          'info',
-          `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
-        );
+        const item = result[idx]!;
+        try {
+          const candidates = await options.searchSubtitles(
+            item,
+            options.config,
+            undefined,
+            options.onLog
+          );
+          const best = candidates[0];
+          if (!best) {
+            result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
+            return;
+          }
+          if (subtitleGuard.isAborted()) {
+            return;
+          }
+          const downloaded = await options.downloadSubtitle(item, best, options.config);
+          options.onRecordAutoDownloadedSubtitle?.({
+            ...buildAutoSubtitleKey(options.config, downloaded),
+            itemRelativePath: normalizePosixRelativePath(item.relativePath),
+            provider: best.provider
+          });
+          result[idx] = attachDownloadedSubtitle(item, downloaded, best, 'auto');
+          options.onLog(
+            'info',
+            `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
+          );
+        } catch (err) {
+          if (err instanceof Error && err instanceof ApiRateLimitError) {
+            subtitleGuard.trip(err.provider, err.message);
+            result[idx] = { ...item, subtitleStatus: { status: 'failed', message: err.message } };
+            return;
+          }
+          throw err;
+        }
       },
       onItemError: (idx, _poolIdx, err): void => {
         const item = result[idx]!;
@@ -1225,12 +1265,17 @@ async function runScanMetadataEnrichmentPhase(
   const enriched: ScannedItem[] = [];
   const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
   const reportedDiagnostics = new Set<string>();
+  const metadataGuard = createApiRateLimitGuard(options.onLog, 'metadata lookup');
   emitter.updateMetadata(0, scanned.length, []);
 
   try {
     for (const item of scanned) {
       if (options.isCancelled()) {
         break;
+      }
+      if (metadataGuard.isAborted()) {
+        enriched.push(item);
+        continue;
       }
       emitter.updateMetadata(enriched.length, scanned.length, [
         { slot: 0, itemId: item.id, fileName: item.fileName }
@@ -1243,7 +1288,8 @@ async function runScanMetadataEnrichmentPhase(
         lookupCache,
         mountLookup,
         reportedDiagnostics,
-        options.onLog
+        options.onLog,
+        metadataGuard
       );
       if (options.isCancelled()) {
         break;

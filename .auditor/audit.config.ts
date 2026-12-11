@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.21.0-build.20261210-102440',
+  auditorVersion: '10.22.4-build.20261211-132017',
   paths: {
     enabled: true,
     srcRoots: ['src'],
@@ -397,5 +397,10 @@ export default defineAuditConfig({
   docker: {
     enabled: true,
     requireComposeHealthchecks: true
+  },
+  modernWebGuidance: {
+    enabled: true,
+    exemptRules: ['js/structured-clone'],
+    maxFiles: 5000
   }
 });

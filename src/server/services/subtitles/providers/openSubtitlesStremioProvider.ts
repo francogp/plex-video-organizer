@@ -70,7 +70,7 @@ export async function searchOpenSubtitlesStremio(
   const extraSuffix = extraParts.length > 0 ? `/${extraParts.join('&')}` : '';
   const url = `${STREMIO_OS_BASE_URL}/${mediaType}/${encodeURIComponent(mediaId)}${extraSuffix}.json`;
 
-  const response = await fetchSubtitleOk(fetchFn, url);
+  const response = await fetchSubtitleOk(fetchFn, url, 'opensubtitles-stremio');
   if (!response) {
     return [];
   }

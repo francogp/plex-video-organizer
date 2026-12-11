@@ -26,6 +26,7 @@ export async function searchYifySubtitles(
   const response = await fetchSubtitleOk(
     fetchFn,
     `${YIFY_SUBS_BASE_URL}/movie-imdb/${encodeURIComponent(query.imdbId)}`,
+    'yify',
     { headers: createSubtitleHeaders('text/html') }
   );
   if (!response) {

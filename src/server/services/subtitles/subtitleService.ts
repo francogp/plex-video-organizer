@@ -10,6 +10,12 @@ import {
   type SubtitleCandidate
 } from '../../../domain/types.ts';
 import { type AppConfig, resolvePortableInputPath } from '../../config.ts';
+import {
+  ApiRateLimitError,
+  extractRetryAfterDetail,
+  formatExternalApiName,
+  HTTP_TOO_MANY_REQUESTS
+} from '../apiRateLimitGuard.ts';
 import { lookupSeriesByTvdbId } from '../metadata/tvdbClient.ts';
 import { searchGestdownSubtitles } from './providers/gestdownProvider.ts';
 import {
@@ -54,6 +60,7 @@ function buildSearchQuery(
     tvdbId: meta?.tvdbId,
     seasonNumber: item.episode?.seasonNumber,
     episodeNumber: item.episode?.episodeStart,
+    episodeTitle: item.episode?.episodeTitle,
     videoHash,
     videoSize,
     sourceFileName: item.fileName
@@ -162,6 +169,8 @@ export async function searchSpanishSubtitlesForItem(
     for (const outcome of settled) {
       if (outcome.status === 'fulfilled') {
         combined.push(...outcome.value);
+      } else if (outcome.reason instanceof ApiRateLimitError) {
+        throw outcome.reason;
       }
     }
   };
@@ -191,6 +200,12 @@ export async function downloadSubtitleCandidateForItem(
     candidate.remoteFileId
   );
   if (resolved.kind !== 'resolved') {
+    if (resolved.quotaExhausted) {
+      throw new ApiRateLimitError(candidate.provider, resolved.reason, {
+        httpStatus: resolved.httpStatus,
+        resetTime: resolved.resetTime
+      });
+    }
     throw new Error(resolved.reason);
   }
 
@@ -199,6 +214,15 @@ export async function downloadSubtitleCandidateForItem(
     signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
   });
   if (!response.ok) {
+    if (response.status === HTTP_TOO_MANY_REQUESTS) {
+      const retryAfter = extractRetryAfterDetail(response);
+      const retrySuffix = retryAfter ? ` (retry-after: ${retryAfter})` : '';
+      throw new ApiRateLimitError(
+        candidate.provider,
+        `${formatExternalApiName(candidate.provider)} download rate limited (HTTP 429)${retrySuffix}.`,
+        { httpStatus: response.status, resetTime: retryAfter }
+      );
+    }
     throw new Error(
       `Subtitle download failed (${String(response.status)}) from ${candidate.provider}`
     );

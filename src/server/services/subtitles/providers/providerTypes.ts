@@ -1,4 +1,11 @@
-import type { MediaKind, SubtitleCandidate } from '../../../../domain/types.ts';
+import type { MediaKind, SubtitleCandidate, SubtitleProviderId } from '../../../../domain/types.ts';
+import {
+  ApiRateLimitError,
+  extractRetryAfterDetail,
+  formatExternalApiName,
+  HTTP_NOT_ACCEPTABLE,
+  HTTP_TOO_MANY_REQUESTS
+} from '../../apiRateLimitGuard.ts';
 
 export interface SubtitleSearchQuery {
   readonly mediaKind: MediaKind;
@@ -8,6 +15,7 @@ export interface SubtitleSearchQuery {
   readonly tvdbId?: string;
   readonly seasonNumber?: number;
   readonly episodeNumber?: number;
+  readonly episodeTitle?: string;
   readonly videoHash?: string;
   readonly videoSize?: number;
   readonly sourceFileName: string;
@@ -31,10 +39,11 @@ export function createSubtitleHeaders(
   });
 }
 
-/** Fetches `url` with default subtitle headers and timeout, returning `null` on non-2xx responses. */
+/** Fetches `url` with default subtitle headers and timeout, throwing `ApiRateLimitError` on 406/429 or returning `null` on other non-2xx responses. */
 export async function fetchSubtitleOk(
   fetchFn: FetchLike,
   url: string,
+  provider: SubtitleProviderId,
   init: RequestInit = {}
 ): Promise<Response | null> {
   const response = await fetchFn(url, {
@@ -42,6 +51,15 @@ export async function fetchSubtitleOk(
     headers: init.headers ?? createSubtitleHeaders(),
     signal: init.signal ?? AbortSignal.timeout(SUBTITLE_REQUEST_TIMEOUT_MS)
   });
+  if (response.status === HTTP_TOO_MANY_REQUESTS || response.status === HTTP_NOT_ACCEPTABLE) {
+    const resetTime = extractRetryAfterDetail(response);
+    const resetSuffix = resetTime ? ` (reset/retry-after: ${resetTime})` : '';
+    throw new ApiRateLimitError(
+      provider,
+      `${formatExternalApiName(provider)} rate/quota limit reached (HTTP ${String(response.status)})${resetSuffix}.`,
+      { httpStatus: response.status, resetTime }
+    );
+  }
   return response.ok ? response : null;
 }
 

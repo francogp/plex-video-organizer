@@ -1,4 +1,10 @@
 import { asIso639_2Code } from '../../../../domain/types.ts';
+import {
+  extractRetryAfterDetail,
+  formatExternalResetDetail,
+  HTTP_NOT_ACCEPTABLE,
+  HTTP_TOO_MANY_REQUESTS
+} from '../../apiRateLimitGuard.ts';
 import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   SUBTITLE_REQUEST_TIMEOUT_MS,
@@ -32,6 +38,12 @@ interface OpenSubtitlesLoginResponse {
   readonly base_url?: string;
 }
 
+interface OpenSubtitlesFeatureDetails {
+  readonly title?: string;
+  readonly movie_name?: string;
+  readonly parent_title?: string;
+}
+
 interface OpenSubtitlesApiItem {
   readonly id?: string;
   readonly attributes?: {
@@ -39,6 +51,7 @@ interface OpenSubtitlesApiItem {
     readonly release?: string;
     readonly download_count?: number;
     readonly moviehash_match?: boolean;
+    readonly feature_details?: OpenSubtitlesFeatureDetails;
     readonly files?: readonly { readonly file_id?: number; readonly file_name?: string }[];
   };
 }
@@ -57,7 +70,75 @@ interface OpenSubtitlesDownloadResponse {
 
 export type OpenSubtitlesDownloadUrlResult =
   | { readonly kind: 'resolved'; readonly url: string }
-  | { readonly kind: 'error'; readonly reason: string; readonly httpStatus?: number };
+  | {
+      readonly kind: 'error';
+      readonly reason: string;
+      readonly httpStatus?: number;
+      readonly quotaExhausted?: boolean;
+      readonly resetTime?: string;
+    };
+
+function normalizeMatchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replaceAll(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function matchesShowAndEpisodeTitle(
+  item: OpenSubtitlesApiItem,
+  showTitle: string,
+  episodeTitle: string
+): boolean {
+  const normalizedShow = normalizeMatchText(showTitle);
+  const normalizedEpisode = normalizeMatchText(episodeTitle);
+  if (!normalizedShow || !normalizedEpisode) {
+    return false;
+  }
+  const attrs = item.attributes;
+  const combined = normalizeMatchText(
+    [
+      attrs?.feature_details?.parent_title,
+      attrs?.feature_details?.movie_name,
+      attrs?.feature_details?.title,
+      attrs?.release
+    ]
+      .filter(Boolean)
+      .join(' ')
+  );
+  return combined.includes(normalizedShow) && combined.includes(normalizedEpisode);
+}
+
+function mapOpenSubtitlesItems(
+  items: readonly OpenSubtitlesApiItem[],
+  fallbackTitle: string
+): SubtitleRawCandidate[] {
+  const results: SubtitleRawCandidate[] = [];
+  for (const item of items) {
+    const attrs = item.attributes;
+    const firstFile = attrs?.files?.[0];
+    if (!attrs || !firstFile?.file_id) {
+      continue;
+    }
+    const releaseName = attrs.release ?? firstFile.file_name ?? fallbackTitle;
+    const langHint = attrs.language === 'ea' ? 'latam' : (attrs.language ?? '');
+    results.push({
+      id: item.id ?? String(firstFile.file_id),
+      provider: 'opensubtitles-rest',
+      language: asIso639_2Code('spa'),
+      variant: detectSpanishVariant(`${langHint} ${releaseName}`),
+      releaseName,
+      downloadUrl: `${OS_API_BASE_URL}/download?file_id=${String(firstFile.file_id)}`,
+      remoteFileId: firstFile.file_id,
+      hashMatch: Boolean(attrs.moviehash_match),
+      downloadCount: attrs.download_count,
+      isArchive: false
+    });
+  }
+  return results;
+}
 
 /** Searches Spanish subtitles via the official OpenSubtitles REST v1 API when an API key is set. */
 export async function searchOpenSubtitlesRest(
@@ -74,7 +155,10 @@ export async function searchOpenSubtitlesRest(
     params.set('moviehash', query.videoHash);
   }
   if (query.imdbId) {
-    params.set('imdb_id', query.imdbId.replace(/^tt/i, ''));
+    params.set(
+      query.mediaKind === 'tv' ? 'parent_imdb_id' : 'imdb_id',
+      query.imdbId.replace(/^tt/i, '')
+    );
   } else if (query.title) {
     params.set('query', query.title);
   }
@@ -84,6 +168,7 @@ export async function searchOpenSubtitlesRest(
   const response = await fetchSubtitleOk(
     fetchFn,
     `${OS_API_BASE_URL}/subtitles?${params.toString()}`,
+    'opensubtitles-rest',
     { headers: searchHeaders }
   );
   if (!response) {
@@ -91,31 +176,39 @@ export async function searchOpenSubtitlesRest(
   }
 
   const payload = (await response.json()) as OpenSubtitlesApiResponse;
-  const results: SubtitleRawCandidate[] = [];
-
-  for (const item of payload.data ?? []) {
-    const attrs = item.attributes;
-    const firstFile = attrs?.files?.[0];
-    if (!attrs || !firstFile?.file_id) {
-      continue;
-    }
-    const releaseName = attrs.release ?? firstFile.file_name ?? query.title;
-    const langHint = attrs.language === 'ea' ? 'latam' : (attrs.language ?? '');
-    results.push({
-      id: item.id ?? String(firstFile.file_id),
-      provider: 'opensubtitles-rest',
-      language: asIso639_2Code('spa'),
-      variant: detectSpanishVariant(`${langHint} ${releaseName}`),
-      releaseName,
-      downloadUrl: `${OS_API_BASE_URL}/download?file_id=${String(firstFile.file_id)}`,
-      remoteFileId: firstFile.file_id,
-      hashMatch: Boolean(attrs.moviehash_match),
-      downloadCount: attrs.download_count,
-      isArchive: false
-    });
+  const primaryResults = mapOpenSubtitlesItems(payload.data ?? [], query.title);
+  if (primaryResults.length > 0 || query.mediaKind !== 'tv') {
+    return primaryResults;
   }
 
-  return results;
+  const trimmedEpisodeTitle = query.episodeTitle?.trim();
+  if (!trimmedEpisodeTitle) {
+    return primaryResults;
+  }
+
+  // Fallback for Season 00 specials or spin-off numbering divergences (e.g. Spartacus: Gods of the Arena)
+  const fallbackParams = new URLSearchParams({
+    languages: 'es,ea',
+    type: 'episode',
+    query: trimmedEpisodeTitle
+  });
+  if (query.videoHash) {
+    fallbackParams.set('moviehash', query.videoHash);
+  }
+  const fallbackResponse = await fetchSubtitleOk(
+    fetchFn,
+    `${OS_API_BASE_URL}/subtitles?${fallbackParams.toString()}`,
+    'opensubtitles-rest',
+    { headers: createOpenSubtitlesHeaders(apiKey) }
+  );
+  if (!fallbackResponse) {
+    return [];
+  }
+  const fallbackPayload = (await fallbackResponse.json()) as OpenSubtitlesApiResponse;
+  const matchingItems = (fallbackPayload.data ?? []).filter((item) =>
+    matchesShowAndEpisodeTitle(item, query.title, trimmedEpisodeTitle)
+  );
+  return mapOpenSubtitlesItems(matchingItems, query.title);
 }
 
 function createOpenSubtitlesHeaders(apiKey: string, includeContentType = false): Headers {
@@ -147,14 +240,19 @@ async function getOrCreateAuthSession(
   }
 
   const loginHeaders = createOpenSubtitlesHeaders(apiKey, true);
-  const response = await fetchSubtitleOk(fetchFn, `${OS_API_BASE_URL}/login`, {
-    method: 'POST',
-    headers: loginHeaders,
-    body: JSON.stringify({
-      username: credentials.username,
-      password: credentials.password
-    })
-  });
+  const response = await fetchSubtitleOk(
+    fetchFn,
+    `${OS_API_BASE_URL}/login`,
+    'opensubtitles-rest',
+    {
+      method: 'POST',
+      headers: loginHeaders,
+      body: JSON.stringify({
+        username: credentials.username,
+        password: credentials.password
+      })
+    }
+  );
   if (!response) {
     return null;
   }
@@ -189,16 +287,33 @@ async function postDownloadRequest(
   });
 }
 
-function formatOpenSubtitlesDownloadError(status: number, bodyText: string): string {
+function parseDownloadPayload(bodyText: string): OpenSubtitlesDownloadResponse | undefined {
   const trimmed = bodyText.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(trimmed) as OpenSubtitlesDownloadResponse;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatOpenSubtitlesDownloadError(
+  status: number,
+  bodyText: string,
+  parsed?: OpenSubtitlesDownloadResponse,
+  headerResetTime?: string
+): string {
+  const trimmed = bodyText.trim();
+  const reset =
+    formatExternalResetDetail(parsed?.reset_time, parsed?.reset_time_utc) ?? headerResetTime;
   if (trimmed) {
-    try {
-      const parsed = JSON.parse(trimmed) as OpenSubtitlesDownloadResponse;
+    if (parsed) {
       const details: string[] = [];
       if (typeof parsed.remaining === 'number') {
         details.push(`remaining: ${String(parsed.remaining)}`);
       }
-      const reset = parsed.reset_time?.trim() || parsed.reset_time_utc?.trim();
       if (reset) {
         details.push(`reset: ${reset}`);
       }
@@ -207,16 +322,16 @@ function formatOpenSubtitlesDownloadError(status: number, bodyText: string): str
         const suffix = details.length > 0 ? ` (${details.join(', ')})` : '';
         return `OpenSubtitles REST download failed (HTTP ${String(status)}): ${msg}${suffix}`;
       }
-    } catch {
-      // Non-JSON response body; fall through to raw snippet.
     }
     const snippet =
       trimmed.length > MAX_ERROR_SNIPPET_LENGTH
         ? `${trimmed.slice(0, MAX_ERROR_SNIPPET_LENGTH)}...`
         : trimmed;
-    return `OpenSubtitles REST download failed (HTTP ${String(status)}): ${snippet}`;
+    const resetSuffix = reset ? ` (reset: ${reset})` : '';
+    return `OpenSubtitles REST download failed (HTTP ${String(status)}): ${snippet}${resetSuffix}`;
   }
-  return `OpenSubtitles REST download failed (HTTP ${String(status)}).`;
+  const resetSuffix = reset ? ` (reset: ${reset})` : '';
+  return `OpenSubtitles REST download failed (HTTP ${String(status)})${resetSuffix}.`;
 }
 
 /** Resolves a temporary download URL from an OpenSubtitles REST `remoteFileId` when present. */
@@ -246,24 +361,35 @@ export async function resolveOpenSubtitlesRestDownloadUrl(
     }
   }
   const bodyText = await response.text();
+  const parsed = parseDownloadPayload(bodyText);
+  const headerResetTime = extractRetryAfterDetail(response);
+  const resetTime =
+    formatExternalResetDetail(parsed?.reset_time, parsed?.reset_time_utc) ?? headerResetTime;
+
   if (!response.ok) {
+    const reason = formatOpenSubtitlesDownloadError(
+      response.status,
+      bodyText,
+      parsed,
+      headerResetTime
+    );
+    const quotaExhausted =
+      response.status === HTTP_NOT_ACCEPTABLE ||
+      response.status === HTTP_TOO_MANY_REQUESTS ||
+      parsed?.remaining === 0;
     return {
       kind: 'error',
       httpStatus: response.status,
-      reason: formatOpenSubtitlesDownloadError(response.status, bodyText)
+      ...(quotaExhausted ? { quotaExhausted: true, resetTime } : {}),
+      reason
     };
   }
-  try {
-    const payload = JSON.parse(bodyText) as OpenSubtitlesDownloadResponse;
-    if (payload.link) {
-      return { kind: 'resolved', url: payload.link };
-    }
-  } catch {
-    // Malformed JSON on 2xx; handled by fallback reason below.
+  if (parsed?.link) {
+    return { kind: 'resolved', url: parsed.link };
   }
   return {
     kind: 'error',
     httpStatus: response.status,
-    reason: formatOpenSubtitlesDownloadError(response.status, bodyText)
+    reason: formatOpenSubtitlesDownloadError(response.status, bodyText, parsed)
   };
 }

@@ -49,7 +49,11 @@ export async function searchSubdlSubtitles(
   }
   applyMediaTypeAndEpisodeParams(params, query, 'tv');
 
-  const response = await fetchSubtitleOk(fetchFn, `${SUBDL_API_BASE_URL}?${params.toString()}`);
+  const response = await fetchSubtitleOk(
+    fetchFn,
+    `${SUBDL_API_BASE_URL}?${params.toString()}`,
+    'subdl'
+  );
   if (!response) {
     return [];
   }

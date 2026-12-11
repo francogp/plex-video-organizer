@@ -187,7 +187,9 @@ describe('StatusPanels', () => {
   it('ServerLogsPanel renders empty state, log items, and emits clear', async () => {
     const emptyWrapper = mount(ServerLogsPanel, { props: { logs: [] } });
     expect(emptyWrapper.text()).toContain('No server logs yet');
-    expect((emptyWrapper.find('button').element as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (emptyWrapper.find('#server-logs-clear-btn').element as HTMLButtonElement).disabled
+    ).toBe(true);
 
     const wrapper = mount(ServerLogsPanel, {
       props: {
@@ -204,7 +206,7 @@ describe('StatusPanels', () => {
     expect(wrapper.text()).toContain('Scan started');
     const autoScrollCheckbox = wrapper.find<HTMLInputElement>('.vo-logs__checkbox');
     expect(autoScrollCheckbox.element.checked).toBe(true);
-    await wrapper.find('button').trigger('click');
+    await wrapper.find('#server-logs-clear-btn').trigger('click');
     expect(wrapper.emitted('clear')).toHaveLength(1);
   });
 
@@ -338,6 +340,48 @@ describe('StatusPanels', () => {
     expect(updatedElements).toHaveLength(40);
     expect(updatedElements[0]).toBe(initialElements[0]);
     expect(updatedElements[39]).toBe(initialElements[39]);
+    wrapper.unmount();
+  });
+
+  it('ServerLogsPanel filters errors via All / Errors toggles next to Server Logs', async () => {
+    const logs = ref<
+      readonly {
+        readonly timestamp: string;
+        readonly level: 'info' | 'warn' | 'error';
+        readonly message: string;
+      }[]
+    >([
+      { timestamp: '2026-01-01T00:00:00.000Z', level: 'info', message: 'Scan started' },
+      { timestamp: '2026-01-01T00:00:01.000Z', level: 'warn', message: 'Skipped item' },
+      {
+        timestamp: '2026-01-01T00:00:02.000Z',
+        level: 'error',
+        message: '[API Limit: OpenSubtitles REST API] Quota reached.'
+      }
+    ]);
+    const Host = defineComponent({
+      setup: () => () => h(ServerLogsPanel, { logs: logs.value })
+    });
+    const wrapper = mount(Host);
+
+    const allBtn = wrapper.find('#server-logs-filter-all-btn');
+    const errorsBtn = wrapper.find('#server-logs-filter-errors-btn');
+    expect(allBtn.exists()).toBe(true);
+    expect(errorsBtn.exists()).toBe(true);
+    expect(errorsBtn.text()).toContain('1');
+    expect(wrapper.findAll('.vo-logs__item')).toHaveLength(3);
+
+    await errorsBtn.trigger('click');
+    const errorRows = wrapper.findAll('.vo-logs__item');
+    expect(errorRows).toHaveLength(1);
+    expect(errorRows[0]?.text()).toContain('[API Limit: OpenSubtitles REST API]');
+
+    logs.value = [{ timestamp: '2026-01-01T00:00:00.000Z', level: 'info', message: 'Only info' }];
+    await nextTick();
+    expect(wrapper.find('.vo-logs__empty').text()).toContain('No error logs.');
+
+    await allBtn.trigger('click');
+    expect(wrapper.findAll('.vo-logs__item')).toHaveLength(1);
     wrapper.unmount();
   });
 

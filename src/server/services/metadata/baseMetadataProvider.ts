@@ -12,6 +12,7 @@ import type {
   MetadataLookupOptions,
   MetadataProviderId
 } from '../../../domain/types.ts';
+import { extractRetryAfterDetail } from '../apiRateLimitGuard.ts';
 import { getCachedMetadata, setCachedMetadata, type MetadataCacheBucket } from './metadataCache.ts';
 
 export type RateLimitStrategy =
@@ -219,11 +220,12 @@ export abstract class BaseMetadataProvider {
     );
   }
 
-  protected rateLimitedError(statusCode: number): MetadataProviderError {
+  protected rateLimitedError(statusCode: number, retryAfter?: string): MetadataProviderError {
+    const retrySuffix = retryAfter ? ` (retry-after: ${retryAfter})` : '';
     return new MetadataProviderError(
       this.providerId,
       'rate_limited',
-      `${this.displayName} rate limit exceeded (HTTP ${String(statusCode)}) after retries.`,
+      `${this.displayName} rate limit exceeded (HTTP ${String(statusCode)}) after retries${retrySuffix}.`,
       statusCode
     );
   }
@@ -306,7 +308,7 @@ export abstract class BaseMetadataProvider {
           continue;
         }
         if (res.status === HTTP_TOO_MANY_REQUESTS) {
-          throw this.rateLimitedError(res.status);
+          throw this.rateLimitedError(res.status, extractRetryAfterDetail(res));
         }
         throw this.providerDownError(`HTTP ${String(res.status)}`, res.status);
       }

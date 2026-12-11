@@ -4,6 +4,7 @@ import {
   type MetadataCandidate,
   type MetadataLookupOptions
 } from '../../../domain/types.ts';
+import { HTTP_TOO_MANY_REQUESTS } from '../apiRateLimitGuard.ts';
 import {
   BaseMetadataProvider,
   hasAnimationMetadata,
@@ -125,12 +126,19 @@ class OmdbProvider extends BaseMetadataProvider {
     });
   }
 
+  #throwIfRequestLimitReached(record: Record<string, unknown>): void {
+    if (typeof record.Error === 'string' && /request limit reached/i.test(record.Error)) {
+      throw this.rateLimitedError(HTTP_TOO_MANY_REQUESTS);
+    }
+  }
+
   #parseSearch(raw: unknown): MetadataCandidate[] {
     const record = this.assertRecord(raw, 'OMDb search root');
     if (record.Response !== 'True' && record.Response !== 'False') {
       throw this.schemaError('missing OMDb "Response" field ("True" | "False")');
     }
     if (record.Response === 'False') {
+      this.#throwIfRequestLimitReached(record);
       return [];
     }
     const items = this.assertArray(record.Search, 'OMDb "Search"');
@@ -166,6 +174,7 @@ class OmdbProvider extends BaseMetadataProvider {
       throw this.schemaError('missing OMDb "Response" field ("True" | "False")');
     }
     if (record.Response !== 'True') {
+      this.#throwIfRequestLimitReached(record);
       return undefined;
     }
     if (typeof record.Title !== 'string' || !record.Title) {

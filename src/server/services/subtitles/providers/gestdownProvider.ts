@@ -29,7 +29,8 @@ async function resolveGestdownShowId(
   if (query.tvdbId) {
     const res = await fetchSubtitleOk(
       fetchFn,
-      `${GESTDOWN_BASE_URL}/shows/external/tvdb/${encodeURIComponent(query.tvdbId)}`
+      `${GESTDOWN_BASE_URL}/shows/external/tvdb/${encodeURIComponent(query.tvdbId)}`,
+      'gestdown'
     );
     if (res) {
       const data = (await res.json()) as GestdownShowLookupResponse;
@@ -42,7 +43,8 @@ async function resolveGestdownShowId(
 
   const searchRes = await fetchSubtitleOk(
     fetchFn,
-    `${GESTDOWN_BASE_URL}/shows/search/${encodeURIComponent(query.title)}`
+    `${GESTDOWN_BASE_URL}/shows/search/${encodeURIComponent(query.title)}`,
+    'gestdown'
   );
   if (!searchRes) {
     return undefined;
@@ -70,7 +72,7 @@ export async function searchGestdownSubtitles(
   }
 
   const url = `${GESTDOWN_BASE_URL}/subtitles/get/${encodeURIComponent(showId)}/${String(query.seasonNumber)}/${String(query.episodeNumber)}/spa`;
-  const res = await fetchSubtitleOk(fetchFn, url);
+  const res = await fetchSubtitleOk(fetchFn, url, 'gestdown');
   if (!res) {
     return [];
   }

@@ -47,6 +47,7 @@ export async function searchPodnapisiSubtitles(
   const response = await fetchSubtitleOk(
     fetchFn,
     `${PODNAPISI_BASE_URL}/subtitles/search/old?${params.toString()}`,
+    'podnapisi',
     { headers: createSubtitleHeaders('application/xml') }
   );
   if (!response) {
