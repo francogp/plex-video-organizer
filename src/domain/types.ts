@@ -150,6 +150,7 @@ export interface VideoStreamInfo {
   readonly colorTransfer?: string;
   readonly hasDolbyVision?: boolean;
   readonly hasHdr10Plus?: boolean;
+  readonly isDefault?: boolean;
 }
 
 export interface AudioStreamInfo {

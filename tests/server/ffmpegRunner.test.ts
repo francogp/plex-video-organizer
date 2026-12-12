@@ -613,6 +613,38 @@ describe('ffmpegRunner', () => {
     expect(sparseProbe.audioStreams[0]?.language).toBe('spa');
     expect(sparseProbe.subtitleStreams[0]?.language).toBe('und');
 
+    // probeMedia infers 10-bit depth from pix_fmt and profile when bits_per_raw_sample is absent
+    spawnMock.mockImplementationOnce(() =>
+      makeFakeChild(
+        JSON.stringify({
+          streams: [
+            {
+              codec_type: 'video',
+              codec_name: 'hevc',
+              pix_fmt: 'yuv420p10le',
+              width: 3840,
+              height: 1600,
+              disposition: { default: 1 }
+            },
+            {
+              codec_type: 'video',
+              codec_name: 'hevc',
+              profile: 'Main 10',
+              width: 1920,
+              height: 1080
+            }
+          ]
+        }),
+        '',
+        0
+      )
+    );
+    const inferredBitDepthProbe = await probeMedia('/input/hevc10.mkv');
+    expect(inferredBitDepthProbe.videoStreams[0]?.bitDepth).toBe(10);
+    expect(inferredBitDepthProbe.videoStreams[0]?.isDefault).toBe(true);
+    expect(inferredBitDepthProbe.videoStreams[1]?.bitDepth).toBe(10);
+    expect(inferredBitDepthProbe.videoStreams[1]?.isDefault).toBeUndefined();
+
     // VobSub .sub + .idx passes .idx directly without temp copy
     const idxRes = await normalizeSubtitleToUtf8(
       {

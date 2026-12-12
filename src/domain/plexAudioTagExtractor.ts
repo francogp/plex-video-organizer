@@ -55,11 +55,7 @@ function resolvePrimaryAudioStream(
   return streams.find((stream) => stream.isDefault) ?? streams[0];
 }
 
-function formatAudioCodecLabel(
-  stream: AudioStreamInfo,
-  rawName: string,
-  overrideCodec?: string
-): string {
+function formatAudioCodecLabel(stream: AudioStreamInfo, overrideCodec?: string): string {
   if (overrideCodec && overrideCodec !== 'auto') {
     return AUDIO_CODEC_TAG_MAP.get(overrideCodec) ?? overrideCodec.toUpperCase();
   }
@@ -68,7 +64,7 @@ function formatAudioCodecLabel(
     return 'AAC';
   }
   const profileLower = `${stream.profile ?? ''} ${stream.title ?? ''}`.toLowerCase();
-  const hasAtmos = profileLower.includes('atmos') || /\batmos\b/i.test(rawName);
+  const hasAtmos = profileLower.includes('atmos');
   if (baseCodec === 'truehd') {
     return hasAtmos ? 'TrueHD Atmos' : 'TrueHD';
   }
@@ -82,7 +78,7 @@ function formatAudioCodecLabel(
     if (profileLower.includes('hra')) {
       return 'DTS-HD HRA';
     }
-    if (profileLower.includes('dts:x') || /\bdts[\s.:_-]*x\b/i.test(rawName)) {
+    if (profileLower.includes('dts:x')) {
       return 'DTS:X';
     }
     return 'DTS';
@@ -92,7 +88,6 @@ function formatAudioCodecLabel(
 
 /** Extracts the formatted primary audio codec and channel layout tag (e.g. `DDP Atmos 5.1`). */
 export function extractPrimaryAudioTag(
-  rawName: string,
   probe?: MediaProbeSummary,
   context?: PlexTagContext
 ): string | undefined {
@@ -101,7 +96,7 @@ export function extractPrimaryAudioTag(
     return undefined;
   }
   const effectiveNorm = context?.audioNormalization ?? context?.trackSelection?.audioNormalization;
-  const codecLabel = formatAudioCodecLabel(primaryAudio, rawName, effectiveNorm?.codec);
+  const codecLabel = formatAudioCodecLabel(primaryAudio, effectiveNorm?.codec);
   const effectiveChannels = effectiveNorm?.downmixStereo ? CHANNELS_STEREO : primaryAudio.channels;
   return `${codecLabel} ${formatAudioChannelLayout(effectiveChannels)}`;
 }

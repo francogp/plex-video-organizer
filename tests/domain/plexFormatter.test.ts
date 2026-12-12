@@ -236,6 +236,70 @@ describe('plexFormatter', () => {
         ]
       })
     ).toEqual(['720p', 'VP9', 'DTS-HD MA 7.1', 'WEBRip']);
+
+    // FFprobe-first overrides false filename labels (4k, DV, HDR, 10bit, Atmos, Dual)
+    // and supports Cinemascope (1920x800) and portrait (1080x1920) without misclassifying.
+    expect(
+      extractPlexTags('Fake.4k.DV.HDR.10bit.Atmos.Dual.mkv', {
+        ...SAMPLE_4K_HDR_PROBE,
+        videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 800 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'eac3',
+            language: asIso639_2Code('eng'),
+            channels: 6,
+            isDefault: true
+          }
+        ]
+      })
+    ).toEqual(['1080p', 'H.264', 'DDP 5.1']);
+
+    expect(
+      extractPlexTags('Vertical.Clip.mkv', {
+        ...SAMPLE_4K_HDR_PROBE,
+        videoStreams: [{ index: 0, codecName: 'h264', width: 1080, height: 1920 }]
+      })
+    ).toEqual(['1080p', 'H.264', 'DDP 5.1']);
+
+    // Multi-video MKV picks default or largest video stream over secondary 1080p stream
+    expect(
+      extractPlexTags('MultiStream.mkv', {
+        ...SAMPLE_4K_HDR_PROBE,
+        videoStreams: [
+          { index: 0, codecName: 'hevc', width: 1920, height: 1080 },
+          {
+            index: 1,
+            codecName: 'hevc',
+            width: 3840,
+            height: 2160,
+            bitDepth: 10,
+            colorTransfer: 'smpte2084',
+            hasDolbyVision: true,
+            isDefault: true
+          }
+        ]
+      })
+    ).toEqual(['4k', 'DV', 'HDR', 'HEVC', 'DDP 5.1', '10bit']);
+
+    // Spanish Audio falls back to filename hint only when an included audio track is 'und'
+    expect(
+      extractPlexTags('Old.Rip.Latino.mkv', {
+        ...SAMPLE_4K_HDR_PROBE,
+        videoStreams: [{ index: 0, codecName: 'h264', width: 1280, height: 720 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('und'),
+            channels: 2,
+            isDefault: true
+          }
+        ]
+      })
+    ).toEqual(['720p', 'H.264', 'AAC 2.0', 'Spanish Audio']);
   });
 
   it('validates branded ID helpers', () => {

@@ -44,6 +44,7 @@ interface FfprobeRawStream {
   readonly profile?: string;
   readonly width?: number;
   readonly height?: number;
+  readonly pix_fmt?: string;
   readonly bits_per_raw_sample?: string;
   readonly color_transfer?: string;
   readonly channels?: number;
@@ -102,9 +103,28 @@ function resolveIsoCode(rawLang?: string): Iso639_2Code {
   return /^[a-z]{3}$/.test(lower) ? asIso639_2Code(lower) : asIso639_2Code('und');
 }
 
+const TEN_BIT_DEPTH = 10;
+const PIX_FMT_TEN_BIT_REGEX = /(?:^p0|p)10(?:le|be)?$|10(?:le|be)$/i;
+const PROFILE_TEN_BIT_REGEX = /\b(?:main|high)\s*10\b/i;
+
+function inferVideoBitDepth(stream: FfprobeRawStream): number | undefined {
+  if (stream.bits_per_raw_sample) {
+    const bitDepth = Number(stream.bits_per_raw_sample);
+    if (Number.isInteger(bitDepth) && bitDepth > 0) {
+      return bitDepth;
+    }
+  }
+  if (stream.pix_fmt && PIX_FMT_TEN_BIT_REGEX.test(stream.pix_fmt.trim())) {
+    return TEN_BIT_DEPTH;
+  }
+  if (stream.profile && PROFILE_TEN_BIT_REGEX.test(stream.profile)) {
+    return TEN_BIT_DEPTH;
+  }
+  return undefined;
+}
+
 /** Runs `ffprobe` without a shell and maps streams to `MediaProbeSummary`. */
 function mapVideoStream(stream: NonNullable<FfprobeRawOutput['streams']>[number]): VideoStreamInfo {
-  const bitDepth = stream.bits_per_raw_sample ? Number(stream.bits_per_raw_sample) : undefined;
   const sideDataTypes = (stream.side_data_list ?? []).map((sd) =>
     (sd.side_data_type ?? '').toLowerCase()
   );
@@ -120,10 +140,11 @@ function mapVideoStream(stream: NonNullable<FfprobeRawOutput['streams']>[number]
     profile: stream.profile,
     width: stream.width ?? 0,
     height: stream.height ?? 0,
-    bitDepth: bitDepth && Number.isInteger(bitDepth) ? bitDepth : undefined,
+    bitDepth: inferVideoBitDepth(stream),
     colorTransfer: stream.color_transfer,
     hasDolbyVision: hasDolbyVision || undefined,
-    hasHdr10Plus: hasHdr10Plus || undefined
+    hasHdr10Plus: hasHdr10Plus || undefined,
+    isDefault: stream.disposition?.default === 1 || undefined
   };
 }
 

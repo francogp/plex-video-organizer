@@ -145,6 +145,8 @@ const MIGRATION_ETA_SAMPLES = '20261116195000_add_eta_samples_table';
 const MIGRATION_SERVER_LOGS = '20261117201500_add_server_logs_table';
 const MIGRATION_ITEM_TRACK_OVERRIDES = '20261210220000_add_item_track_overrides_table';
 const MIGRATION_AUTO_DOWNLOADED_SUBTITLES = '20261210230000_add_auto_downloaded_subtitles_table';
+const MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH =
+  '20261212160000_refresh_probe_cache_for_pix_fmt_bit_depth';
 
 interface MigrationSpec {
   readonly id: string;
@@ -253,6 +255,18 @@ const MIGRATIONS: readonly MigrationSpec[] = [
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_auto_downloaded_subtitles_item
         ON auto_downloaded_subtitles(item_relative_path);
+    `
+  },
+  {
+    id: MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH,
+    upSql: `
+      DELETE FROM probe_cache
+      WHERE payload_json NOT LIKE '%"bitDepth":%'
+        AND (
+          payload_json LIKE '%"codecName":"hevc"%'
+          OR payload_json LIKE '%"codecName":"av1"%'
+          OR payload_json LIKE '%"codecName":"vp9"%'
+        );
     `
   }
 ];
