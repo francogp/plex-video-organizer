@@ -21,7 +21,8 @@ export function useSubtitleCountdownTicker(
   const hasActiveTimers = computed<boolean>(() =>
     list.value.some(
       (p) =>
-        (p.status === 'cooldown' || p.status === 'exhausted') &&
+        p.status !== 'disabled' &&
+        p.status !== 'unconfigured' &&
         computeRemainingSeconds(p.resetAt, nowMs.value) > 0
     )
   );

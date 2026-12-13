@@ -131,9 +131,9 @@ function formatResetDetail(item: SubtitleProviderQuotaInfo): string {
     return 'Manually disabled';
   }
   const rem = remainingSeconds(item);
-  if ((item.status === 'cooldown' || item.status === 'exhausted') && item.resetAt && rem > 0) {
+  if (item.resetAt && rem > 0) {
     const clock = formatLocalTimeOnly(item.resetAt, props.appTimeZone);
-    if (item.cooldownKind === 'burst') {
+    if (item.status === 'cooldown' && item.cooldownKind === 'burst') {
       return `Burst 429 · retrying in ${String(rem)}s (${clock})`;
     }
     return `Resets in ${formatCountdownSeconds(rem)} · ${clock}`;

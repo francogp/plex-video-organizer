@@ -164,4 +164,65 @@ describe('SubtitlesPanel', () => {
     expect(wrapper.get('#subtitle-picker-prov-yify').text()).toContain('N/A');
     expect(wrapper.text()).toContain('No Spanish subtitles found.');
   });
+
+  it('shows reset countdown and local clock even when a provider is ready with remaining downloads', () => {
+    const readyWithReset: SubtitleProviderQuotaInfo = {
+      provider: 'subdl',
+      displayName: 'SubDL API',
+      shortCode: 'SD',
+      authMode: 'keyed',
+      configured: true,
+      enabled: true,
+      status: 'ready',
+      remainingDownloads: 6,
+      allowedDownloads: 50,
+      usedDownloadsToday: 44,
+      resetAt: '2099-12-14T00:00:00.000Z',
+      cooldownKind: null,
+      lastError: null,
+      lastCheckedAt: '2026-12-13T18:00:00Z'
+    };
+
+    const wrapper = mount(SubtitlesPanel, {
+      props: {
+        providers: [readyWithReset],
+        appTimeZone: 'America/Argentina/Buenos_Aires',
+        disabled: false
+      }
+    });
+
+    const timerText = wrapper.get('.vo-sub-card__timer').text();
+    expect(timerText).toContain('Resets in ');
+    expect(timerText).not.toContain('Quota active');
+  });
+
+  it('hides reset countdown and shows Quota active when resetAt is in the past', () => {
+    const pastReset: SubtitleProviderQuotaInfo = {
+      provider: 'subdl',
+      displayName: 'SubDL API',
+      shortCode: 'SD',
+      authMode: 'keyed',
+      configured: true,
+      enabled: true,
+      status: 'ready',
+      remainingDownloads: 50,
+      allowedDownloads: 50,
+      usedDownloadsToday: 0,
+      resetAt: '2020-01-01T00:00:00.000Z',
+      cooldownKind: null,
+      lastError: null,
+      lastCheckedAt: '2026-12-13T18:00:00Z'
+    };
+
+    const wrapper = mount(SubtitlesPanel, {
+      props: {
+        providers: [pastReset],
+        appTimeZone: 'America/Argentina/Buenos_Aires',
+        disabled: false
+      }
+    });
+
+    const timerText = wrapper.get('.vo-sub-card__timer').text();
+    expect(timerText).toBe('Quota active');
+  });
 });

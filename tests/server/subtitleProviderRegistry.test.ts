@@ -261,4 +261,158 @@ describe('SubtitleProviderRegistry', () => {
     expect(gestdownSnap?.cooldownKind).toBe('quota');
     expect(gestdownSnap?.resetAt).toBe(futureIso);
   });
+
+  it('keeps ready status and resetAt across hydrate(), refreshQuotas(), and recordDownloadSuccess() when downloads remain', async () => {
+    let now = Temporal.Instant.from('2026-12-13T18:00:00Z').epochMilliseconds;
+    const futureResetIso = '2026-12-14T00:00:00.000Z';
+    const reg = new SubtitleProviderRegistry({
+      config: { openSubtitlesApiKey: 'os-key', subdlApiKey: 'sd-key' },
+      nowMs: () => now,
+      fetchFn: async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('api.subdl.com/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              status: true,
+              apiAccount: {
+                resetAt: futureResetIso,
+                downloads: { today: 44, limit: 50, remaining: 6 }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: { allowed_downloads: 20, downloads_count: 3, remaining_downloads: 17 }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+      loadStates: () => [
+        {
+          provider: 'subdl',
+          enabled: true,
+          remainingDownloads: 6,
+          allowedDownloads: 50,
+          resetAt: futureResetIso,
+          lastError: null,
+          updatedAt: now
+        }
+      ]
+    });
+
+    reg.hydrate();
+    const hydratedSubdl = reg.getSnapshots().find((s) => s.provider === 'subdl');
+    expect(hydratedSubdl?.status).toBe('ready');
+    expect(hydratedSubdl?.resetAt).toBe(futureResetIso);
+
+    const refreshed = await reg.refreshQuotas();
+    const os = refreshed.find((s) => s.provider === 'opensubtitles-rest');
+    expect(os?.status).toBe('ready');
+    expect(os?.resetAt).toBe('2026-12-14T00:00:00Z');
+
+    reg.recordDownloadSuccess('opensubtitles-rest', {
+      allowedDownloads: 20,
+      remainingDownloads: 16,
+      resetAtIso: '2026-12-14T01:00:00Z'
+    });
+    expect(reg.getSnapshots().find((s) => s.provider === 'opensubtitles-rest')?.resetAt).toBe(
+      '2026-12-14T01:00:00Z'
+    );
+
+    now = Temporal.Instant.from('2026-12-14T00:00:01Z').epochMilliseconds;
+    expect(reg.isProviderSearchable('subdl')).toBe(true);
+    expect(reg.getSnapshots().find((s) => s.provider === 'subdl')?.remainingDownloads).toBe(50);
+
+    const unusedReg = new SubtitleProviderRegistry({
+      config: { openSubtitlesApiKey: 'os-key', subdlApiKey: 'sd-key' },
+      nowMs: () => Temporal.Instant.from('2026-12-13T18:00:00Z').epochMilliseconds,
+      fetchFn: async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('api.subdl.com/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              status: true,
+              apiAccount: {
+                resetAt: '2026-12-13T17:00:00.000Z',
+                downloads: { today: 0, limit: 50, remaining: 50 }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: { allowed_downloads: 20, downloads_count: 0, remaining_downloads: 20 }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+    const unusedSnaps = await unusedReg.refreshQuotas();
+    expect(unusedSnaps.find((s) => s.provider === 'subdl')?.resetAt).toBeNull();
+    expect(unusedSnaps.find((s) => s.provider === 'opensubtitles-rest')?.resetAt).toBeNull();
+  });
+
+  it('preserves remainingDownloads after burst cooldown expiry and ignores stale resetAt values', async () => {
+    let now = Temporal.Instant.from('2026-12-13T18:00:00Z').epochMilliseconds;
+    const reg = new SubtitleProviderRegistry({
+      config: { openSubtitlesApiKey: 'os-key', subdlApiKey: 'sd-key' },
+      nowMs: () => now,
+      fetchFn: async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes('api.subdl.com/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              status: true,
+              apiAccount: {
+                resetAt: '2026-12-14T00:00:00.000Z',
+                downloads: { today: 44, limit: 50, remaining: 6 }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              allowed_downloads: 20,
+              downloads_count: 20,
+              remaining_downloads: 0,
+              reset_time_utc: '2026-12-13T17:00:00Z'
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    });
+
+    const refreshed = await reg.refreshQuotas();
+    const os = refreshed.find((s) => s.provider === 'opensubtitles-rest');
+    expect(os?.status).toBe('exhausted');
+    expect(os?.resetAt).toBe('2026-12-14T00:00:00Z');
+
+    reg.recordDownloadSuccess('subdl', {
+      allowedDownloads: 50,
+      remainingDownloads: 6,
+      resetAtIso: '2026-12-13T17:00:00Z'
+    });
+    expect(reg.getSnapshots().find((s) => s.provider === 'subdl')?.resetAt).toBe(
+      '2026-12-14T00:00:00.000Z'
+    );
+
+    reg.recordRateLimit(
+      new ApiRateLimitError('subdl', 'burst 5s', { httpStatus: 429, retryAfterSeconds: 5 })
+    );
+    expect(reg.getSnapshots().find((s) => s.provider === 'subdl')?.status).toBe('cooldown');
+    now += 6000;
+    expect(reg.isProviderSearchable('subdl')).toBe(true);
+    const subdlAfterBurst = reg.getSnapshots().find((s) => s.provider === 'subdl');
+    expect(subdlAfterBurst?.status).toBe('ready');
+    expect(subdlAfterBurst?.remainingDownloads).toBe(6);
+  });
 });

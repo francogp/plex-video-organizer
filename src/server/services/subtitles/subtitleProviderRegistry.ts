@@ -157,6 +157,14 @@ function computeNextUtcMidnightIso(epochMs: number): string {
     .toString();
 }
 
+function toFutureResetIso(resetAtIso: string | undefined, now: number): string | null {
+  if (!resetAtIso) {
+    return null;
+  }
+  const parsedMs = parseIsoEpochMs(resetAtIso);
+  return parsedMs !== null && parsedMs > now ? resetAtIso : null;
+}
+
 export function isSubtitleProviderConfigured(
   provider: SubtitleProviderId,
   config: SubtitleProviderRegistryDeps['config']
@@ -234,7 +242,9 @@ export class SubtitleProviderRegistry {
       entry.remainingDownloads = row.remainingDownloads;
       entry.allowedDownloads = row.allowedDownloads;
       entry.resetAt = row.resetAt;
-      entry.cooldownKind = row.resetAt ? 'quota' : null;
+      const isInformativeReadyReset =
+        row.remainingDownloads !== null && row.remainingDownloads > 0 && row.lastError === null;
+      entry.cooldownKind = row.resetAt && !isInformativeReadyReset ? 'quota' : null;
       entry.lastError = row.lastError;
       this.#reconcileEntry(entry);
     }
@@ -273,10 +283,11 @@ export class SubtitleProviderRegistry {
       const resetMs = parseIsoEpochMs(entry.resetAt);
       if (resetMs !== null) {
         if (now >= resetMs) {
+          const isDailyQuotaReset = entry.remainingDownloads === 0 || entry.cooldownKind === null;
           entry.resetAt = null;
           entry.cooldownKind = null;
           entry.lastError = null;
-          if (entry.allowedDownloads !== null && entry.remainingDownloads === 0) {
+          if (isDailyQuotaReset && entry.allowedDownloads !== null) {
             entry.remainingDownloads = entry.allowedDownloads;
           }
           entry.status = 'ready';
@@ -634,16 +645,23 @@ export class SubtitleProviderRegistry {
       durableChanged = true;
     }
 
+    const futureResetAt = toFutureResetIso(quotaUpdate?.resetAtIso, now);
     if (entry.remainingDownloads === 0) {
       entry.status = 'exhausted';
       entry.cooldownKind = 'quota';
-      entry.resetAt = quotaUpdate?.resetAtIso ?? entry.resetAt ?? computeNextUtcMidnightIso(now);
+      entry.resetAt = futureResetAt ?? entry.resetAt ?? computeNextUtcMidnightIso(now);
       durableChanged = true;
     } else if (entry.status === 'cooldown' && entry.cooldownKind === 'burst') {
       entry.status = 'ready';
       entry.cooldownKind = null;
-      entry.resetAt = null;
+      entry.resetAt = futureResetAt;
       entry.lastError = null;
+      if (futureResetAt !== null) {
+        durableChanged = true;
+      }
+    } else if (futureResetAt !== null) {
+      entry.resetAt = futureResetAt;
+      durableChanged = true;
     }
 
     if (durableChanged) {
@@ -696,13 +714,14 @@ export class SubtitleProviderRegistry {
       entry.allowedDownloads = quota.allowedDownloads;
       entry.remainingDownloads = quota.remainingDownloads;
       entry.usedDownloadsToday = quota.downloadsCount;
+      const futureResetAt = toFutureResetIso(quota.resetAtIso, now);
       if (quota.remainingDownloads === 0) {
         entry.status = entry.enabled ? 'exhausted' : 'disabled';
         entry.cooldownKind = 'quota';
-        entry.resetAt = quota.resetAtIso ?? computeNextUtcMidnightIso(now);
+        entry.resetAt = futureResetAt ?? computeNextUtcMidnightIso(now);
       } else {
         entry.cooldownKind = null;
-        entry.resetAt = quota.resetAtIso ?? null;
+        entry.resetAt = futureResetAt;
         entry.lastError = null;
         entry.status = entry.enabled ? 'ready' : 'disabled';
       }
@@ -747,7 +766,9 @@ export class SubtitleProviderRegistry {
         allowedDownloads: quota.allowedDownloads,
         downloadsCount: quota.downloadsCount,
         remainingDownloads: quota.remainingDownloads,
-        resetAtIso: parsedReset?.resetAtIso
+        resetAtIso:
+          parsedReset?.resetAtIso ??
+          (quota.downloadsCount > 0 ? computeNextUtcMidnightIso(now) : undefined)
       };
     });
 
