@@ -82,7 +82,7 @@ while IFS= read -r -d '' f; do
   while [ "$(jobs -rp | wc -l)" -ge "$CONCURRENCY" ]; do
     sleep 0.1
   done
-done < <(find "$ROOT" -type f \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.avi' -o -iname '*.m4v' -o -iname '*.mov' \) -print0)
+done < <(find "$ROOT" -path '*/.@__thumb*' -prune -o -type f \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.avi' -o -iname '*.m4v' -o -iname '*.mov' \) -print0)
 wait
 t1=$(date +%s)
 

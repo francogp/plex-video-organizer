@@ -86,3 +86,4 @@ cmd /c "type .agents\skills\subtitle-extractor\scripts\nas-extract-subtitles.sh 
 | `Trailing garbage after stream specifier: 0` | FFmpeg 8 rejects `:0` after `:m:language:spa` | Use `-map 0:s:m:language:spa` without `:0` |
 | `sh: -c: syntax error near unexpected token '('` | Unquoted spaces/parentheses in inline `ssh` command | Pass script via `bash -s` and quote `"$f"` everywhere |
 | Very slow SMB throughput (~20 MB/s) | Reading full MKVs over SMB from client PC | Run directly on NAS via SSH; use `CONCURRENCY=2` on HDDs |
+| Fake `.mkv` files under `.@__thumb` on QNAP | QNAP Multimedia Console creates thumbnail caches with `.mkv` names | Always prune `.@__thumb` in `find`: `-path '*/.@__thumb*' -prune -o` |

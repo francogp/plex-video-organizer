@@ -62,6 +62,35 @@ export interface SubtitleSearchQuery {
   readonly sourceFileName: string;
 }
 
+/** Returns `false` when a provider candidate's explicit season or episode contradicts the requested TV episode. */
+export function matchesRequestedTvEpisode(
+  query: SubtitleSearchQuery,
+  candidateSeason?: number,
+  candidateEpisode?: number
+): boolean {
+  if (query.mediaKind !== 'tv' || query.episodeNumber === undefined) {
+    return true;
+  }
+  if (
+    typeof candidateSeason === 'number' &&
+    Number.isFinite(candidateSeason) &&
+    candidateSeason > 0 &&
+    query.seasonNumber !== undefined &&
+    candidateSeason !== query.seasonNumber
+  ) {
+    return false;
+  }
+  if (
+    typeof candidateEpisode === 'number' &&
+    Number.isFinite(candidateEpisode) &&
+    candidateEpisode > 0 &&
+    candidateEpisode !== query.episodeNumber
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export type FetchLike = typeof fetch;
 
 export type SubtitleRawCandidate = Omit<SubtitleCandidate, 'score'>;

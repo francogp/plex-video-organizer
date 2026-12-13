@@ -352,7 +352,11 @@ export async function downloadSubtitleCandidateForItem(
   let extension = '.srt';
 
   if (candidate.isArchive || isZipBuffer(rawBuffer)) {
-    const extracted = extractSubtitleFromZip(rawBuffer);
+    const episodeMatch =
+      item.mediaKind === 'tv' && item.episode
+        ? { seasonNumber: item.episode.seasonNumber, episodeNumber: item.episode.episodeStart }
+        : undefined;
+    const extracted = extractSubtitleFromZip(rawBuffer, episodeMatch);
     if (!extracted) {
       throw new Error(`Archive from ${candidate.provider} did not contain an .srt or .vtt file.`);
     }

@@ -59,7 +59,7 @@ Place each extracted `.srt` in the same directory as its video using the video's
 
 - **`subrip` (SRT)**: Use `-c:s copy` (fast raw stream copy, no re-encoding).
 - **Other text codecs (`ass`, `ssa`, `mov_text`, `webvtt`)**: Use `-c:s srt` to convert to SubRip text.
-- **Bitmap codecs (`hdmv_pgs_subtitle`, `dvd_subtitle`, `dvb_subtitle`, `xsub`)**: `ffmpeg` cannot OCR image-based subtitles to `.srt`. Log these files as unsupported and skip them cleanly instead of failing the batch.
+- **Bitmap codecs (`hdmv_pgs_subtitle`, `dvd_subtitle`, `dvb_subtitle`, `xsub`)**: `ffmpeg` cannot convert image-based subtitles directly to `.srt` text. In bulk text-only extraction batches, log and skip them cleanly. When the user explicitly wants to extract or translate an embedded Blu-ray PGS (`hdmv_pgs_subtitle`) track, explain clearly that PGS is bitmap images (requiring OCR), extract the raw `.sup` stream (`-c:s copy -f sup`, over SSH when on a NAS), run [scripts/pgs-to-srt.py](scripts/pgs-to-srt.py) with local Tesseract OCR, and—if translating—enforce strict 1-to-1 cue count and timestamp parity before atomic `.tmp` -> `rename` writeback (see [references/audio-resync-guide.md](references/audio-resync-guide.md)).
 
 ## Step 3: Execution Strategy and Concurrency
 
@@ -103,4 +103,4 @@ When copying extracted `.srt` files to another release folder with different fil
 - Never match episodes blindly by `sXXeYY` across releases; verify per-season file counts and normalized titles first.
 - Never rely on simple PAL->NTSC scaling or pre-existing destination `.srt` files alone; measure **real audio** alignment across 5 vocal-band windows (`start`, `25%`, `50%`, `75%`, `end`) using [scripts/analyze-audio-sync.ts](scripts/analyze-audio-sync.ts) (read-only report first).
 - Apply linear or piecewise-linear resynchronization atomically from the untouched source `.srt` files using [scripts/apply-audio-sync.ts](scripts/apply-audio-sync.ts).
-- For **single-release** desynced external `.srt` files (e.g., Blu-rays with opening recaps), align dialogue cadence against an already-synced embedded subtitle track (any language) and validate first/last voice on the 5.1 Center Channel (`FC`) using [scripts/sync-against-embedded-sub.ts](scripts/sync-against-embedded-sub.ts).
+- For **single-release** desynced external `.srt` files (e.g., Blu-rays with opening recaps), align dialogue cadence against an already-synced embedded subtitle track (any language) and validate first/last voice on the 5.1 Center Channel (`FC`) using [scripts/sync-against-embedded-sub.ts](scripts/sync-against-embedded-sub.ts). When the MKV only embeds bitmap PGS (`hdmv_pgs_subtitle`), extract exact packet timestamps without OCR via `-c:s copy -f framecrc` using the **2-stage hybrid fast-seek** (`-copyts -ss -t`) and `.@__thumb` pruning documented in [references/audio-resync-guide.md](references/audio-resync-guide.md).

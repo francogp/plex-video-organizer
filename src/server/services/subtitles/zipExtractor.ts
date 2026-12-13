@@ -1,5 +1,7 @@
 import { inflateRawSync } from 'node:zlib';
 
+import { parseEpisodeCodeFromName } from './subtitleScorer.ts';
+
 const ZIP_LOCAL_FILE_HEADER_SIG = 0x04034b50;
 const ZIP_CENTRAL_DIR_SIG = 0x02014b50;
 const ZIP_END_OF_CENTRAL_DIR_SIG = 0x06054b50;
@@ -60,8 +62,86 @@ function decompressEntry(
   return null;
 }
 
-/** Extracts the first `.srt` (or `.vtt` fallback) file from a ZIP archive buffer using `node:zlib`. */
-export function extractSubtitleFromZip(zipBuffer: Buffer): {
+export interface ZipEpisodeMatch {
+  readonly seasonNumber?: number;
+  readonly episodeNumber?: number;
+}
+
+interface ZipCandidateEntry {
+  readonly entryName: string;
+  readonly localHeaderOffset: number;
+  readonly method: number;
+  readonly compressedSize: number;
+}
+
+function matchesRequestedEpisode(entryName: string, match: ZipEpisodeMatch): boolean | null {
+  const parsed = parseEpisodeCodeFromName(entryName);
+  if (!parsed) {
+    return null;
+  }
+  if (match.episodeNumber !== undefined && parsed.episode !== match.episodeNumber) {
+    return false;
+  }
+  if (match.seasonNumber !== undefined && parsed.season !== match.seasonNumber) {
+    return false;
+  }
+  return true;
+}
+
+function tryExtractEntry(
+  zipBuffer: Buffer,
+  entry: ZipCandidateEntry
+): { readonly fileName: string; readonly content: Buffer } | null {
+  const content = decompressEntry(
+    zipBuffer,
+    entry.localHeaderOffset,
+    entry.method,
+    entry.compressedSize
+  );
+  return content ? { fileName: entry.entryName, content } : null;
+}
+
+function selectZipEntry(
+  zipBuffer: Buffer,
+  entries: readonly ZipCandidateEntry[],
+  episodeMatch?: ZipEpisodeMatch
+): { readonly fileName: string; readonly content: Buffer } | null {
+  if (entries.length === 0) {
+    return null;
+  }
+
+  if (episodeMatch?.episodeNumber !== undefined) {
+    for (const entry of entries) {
+      if (matchesRequestedEpisode(entry.entryName, episodeMatch) === true) {
+        const extracted = tryExtractEntry(zipBuffer, entry);
+        if (extracted) {
+          return extracted;
+        }
+      }
+    }
+    if (entries.length > 1) {
+      return null;
+    }
+    const single = entries[0];
+    if (single && matchesRequestedEpisode(single.entryName, episodeMatch) === false) {
+      return null;
+    }
+  }
+
+  for (const entry of entries) {
+    const extracted = tryExtractEntry(zipBuffer, entry);
+    if (extracted) {
+      return extracted;
+    }
+  }
+  return null;
+}
+
+/** Extracts a matching `.srt` (or `.vtt` fallback) file from a ZIP archive buffer using `node:zlib`. */
+export function extractSubtitleFromZip(
+  zipBuffer: Buffer,
+  episodeMatch?: ZipEpisodeMatch
+): {
   readonly fileName: string;
   readonly content: Buffer;
 } | null {
@@ -72,7 +152,8 @@ export function extractSubtitleFromZip(zipBuffer: Buffer): {
 
   const totalEntries = zipBuffer.readUInt16LE(eocdOffset + EOCD_TOTAL_ENTRIES_OFFSET);
   let cursor = zipBuffer.readUInt32LE(eocdOffset + EOCD_CD_OFFSET);
-  let vttFallback: { readonly fileName: string; readonly content: Buffer } | null = null;
+  const srtEntries: ZipCandidateEntry[] = [];
+  const vttEntries: ZipCandidateEntry[] = [];
 
   for (let i = 0; i < totalEntries && cursor + CENTRAL_MIN_HEADER_LEN <= zipBuffer.length; i++) {
     if (zipBuffer.readUInt32LE(cursor) !== ZIP_CENTRAL_DIR_SIG) {
@@ -91,17 +172,14 @@ export function extractSubtitleFromZip(zipBuffer: Buffer): {
 
     const lower = entryName.toLowerCase();
     if (lower.endsWith('.srt')) {
-      const content = decompressEntry(zipBuffer, localHeaderOffset, method, compressedSize);
-      if (content) {
-        return { fileName: entryName, content };
-      }
-    } else if (!vttFallback && lower.endsWith('.vtt')) {
-      const content = decompressEntry(zipBuffer, localHeaderOffset, method, compressedSize);
-      if (content) {
-        vttFallback = { fileName: entryName, content };
-      }
+      srtEntries.push({ entryName, localHeaderOffset, method, compressedSize });
+    } else if (lower.endsWith('.vtt')) {
+      vttEntries.push({ entryName, localHeaderOffset, method, compressedSize });
     }
   }
 
-  return vttFallback;
+  return (
+    selectZipEntry(zipBuffer, srtEntries, episodeMatch) ??
+    selectZipEntry(zipBuffer, vttEntries, episodeMatch)
+  );
 }

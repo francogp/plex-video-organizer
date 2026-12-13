@@ -3,6 +3,7 @@ import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   applyMediaTypeAndEpisodeParams,
   fetchSubtitleOk,
+  matchesRequestedTvEpisode,
   throwQuotaResponseError,
   type FetchLike,
   type SubtitleRawCandidate,
@@ -72,6 +73,29 @@ interface SubdlEntry {
   readonly name?: string;
   readonly lang?: string;
   readonly url?: string;
+  readonly season?: number;
+  readonly episode?: number;
+  readonly episode_from?: number;
+  readonly episode_end?: number;
+  readonly full_season?: boolean;
+}
+
+function matchesSubdlEpisode(sub: SubdlEntry, query: SubtitleSearchQuery): boolean {
+  if (!matchesRequestedTvEpisode(query, sub.season, sub.episode)) {
+    return false;
+  }
+  if (
+    query.mediaKind === 'tv' &&
+    query.episodeNumber !== undefined &&
+    typeof sub.episode_from === 'number' &&
+    typeof sub.episode_end === 'number' &&
+    sub.episode_from > 0 &&
+    sub.episode_end >= sub.episode_from &&
+    (query.episodeNumber < sub.episode_from || query.episodeNumber > sub.episode_end)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 interface SubdlResponse {
@@ -120,7 +144,7 @@ export async function searchSubdlSubtitles(
 
   const results: SubtitleRawCandidate[] = [];
   for (const sub of payload.subtitles) {
-    if (!sub.url) {
+    if (!sub.url || !matchesSubdlEpisode(sub, query)) {
       continue;
     }
     const releaseName = sub.release_name ?? sub.name ?? query.title;

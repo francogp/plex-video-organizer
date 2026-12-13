@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -13,11 +14,15 @@ import {
   type SubtitleProviderSearchSummary
 } from '../../src/domain/types.ts';
 import type { AppConfig } from '../../src/server/config.ts';
+import { searchPodnapisiSubtitles } from '../../src/server/services/subtitles/providers/podnapisiProvider.ts';
+import { searchSubdlSubtitles } from '../../src/server/services/subtitles/providers/subdlProvider.ts';
 import { SubtitleProviderRegistry } from '../../src/server/services/subtitles/subtitleProviderRegistry.ts';
+import { rankSubtitleCandidates } from '../../src/server/services/subtitles/subtitleScorer.ts';
 import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
 } from '../../src/server/services/subtitles/subtitleService.ts';
+import { extractSubtitleFromZip } from '../../src/server/services/subtitles/zipExtractor.ts';
 
 function buildItem(videoPath: string): ScannedItem {
   return {
@@ -321,5 +326,245 @@ describe('subtitleService with SubtitleProviderRegistry', () => {
       count: 0,
       outcome: 'skipped'
     });
+  });
+});
+
+function buildMultiEntryZip(
+  entries: readonly { readonly name: string; readonly content: Buffer }[]
+): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const compressed = deflateRawSync(entry.content);
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(entry.content.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(entry.content.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localParts.push(local, compressed);
+    centralParts.push(central);
+    offset += local.length + compressed.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+describe('season-pack and episode-matching guards', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+    tempDirs.length = 0;
+  });
+
+  it('extractSubtitleFromZip selects exact episode from a season-pack ZIP and returns null when missing', () => {
+    const packZip = buildMultiEntryZip([
+      {
+        name: 'Stargate.SG-1.S08E01.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp 1')
+      },
+      {
+        name: 'Stargate.SG-1.S08E04.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp 4')
+      },
+      {
+        name: 'Stargate.SG-1.S08E10.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp 10')
+      }
+    ]);
+
+    const matched = extractSubtitleFromZip(packZip, { seasonNumber: 8, episodeNumber: 4 });
+    expect(matched?.fileName).toBe('Stargate.SG-1.S08E04.srt');
+    expect(matched?.content.toString('utf8')).toContain('Ep 4');
+
+    const missing = extractSubtitleFromZip(packZip, { seasonNumber: 8, episodeNumber: 9 });
+    expect(missing).toBeNull();
+
+    const singleWrong = buildMultiEntryZip([
+      {
+        name: 'Stargate.SG-1.S08E01.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp 1')
+      }
+    ]);
+    expect(extractSubtitleFromZip(singleWrong, { seasonNumber: 8, episodeNumber: 4 })).toBeNull();
+  });
+
+  it('filters mismatched episodes in SubDL and Podnapisi providers while allowing matching episodes and covering packs', async () => {
+    const subdlFetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          status: true,
+          subtitles: [
+            { sd_id: 1, release_name: 'Show.S08E01.1080p', url: '/1.zip', season: 8, episode: 1 },
+            {
+              sd_id: 2,
+              release_name: 'Show.S08.Complete',
+              url: '/pack.zip',
+              season: 8,
+              episode_from: 1,
+              episode_end: 20,
+              full_season: true
+            },
+            { sd_id: 3, release_name: 'Show.S08E04.1080p', url: '/4.zip', season: 8, episode: 4 }
+          ]
+        }),
+        { status: 200 }
+      );
+    });
+
+    const subdlResults = await searchSubdlSubtitles(
+      {
+        title: 'Show',
+        mediaKind: 'tv',
+        seasonNumber: 8,
+        episodeNumber: 4,
+        sourceFileName: 'Show.S08E04.mkv'
+      },
+      'key',
+      subdlFetch
+    );
+    expect(subdlResults.map((r) => r.id)).toEqual(['2', '3']);
+
+    const podFetch = vi.fn(async () => {
+      return new Response(
+        `<results>
+          <subtitle><pid>10</pid><url>/s/10</url><release>Show.S08E01</release><downloads>5</downloads><tvSeason>8</tvSeason><tvEpisode>1</tvEpisode></subtitle>
+          <subtitle><pid>11</pid><url>/s/11</url><release>Show.S08E04</release><downloads>5</downloads><tvSeason>8</tvSeason><tvEpisode>4</tvEpisode></subtitle>
+        </results>`,
+        { status: 200 }
+      );
+    });
+
+    const podResults = await searchPodnapisiSubtitles(
+      {
+        title: 'Show',
+        mediaKind: 'tv',
+        seasonNumber: 8,
+        episodeNumber: 4,
+        sourceFileName: 'Show.S08E04.mkv'
+      },
+      podFetch
+    );
+    expect(podResults.map((r) => r.id)).toEqual(['podnapisi-11']);
+  });
+
+  it('rankSubtitleCandidates boosts exact episode match and penalizes mismatched episodes and season packs', () => {
+    const ranked = rankSubtitleCandidates(
+      [
+        {
+          id: 'wrong',
+          provider: 'subdl',
+          language: asIso639_2Code('spa'),
+          variant: 'latam',
+          releaseName: 'Stargate.SG-1.S08E01.1080p.BluRay.x265',
+          downloadUrl: 'https://example.com/wrong.zip',
+          hashMatch: false,
+          isArchive: true
+        },
+        {
+          id: 'pack',
+          provider: 'subdl',
+          language: asIso639_2Code('spa'),
+          variant: 'latam',
+          releaseName: 'Stargate.SG-1.S08.Complete.1080p.BluRay.x265',
+          downloadUrl: 'https://example.com/pack.zip',
+          hashMatch: false,
+          isArchive: true
+        },
+        {
+          id: 'exact',
+          provider: 'opensubtitles-stremio',
+          language: asIso639_2Code('spa'),
+          variant: 'latam',
+          releaseName: 'Stargate.SG-1.S08E04.1080p.BluRay.x265',
+          downloadUrl: 'https://example.com/exact.srt',
+          hashMatch: false,
+          isArchive: false
+        }
+      ],
+      'Stargate SG-1 - S08E04 - Zero Hour (1080p x265 EDGE2020).mkv'
+    );
+
+    expect(ranked.map((r) => r.id)).toEqual(['exact', 'pack', 'wrong']);
+    expect(ranked[0]?.score).toBeGreaterThan(ranked[1]?.score ?? 0);
+    expect(ranked[2]?.score).toBeLessThan(0);
+  });
+
+  it('downloadSubtitleCandidateForItem extracts only matching episode from season-pack ZIP', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-sub-pack-'));
+    tempDirs.push(dir);
+    const videoPath = path.join(dir, 'Stargate SG-1 - S08E04 - Zero Hour.mkv');
+    await fs.writeFile(videoPath, 'video');
+
+    const packZip = buildMultiEntryZip([
+      {
+        name: 'Stargate.SG-1.S08E01.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nWrong Ep 1')
+      },
+      {
+        name: 'Stargate.SG-1.S08E04.srt',
+        content: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nCorrect Ep 4')
+      }
+    ]);
+
+    const tvItem: ScannedItem = {
+      ...buildItem(videoPath),
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      episode: {
+        seasonNumber: 8,
+        episodeStart: 4,
+        episodeEnd: 4
+      }
+    };
+    const candidate: SubtitleCandidate = {
+      id: 'pack-1',
+      provider: 'subdl',
+      language: asIso639_2Code('spa'),
+      variant: 'latam',
+      releaseName: 'Stargate.SG-1.S08.Complete',
+      downloadUrl: 'https://dl.subdl.com/pack.zip',
+      hashMatch: false,
+      score: 100,
+      isArchive: true
+    };
+    const config = { inputDir: dir, configDir: dir } as unknown as AppConfig;
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array(packZip), { status: 200 }));
+
+    const saved = await downloadSubtitleCandidateForItem(tvItem, candidate, config, {
+      fetchFn: fetchMock as unknown as typeof fetch
+    });
+    const written = await fs.readFile(saved.path, 'utf8');
+    expect(written).toContain('Correct Ep 4');
+    expect(written).not.toContain('Wrong Ep 1');
   });
 });

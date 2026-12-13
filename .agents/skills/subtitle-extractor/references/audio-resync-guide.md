@@ -111,3 +111,31 @@ node .agents/skills/subtitle-extractor/scripts/sync-against-embedded-sub.ts \
   --backup-dir "scratch/backup-subs" \
   --apply
 ```
+
+## 7. Blu-ray PGS (`hdmv_pgs_subtitle`) Timestamps Without OCR and 2-Stage Hybrid Fast-Seek
+
+When a Blu-ray MKV only embeds **bitmap PGS subtitles** (`hdmv_pgs_subtitle`, no text `subrip`), you do **not** need OCR to resynchronize an external `.srt`:
+
+- Extract millisecond-accurate PGS packet timestamps directly on the NAS with:
+  `ffmpeg -nostdin -v error -i "$f" -map 0:s:0 -vn -an -dn -c:s copy -f framecrc -`
+  Display packets have `size > 100`; clear-screen packets have `size <= 100` (`#tb 0: 1/1000`).
+
+### 2-Stage Hybrid Fast-Seek Strategy (~4x Faster on Large Libraries)
+
+Scanning hundreds of 1080p MKVs end-to-end (hundreds of GB) is I/O-bound even locally on the NAS. Use a 2-stage hybrid pass:
+
+1. **Stage 1 (3-window fast-seek with `-copyts`):** Extract only 3 short windows (`start 5 min`, `mid 3 min`, `end 6 min`) using `-copyts -ss <t> -t <dur> -i "$f"`. `-copyts` preserves exact original PTS timestamps while reading ~22% of each file (~4x faster).
+2. **Stage 2 (targeted full scan):** Run a full end-to-end `framecrc` scan **only** on episodes where Stage 1 detects a mid-episode cut (`PIECEWISE_SYNC`) or `LOW_CONFIDENCE` — achieving zero blind spots without scanning the whole library linearly.
+
+### Handling `LOW_CONFIDENCE` Episodes (Multi-Candidate PGS Verification)
+
+- **Never blindly shift `LOW_CONFIDENCE` files**: When cross-correlation drops below `r < 0.35` with contradictory window lags, applying a mathematical transform corrupts the subtitle. Leave the existing `.spa.srt` untouched and re-evaluate alternative candidates instead.
+- **Isolated temp evaluation before overwrite**: Download alternative candidates into a temporary directory and score each against the already-extracted `.framecrc` PGS timestamps across `1.0`, `PAL->NTSC`, and `NTSC->PAL` scales; write atomically to the media library only after a candidate meets the confidence threshold (`>= 3` anchors with `r >= 0.45` and `w0`/`w4 >= 0.40`).
+- **Provider exhaustion & lag-window guards**: Exclude quota-exhausted providers (e.g., HTTP 406) before slicing top candidates so keyless mirrors (`gestdown`, `opensubtitles-stremio`) are not truncated out, and expand the lag search range (e.g., `[-180, +240] s`) whenever `|lastPgs - lastSpa| > 120 s` (such as Blu-ray Extended Cuts or PAL-to-NTSC releases).
+
+### Fallback: Extracting, OCR-ing, and Translating Embedded Blu-ray PGS (`.sup`)
+
+1. **Probe & explain bitmap format first**: Run `ffprobe -v error -select_streams s` first; if the embedded track is `hdmv_pgs_subtitle`, inform the user explicitly that PGS cues are bitmap images (not text) and require OCR before running Tesseract.
+2. **Extract `.sup` on the NAS via SSH**: Extract the raw stream locally on the NAS (`ffmpeg -nostdin -y -v error -i "<mkv>" -map 0:s:0 -c:s copy -f sup /tmp/<ep>.sup`), copy it via `scp`, and remove `/tmp/<ep>.sup`.
+3. **Decode PGS & run parallel Tesseract OCR**: Run `python scripts/pgs-to-srt.py <file.sup> ...` (decodes `0x16` PCS / `0x14` PDS / `0x15` ODS / `0x80` END RLE bitmaps into padded black-on-white PNGs with 2x upscaling for short cues and runs `tesseract --psm 6` in parallel).
+4. **Translate 1-to-1 & validate parity**: Translate episodes in parallel fixing minor OCR glitches from context, verify programmatically that `ENG_CUES == SPA_CUES`, `TS_DIFF == 0`, and `EMPTY_SPA == 0`, and write atomically (`.tmp` -> `rename`).

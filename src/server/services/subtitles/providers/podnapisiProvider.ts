@@ -3,6 +3,7 @@ import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   createSubtitleHeaders,
   fetchSubtitleOk,
+  matchesRequestedTvEpisode,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
@@ -11,8 +12,18 @@ import {
 const PODNAPISI_BASE_URL = 'https://www.podnapisi.net';
 const MAX_PODNAPISI_RESULTS = 8;
 
-const PODNAPISI_ITEM_REGEX =
-  /<subtitle>[\s\S]*?<pid>([^<]+)<\/pid>[\s\S]*?<url>([^<]+)<\/url>[\s\S]*?<release>([^<]*)<\/release>[\s\S]*?<downloads>(\d+)<\/downloads>[\s\S]*?<\/subtitle>/gi;
+const PODNAPISI_ITEM_REGEX = /<subtitle>([\s\S]*?)<\/subtitle>/gi;
+
+function extractXmlTag(block: string, tag: string): string {
+  const m = block.match(new RegExp(`<${tag}>([^<]*)<\\/${tag}>`, 'i'));
+  return m?.[1]?.trim() ?? '';
+}
+
+function matchesPodnapisiEpisode(block: string, query: SubtitleSearchQuery): boolean {
+  const tvSeason = Number(extractXmlTag(block, 'tvSeason'));
+  const tvEpisode = Number(extractXmlTag(block, 'tvEpisode'));
+  return matchesRequestedTvEpisode(query, tvSeason, tvEpisode);
+}
 
 function buildPodnapisiSearchParams(query: SubtitleSearchQuery): URLSearchParams {
   const params = new URLSearchParams({
@@ -60,11 +71,12 @@ export async function searchPodnapisiSubtitles(
 
   let match: RegExpExecArray | null = PODNAPISI_ITEM_REGEX.exec(xml);
   while (match && results.length < MAX_PODNAPISI_RESULTS) {
-    const pid = match[1]?.trim();
-    const rawUrl = match[2]?.trim();
-    const releaseName = match[3]?.trim() || query.title;
-    const downloads = Number(match[4] ?? 0);
-    if (pid && rawUrl) {
+    const block = match[1] ?? '';
+    const pid = extractXmlTag(block, 'pid');
+    const rawUrl = extractXmlTag(block, 'url');
+    const releaseName = extractXmlTag(block, 'release') || query.title;
+    const downloads = Number(extractXmlTag(block, 'downloads') || 0);
+    if (pid && rawUrl && matchesPodnapisiEpisode(block, query)) {
       const normalizedUrl = rawUrl.startsWith('http') ? rawUrl : `${PODNAPISI_BASE_URL}${rawUrl}`;
       const downloadUrl = normalizedUrl.endsWith('/download')
         ? normalizedUrl

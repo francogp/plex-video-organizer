@@ -1,6 +1,9 @@
 import type { SubtitleCandidate, SubtitleVariant } from '../../../domain/types.ts';
 
 const SCORE_HASH_MATCH = 1000;
+const SCORE_EPISODE_MATCH = 120;
+const SCORE_EPISODE_MISMATCH_PENALTY = -500;
+const SCORE_SEASON_PACK_PENALTY = -40;
 const SCORE_SOURCE_FAMILY_MATCH = 90;
 const SCORE_RESOLUTION_MATCH = 70;
 const SCORE_SOURCE_MISMATCH_PENALTY = -80;
@@ -14,6 +17,10 @@ const SCORE_MAX_DOWNLOAD_BONUS = 15;
 
 const LATAM_REGEX = /\b(?:latino|latam|latin[\s._-]*america|es-419|la|l\.a\.?)\b/i;
 const SPAIN_REGEX = /\b(?:castellano|espa[nñ]a|spain|ib[eé]rico|es-es)\b/i;
+const SXXEXX_EPISODE_REGEX = /\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i;
+const NXNN_EPISODE_REGEX = /\b(\d{1,2})x(\d{1,3})\b/i;
+const SEASON_EPISODE_REGEX = /\bSeason[\s._-]*(\d{1,2})[\s._-]+Episode[\s._-]*(\d{1,3})\b/i;
+const SEASON_PACK_REGEX = /\b(?:full[\s._-]*season|complete|season[\s._-]*\d+|s\d{2})\b/i;
 
 const RESOLUTION_TOKENS = new Set(['2160p', '1080p', '720p', '480p']);
 const WEB_SOURCE_TOKENS = new Set([
@@ -92,6 +99,25 @@ function hasAnyMatch<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
   return false;
 }
 
+/** Extracts normalized season and episode numbers from a release or file name. */
+export function parseEpisodeCodeFromName(
+  fileName: string
+): { readonly season: number; readonly episode: number } | null {
+  const sxx = fileName.match(SXXEXX_EPISODE_REGEX);
+  if (sxx) {
+    return { season: Number(sxx[1]), episode: Number(sxx[2]) };
+  }
+  const nxn = fileName.match(NXNN_EPISODE_REGEX);
+  if (nxn) {
+    return { season: Number(nxn[1]), episode: Number(nxn[2]) };
+  }
+  const verbose = fileName.match(SEASON_EPISODE_REGEX);
+  if (verbose) {
+    return { season: Number(verbose[1]), episode: Number(verbose[2]) };
+  }
+  return null;
+}
+
 /** Computes a deterministic quality score for a Spanish subtitle candidate. */
 function scoreSubtitleCandidate(
   candidate: Omit<SubtitleCandidate, 'score'>,
@@ -100,6 +126,19 @@ function scoreSubtitleCandidate(
   let score = 0;
   if (candidate.hashMatch) {
     score += SCORE_HASH_MATCH;
+  }
+
+  const sourceEp = parseEpisodeCodeFromName(sourceFileName);
+  const releaseEp = parseEpisodeCodeFromName(candidate.releaseName);
+  if (sourceEp) {
+    if (releaseEp) {
+      score +=
+        sourceEp.season === releaseEp.season && sourceEp.episode === releaseEp.episode
+          ? SCORE_EPISODE_MATCH
+          : SCORE_EPISODE_MISMATCH_PENALTY;
+    } else if (SEASON_PACK_REGEX.test(candidate.releaseName)) {
+      score += SCORE_SEASON_PACK_PENALTY;
+    }
   }
 
   const sourceTokens = tokenizeRelease(sourceFileName);
