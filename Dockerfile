@@ -22,7 +22,7 @@ COPY public ./public
 COPY src ./src
 RUN ./node_modules/.bin/vp build
 
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
   apk update \
