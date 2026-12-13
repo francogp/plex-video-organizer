@@ -37,6 +37,7 @@ defineProps<{
   <SubtitlePickerModal
     :picker="workflow.subtitlePicker.value"
     :item="workflow.subtitlePickerItem.value"
+    :subtitle-providers="store.subtitleProviders"
     @close="workflow.closeSubtitlePicker"
     @download="workflow.handleDownloadSubtitle"
   />

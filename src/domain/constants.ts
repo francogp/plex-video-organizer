@@ -40,14 +40,73 @@ export const EPISODE_ORDER_MODES = ['aired', 'dvd', 'absolute'] as const;
 /** Active sub-stage labels emitted during scanning, remuxing, verification, moving, and cleanup. */
 export const JOB_STAGE_KINDS = ['scanning', 'remuxing', 'verifying', 'moving', 'cleanup'] as const;
 
+/** Default local timezone SSoT when server TZ is unset or UTC. */
+export const APP_DEFAULT_TIMEZONE = 'America/Argentina/Buenos_Aires';
+
+/** Maximum Retry-After seconds treated as a short transient burst cooldown. */
+export const SUBTITLE_SHORT_BURST_MAX_SECONDS = 15;
+
 export const SUBTITLE_PROVIDER_IDS = [
-  'opensubtitles-stremio',
-  'gestdown',
-  'yify',
-  'podnapisi',
   'opensubtitles-rest',
-  'subdl'
+  'subdl',
+  'opensubtitles-stremio',
+  'yify',
+  'gestdown',
+  'podnapisi'
 ] as const;
+
+export const SUBTITLE_PROVIDER_STATUSES = [
+  'ready',
+  'cooldown',
+  'exhausted',
+  'disabled',
+  'unconfigured'
+] as const;
+
+export const SUBTITLE_PROVIDER_AUTH_MODES = ['keyless', 'keyed'] as const;
+
+export const SUBTITLE_COOLDOWN_KINDS = ['burst', 'quota'] as const;
+
+export const SUBTITLE_PROVIDER_SEARCH_OUTCOMES = ['ok', 'skipped', 'unsupported', 'error'] as const;
+
+const SECONDS_PER_MINUTE_FMT = 60;
+const SECONDS_PER_HOUR_FMT = 3600;
+const PAD_TWO_FMT = 2;
+
+/** Formats a remaining-seconds duration into `Xh YYm ZZs`, `Xm YYs`, or `Xs`. */
+export function formatCountdownDuration(
+  totalSeconds: number,
+  options: { readonly padMinutesSeconds?: boolean; readonly omitZeroSegments?: boolean } = {}
+): string {
+  const padMinutesSeconds = options.padMinutesSeconds ?? false;
+  const omitZeroSegments = options.omitZeroSegments ?? false;
+  const clamped = Math.max(0, Math.ceil(totalSeconds));
+  const hours = Math.floor(clamped / SECONDS_PER_HOUR_FMT);
+  const minutes = Math.floor((clamped % SECONDS_PER_HOUR_FMT) / SECONDS_PER_MINUTE_FMT);
+  const seconds = clamped % SECONDS_PER_MINUTE_FMT;
+  const minStr = padMinutesSeconds ? String(minutes).padStart(PAD_TWO_FMT, '0') : String(minutes);
+  const secStr = padMinutesSeconds ? String(seconds).padStart(PAD_TWO_FMT, '0') : String(seconds);
+  if (omitZeroSegments) {
+    const parts: string[] = [];
+    if (hours > 0) {
+      parts.push(`${String(hours)}h`);
+    }
+    if (minutes > 0) {
+      parts.push(`${minStr}m`);
+    }
+    if (seconds > 0 || parts.length === 0) {
+      parts.push(`${secStr}s`);
+    }
+    return parts.join(' ');
+  }
+  if (hours > 0) {
+    return `${String(hours)}h ${minStr}m ${secStr}s`;
+  }
+  if (minutes > 0) {
+    return `${minStr}m ${secStr}s`;
+  }
+  return `${secStr}s`;
+}
 
 export const SUBTITLE_VARIANTS = ['latam', 'spain', 'neutral'] as const;
 
@@ -802,3 +861,19 @@ export const OUTPUT_CATEGORY_LABELS: Readonly<Record<(typeof OUTPUT_CATEGORIES)[
     'tv-shows': 'Series',
     'animated-series': 'Animated Series'
   };
+
+/** Parses an ISO-8601 instant string to epoch milliseconds using Temporal when available. */
+export function parseIsoEpochMs(iso: string): number | null {
+  if (!iso) {
+    return null;
+  }
+  if (typeof Temporal !== 'undefined') {
+    try {
+      return Temporal.Instant.from(iso).epochMilliseconds;
+    } catch {
+      return null;
+    }
+  }
+  const epochMs = Date.parse(iso);
+  return Number.isFinite(epochMs) ? epochMs : null;
+}

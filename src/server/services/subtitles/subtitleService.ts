@@ -1,20 +1,24 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { SUBTITLE_PROVIDER_IDS } from '../../../domain/constants.ts';
 import {
   asIso639_2Code,
   type ExternalSubtitleFile,
   type ImdbId,
   type LogLevel,
   type ScannedItem,
-  type SubtitleCandidate
+  type SubtitleCandidate,
+  type SubtitleProviderId,
+  type SubtitleProviderSearchSummary
 } from '../../../domain/types.ts';
 import { type AppConfig, resolvePortableInputPath } from '../../config.ts';
 import {
   ApiRateLimitError,
-  extractRetryAfterDetail,
   formatExternalApiName,
-  HTTP_TOO_MANY_REQUESTS
+  HTTP_NOT_ACCEPTABLE,
+  HTTP_TOO_MANY_REQUESTS,
+  parseRetryAfterInfo
 } from '../apiRateLimitGuard.ts';
 import { lookupSeriesByTvdbId } from '../metadata/tvdbClient.ts';
 import { searchGestdownSubtitles } from './providers/gestdownProvider.ts';
@@ -32,6 +36,10 @@ import {
 } from './providers/providerTypes.ts';
 import { searchSubdlSubtitles } from './providers/subdlProvider.ts';
 import { searchYifySubtitles } from './providers/yifySubtitlesProvider.ts';
+import {
+  SubtitleProviderRegistry,
+  isSubtitleProviderConfigured
+} from './subtitleProviderRegistry.ts';
 import { rankSubtitleCandidates } from './subtitleScorer.ts';
 import { computeOpenSubtitlesHash } from './videoHash.ts';
 import { extractSubtitleFromZip } from './zipExtractor.ts';
@@ -43,6 +51,9 @@ const ZIP_SIGNATURE_SECOND_BYTE = 0x4b;
 export interface SubtitleServiceDeps {
   readonly fetchFn?: FetchLike;
   readonly computeHash?: typeof computeOpenSubtitlesHash;
+  readonly providerRegistry?: SubtitleProviderRegistry;
+  readonly includeExhaustedProviders?: boolean;
+  readonly onProviderSummaries?: (summaries: readonly SubtitleProviderSearchSummary[]) => void;
 }
 
 function buildSearchQuery(
@@ -142,23 +153,75 @@ export async function searchSpanishSubtitlesForItem(
   }
 
   const query = buildSearchQuery(item, videoHash, videoSize, resolvedImdbId);
+  const registry = deps.providerRegistry;
+  const allowExhausted = Boolean(deps.includeExhaustedProviders);
+  const summaries = new Map<SubtitleProviderId, SubtitleProviderSearchSummary>();
+
+  const getUnavailableReason = (
+    provider: SubtitleProviderId
+  ): SubtitleProviderSearchSummary | null => {
+    if (provider === 'yify' && query.mediaKind !== 'movie') {
+      return { provider, count: 0, outcome: 'unsupported', detail: 'Movies only' };
+    }
+    if (provider === 'gestdown' && query.mediaKind !== 'tv') {
+      return { provider, count: 0, outcome: 'unsupported', detail: 'TV series only' };
+    }
+    if (!isSubtitleProviderConfigured(provider, config)) {
+      return { provider, count: 0, outcome: 'skipped', detail: 'No API key' };
+    }
+    if (registry && !registry.isProviderSearchable(provider, allowExhausted)) {
+      const status = registry.getProviderStatus(provider);
+      return { provider, count: 0, outcome: 'skipped', detail: status ?? 'unavailable' };
+    }
+    return null;
+  };
+
+  const runProviderTask = async (
+    provider: SubtitleProviderId,
+    fn: () => Promise<readonly SubtitleRawCandidate[]>
+  ): Promise<readonly SubtitleRawCandidate[]> => {
+    const blocked = getUnavailableReason(provider);
+    if (blocked) {
+      summaries.set(provider, blocked);
+      return [];
+    }
+    try {
+      const results = registry
+        ? await registry.executeWithPacing(provider, fn, { allowExhausted })
+        : await fn();
+      summaries.set(provider, { provider, count: results.length, outcome: 'ok' });
+      return results;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      summaries.set(provider, { provider, count: 0, outcome: 'error', detail });
+      throw err;
+    }
+  };
+
   const keylessTasks: (() => Promise<readonly SubtitleRawCandidate[]>)[] = [
-    () => searchOpenSubtitlesStremio(query, fetchFn),
-    () => searchGestdownSubtitles(query, fetchFn),
-    () => searchYifySubtitles(query, fetchFn),
-    () => searchPodnapisiSubtitles(query, fetchFn)
+    () =>
+      runProviderTask('opensubtitles-stremio', () => searchOpenSubtitlesStremio(query, fetchFn)),
+    () => runProviderTask('gestdown', () => searchGestdownSubtitles(query, fetchFn)),
+    () => runProviderTask('yify', () => searchYifySubtitles(query, fetchFn)),
+    () => runProviderTask('podnapisi', () => searchPodnapisiSubtitles(query, fetchFn))
   ];
-  const keyedTasks: (() => Promise<readonly SubtitleRawCandidate[]>)[] = [];
   const openSubtitlesApiKey = config.openSubtitlesApiKey;
-  if (openSubtitlesApiKey) {
-    keyedTasks.push(() => searchOpenSubtitlesRest(query, openSubtitlesApiKey, fetchFn));
-  }
   const subdlApiKey = config.subdlApiKey;
-  if (subdlApiKey) {
-    keyedTasks.push(() => searchSubdlSubtitles(query, subdlApiKey, fetchFn));
-  }
+  const keyedTasks: (() => Promise<readonly SubtitleRawCandidate[]>)[] = [
+    () =>
+      runProviderTask('opensubtitles-rest', () =>
+        openSubtitlesApiKey
+          ? searchOpenSubtitlesRest(query, openSubtitlesApiKey, fetchFn)
+          : Promise.resolve([])
+      ),
+    () =>
+      runProviderTask('subdl', () =>
+        subdlApiKey ? searchSubdlSubtitles(query, subdlApiKey, fetchFn) : Promise.resolve([])
+      )
+  ];
 
   const combined: SubtitleRawCandidate[] = [];
+  let lastRateLimitError: ApiRateLimitError | null = null;
   const collectSettled = async (
     tasks: readonly (() => Promise<readonly SubtitleRawCandidate[]>)[]
   ): Promise<void> => {
@@ -170,7 +233,10 @@ export async function searchSpanishSubtitlesForItem(
       if (outcome.status === 'fulfilled') {
         combined.push(...outcome.value);
       } else if (outcome.reason instanceof ApiRateLimitError) {
-        throw outcome.reason;
+        if (!registry) {
+          throw outcome.reason;
+        }
+        lastRateLimitError = outcome.reason;
       }
     }
   };
@@ -178,7 +244,34 @@ export async function searchSpanishSubtitlesForItem(
   await collectSettled(keylessTasks);
   await collectSettled(keyedTasks);
 
-  return rankSubtitleCandidates(combined, item.fileName);
+  const ranked = rankSubtitleCandidates(combined, item.fileName);
+  const rankedCounts = new Map<SubtitleProviderId, number>();
+  for (const cand of ranked) {
+    rankedCounts.set(cand.provider, (rankedCounts.get(cand.provider) ?? 0) + 1);
+  }
+  const orderedIds = registry?.getProviderOrder() ?? SUBTITLE_PROVIDER_IDS;
+  const orderedSummaries = orderedIds.map((id) => {
+    const existing = summaries.get(id);
+    if (!existing) {
+      return { provider: id, count: 0, outcome: 'skipped' as const };
+    }
+    if (existing.outcome === 'ok') {
+      return { ...existing, count: rankedCounts.get(id) ?? 0 };
+    }
+    return existing;
+  });
+  deps.onProviderSummaries?.(orderedSummaries);
+
+  if (
+    combined.length === 0 &&
+    lastRateLimitError &&
+    registry &&
+    (!registry.hasAnyAvailableProvider() || registry.hasOnlyCoolingDownProviders())
+  ) {
+    throw lastRateLimitError;
+  }
+
+  return ranked;
 }
 
 /** Downloads a subtitle candidate to disk and returns the registered `ExternalSubtitleFile`. */
@@ -189,46 +282,72 @@ export async function downloadSubtitleCandidateForItem(
   deps: SubtitleServiceDeps = {}
 ): Promise<ExternalSubtitleFile> {
   const fetchFn = deps.fetchFn ?? fetch;
-  const resolved = await resolveOpenSubtitlesRestDownloadUrl(
-    candidate.downloadUrl,
-    config.openSubtitlesApiKey,
-    fetchFn,
-    {
-      username: config.openSubtitlesUsername,
-      password: config.openSubtitlesPassword
-    },
-    candidate.remoteFileId
-  );
-  if (resolved.kind !== 'resolved') {
-    if (resolved.quotaExhausted) {
-      throw new ApiRateLimitError(candidate.provider, resolved.reason, {
-        httpStatus: resolved.httpStatus,
-        resetTime: resolved.resetTime
-      });
-    }
-    throw new Error(resolved.reason);
-  }
+  const registry = deps.providerRegistry;
 
-  const response = await fetchFn(resolved.url, {
-    headers: createSubtitleHeaders('*/*'),
-    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
-  });
-  if (!response.ok) {
-    if (response.status === HTTP_TOO_MANY_REQUESTS) {
-      const retryAfter = extractRetryAfterDetail(response);
-      const retrySuffix = retryAfter ? ` (retry-after: ${retryAfter})` : '';
-      throw new ApiRateLimitError(
-        candidate.provider,
-        `${formatExternalApiName(candidate.provider)} download rate limited (HTTP 429)${retrySuffix}.`,
-        { httpStatus: response.status, resetTime: retryAfter }
+  const fetchSubtitlePayload = async (): Promise<{
+    readonly rawBuffer: Buffer;
+    readonly remainingDownloads?: number;
+    readonly resetAtIso?: string;
+  }> => {
+    const resolved = await resolveOpenSubtitlesRestDownloadUrl(
+      candidate.downloadUrl,
+      config.openSubtitlesApiKey,
+      fetchFn,
+      {
+        username: config.openSubtitlesUsername,
+        password: config.openSubtitlesPassword
+      },
+      candidate.remoteFileId
+    );
+    if (resolved.kind !== 'resolved') {
+      if (resolved.quotaExhausted) {
+        throw new ApiRateLimitError(candidate.provider, resolved.reason, {
+          httpStatus: resolved.httpStatus,
+          resetTime: resolved.resetTime,
+          retryAfterSeconds: resolved.retryAfterSeconds,
+          resetAtIso: resolved.resetAtIso,
+          isQuotaExhausted:
+            resolved.httpStatus === HTTP_NOT_ACCEPTABLE || resolved.remainingDownloads === 0,
+          remainingDownloads: resolved.remainingDownloads
+        });
+      }
+      throw new Error(resolved.reason);
+    }
+
+    const response = await fetchFn(resolved.url, {
+      headers: createSubtitleHeaders('*/*'),
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      if (response.status === HTTP_TOO_MANY_REQUESTS) {
+        const retryInfo = parseRetryAfterInfo(response);
+        const retrySuffix = retryInfo.detail ? ` (retry-after: ${retryInfo.detail})` : '';
+        throw new ApiRateLimitError(
+          candidate.provider,
+          `${formatExternalApiName(candidate.provider)} download rate limited (HTTP 429)${retrySuffix}.`,
+          {
+            httpStatus: response.status,
+            resetTime: retryInfo.detail,
+            retryAfterSeconds: retryInfo.retryAfterSeconds,
+            resetAtIso: retryInfo.resetAtIso
+          }
+        );
+      }
+      throw new Error(
+        `Subtitle download failed (${String(response.status)}) from ${candidate.provider}`
       );
     }
-    throw new Error(
-      `Subtitle download failed (${String(response.status)}) from ${candidate.provider}`
-    );
-  }
+    return {
+      rawBuffer: Buffer.from(await response.arrayBuffer()),
+      remainingDownloads: resolved.remainingDownloads,
+      resetAtIso: resolved.resetAtIso
+    };
+  };
 
-  const rawBuffer = Buffer.from(await response.arrayBuffer());
+  const { rawBuffer, remainingDownloads, resetAtIso } = registry
+    ? await registry.executeWithPacing(candidate.provider, fetchSubtitlePayload)
+    : await fetchSubtitlePayload();
+
   let subtitleBuffer: Buffer = rawBuffer;
   let extension = '.srt';
 
@@ -248,6 +367,10 @@ export async function downloadSubtitleCandidateForItem(
 
   const target = await resolveSubtitleTargetPath(item, config, extension);
   await fs.writeFile(target.absolutePath, subtitleBuffer);
+  registry?.recordDownloadSuccess(candidate.provider, {
+    remainingDownloads,
+    resetAtIso
+  });
 
   return {
     path: target.absolutePath,

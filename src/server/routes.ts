@@ -17,6 +17,7 @@ import {
 } from '../domain/types.ts';
 import {
   InvalidPreferencesError,
+  InvalidSubtitleProviderError,
   JobRunner,
   LockConflictError,
   ServerInitializingError
@@ -155,8 +156,8 @@ async function handleQueueItemRoutes(
     const searchItemId = matchQueueItemRoute(pathname, '/subtitles/search');
     if (searchItemId) {
       requireClientId(req);
-      const candidates = await runner.searchItemSubtitles(searchItemId);
-      sendJson(res, HTTP_OK, { candidates });
+      const result = await runner.searchItemSubtitles(searchItemId);
+      sendJson(res, HTTP_OK, result);
       return true;
     }
     const downloadItemId = matchQueueItemRoute(pathname, '/subtitles/download');
@@ -395,6 +396,10 @@ function handleRouteError(
     });
     return;
   }
+  if (err instanceof InvalidPreferencesError || err instanceof InvalidSubtitleProviderError) {
+    sendJson(res, HTTP_BAD_REQUEST, { error: err.message });
+    return;
+  }
   const message = err instanceof Error ? err.message : String(err);
   const status =
     message.includes('X-Client-Id') || message.includes('Unresolved conflict')
@@ -474,6 +479,42 @@ export function createRequestHandler(runner: JobRunner, distDir: string) {
         const clientId = requireClientId(req);
         const result = runner.cancelAudioAnalysis(clientId);
         sendJson(res, HTTP_OK, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/scan/cancel-subtitles') {
+        const clientId = requireClientId(req);
+        const result = runner.cancelSubtitlesDownload(clientId);
+        sendJson(res, HTTP_OK, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/subtitles/providers') {
+        sendJson(res, HTTP_OK, { providers: runner.getSubtitleProviders() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/subtitles/providers/refresh') {
+        const clientId = requireClientId(req);
+        const providers = await runner.refreshSubtitleProviders(clientId);
+        sendJson(res, HTTP_OK, { providers });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/subtitles/providers/order') {
+        const clientId = requireClientId(req);
+        const body = await readJsonBody<{ readonly order?: unknown }>(req);
+        const providers = await runner.setSubtitleProviderOrder(clientId, body.order);
+        sendJson(res, HTTP_OK, { providers });
+        return;
+      }
+
+      if (method === 'PATCH' && pathname.startsWith('/api/subtitles/providers/')) {
+        const clientId = requireClientId(req);
+        const rawProvider = decodeURIComponent(pathname.slice('/api/subtitles/providers/'.length));
+        const body = await readJsonBody<{ readonly enabled?: unknown }>(req);
+        const providers = runner.setSubtitleProviderEnabled(clientId, rawProvider, body.enabled);
+        sendJson(res, HTTP_OK, { providers });
         return;
       }
 

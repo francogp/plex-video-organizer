@@ -3,13 +3,68 @@ import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   applyMediaTypeAndEpisodeParams,
   fetchSubtitleOk,
+  throwQuotaResponseError,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
 } from './providerTypes.ts';
 
 const SUBDL_API_BASE_URL = 'https://api.subdl.com/api/v1/subtitles';
+const SUBDL_ME_API_URL = 'https://api.subdl.com/api/v1/me';
 const SUBDL_DOWNLOAD_BASE_URL = 'https://dl.subdl.com';
+const SUBDL_QUOTA_TIMEOUT_MS = 10_000;
+
+export interface SubdlUserQuota {
+  readonly allowedDownloads: number;
+  readonly downloadsCount: number;
+  readonly remainingDownloads: number;
+  readonly resetAtIso?: string;
+}
+
+interface SubdlMeResponse {
+  readonly status?: boolean;
+  readonly apiAccount?: {
+    readonly resetAt?: string;
+    readonly downloads?: {
+      readonly today?: number;
+      readonly limit?: number;
+      readonly remaining?: number;
+    };
+  };
+}
+
+/** Queries SubDL `/api/v1/me` for live daily download quota. */
+export async function fetchSubdlUserQuota(
+  apiKey: string | undefined,
+  fetchFn: FetchLike = fetch
+): Promise<SubdlUserQuota | null> {
+  if (!apiKey) {
+    return null;
+  }
+  const response = await fetchFn(`${SUBDL_ME_API_URL}?api_key=${encodeURIComponent(apiKey)}`, {
+    signal: AbortSignal.timeout(SUBDL_QUOTA_TIMEOUT_MS)
+  });
+  if (!response.ok) {
+    throwQuotaResponseError(response, 'subdl', '/me');
+  }
+  const payload = (await response.json()) as SubdlMeResponse;
+  const downloads = payload.apiAccount?.downloads;
+  if (!payload.status || typeof downloads?.limit !== 'number') {
+    return null;
+  }
+  const allowedDownloads = Math.max(0, downloads.limit);
+  const downloadsCount = typeof downloads.today === 'number' ? Math.max(0, downloads.today) : 0;
+  const remainingDownloads =
+    typeof downloads.remaining === 'number'
+      ? Math.max(0, downloads.remaining)
+      : Math.max(0, allowedDownloads - downloadsCount);
+  return {
+    allowedDownloads,
+    downloadsCount,
+    remainingDownloads,
+    resetAtIso: payload.apiAccount?.resetAt
+  };
+}
 
 interface SubdlEntry {
   readonly sd_id?: number;

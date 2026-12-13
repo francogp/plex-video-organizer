@@ -832,7 +832,8 @@ describe('organizerStore', () => {
     vi.stubGlobal('fetch', fetchSpy);
 
     const found = await store.searchItemSubtitles(asItemId('item-1'));
-    expect(found).toHaveLength(1);
+    expect(found.candidates).toHaveLength(1);
+    expect(found.providerSummaries).toEqual([]);
     const dl = await store.downloadItemSubtitle(asItemId('item-1'), candidate);
     expect(dl.relativePath).toBe('Movie.spa.srt');
     expect(store.revision).toBe(5);

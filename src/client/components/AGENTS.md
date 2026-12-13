@@ -32,7 +32,7 @@ Frontend Maintainers.
 - **Native `<dialog>`, Popover Anchoring, and GSAP Performance Contracts**:
   - `BaseModalShell.vue` renders a native `<dialog>` (`showModal()`/`close()` with `overscroll-behavior: contain` on `:modal` and `::backdrop`, no redundant `role="dialog"`/`aria-modal`, safe `pointerdown`+`pointerup` light-dismiss outside the card, and `useModalVars` stack offsets).
   - `LanguageOrderBar.vue` uses `popover="auto"` + CSS Anchor Positioning (`@supports (anchor-name: --vo-anchor)`) with automatic feature-detected fallback (`getBoundingClientRect` + outside `pointerdown`) for legacy engines.
-  - All CSS `transition:` rules (`main.scss`, `QueueTable.vue`, `ConflictComparisonCard.vue`, `ProviderLinks.vue`) MUST include a `@media (prefers-reduced-motion: reduce)` reset.
+  - All CSS `transition:` rules (`main.scss`, `QueueTable.vue`, `ConflictComparisonCard.vue`, `ProviderLinks.vue`, `SubtitlesPanel.vue`, `SubtitleProviderLogo.vue`, `SubtitleProviderDock.vue`) MUST include a `@media (prefers-reduced-motion: reduce)` reset.
   - In `useGsapMotion.ts`, `animateShellTimeline()` and `animateEntrance()` use scoped `gsap.matchMedia()` directly (never nested inside `gsap.context()`), `animateEntrance()` caps staggered targets at `MAX_STAGGER_ELEMENTS`, `gsap.utils.toArray()` replaces manual DOM `querySelectorAll` array copies, leave transitions apply `autoAlpha: 0` with `defaults` on `animateModalLeave`, `runEnterTween`/`runLeaveTween`/`animateStaggerList`/`animateGanttSegments`/`animateModalEnter`/`animateModalLeave`/`smoothScrollToElement`/`smoothScrollToBottom` call `gsap.killTweensOf(...)` before starting, and delegated hover/focus micro-interactions reuse `gsap.quickTo()` controllers.
   - `AppHeader.vue` + `OrganizerWorkspace.vue` implement full WAI-ARIA `tablist`/`tab`/`tabpanel` semantics (`id`, `aria-controls`, `aria-labelledby`, roving `tabindex`, and `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation) plus `aria-expanded`/`aria-controls` on the mounts disclosure button; `VirtualDataTable.vue` `.vo-vtable-scroll` sets `overscroll-behavior: contain`; `ErrorToast.vue` uses `role="alert"` without redundant `aria-live` and a `>= 2.375rem` close target.
 
@@ -76,6 +76,9 @@ Frontend Maintainers.
 - [VerifierStatusToolbar.vue](VerifierStatusToolbar.vue): Library audit progress bar, summary stats, and filter toolbar for `VerifierView.vue`.
 - [OverallProgressBar.vue](OverallProgressBar.vue): Shared labeled global progress bar reused by `OrganizerStatusBar.vue` and `VerifierStatusToolbar.vue`.
 - [VerifierRenamePlanCell.vue](VerifierRenamePlanCell.vue): Grouped bottom-up file and directory rename plan cell for `VerifierView.vue`.
+- [SubtitleProviderDock.vue](SubtitleProviderDock.vue): Shared compact subtitle provider chip strip (`SubtitleProviderDockItem`) reused by `AppHeader.vue` (live quota dock) and `SubtitlePickerModal.vue` (per-provider search result counts and interactive filtering).
+- [SubtitleProviderLogo.vue](SubtitleProviderLogo.vue): Official PNG brand logos (`public/logos/*.png`) with explicit dimensions and live status/burst-pulse indicators for the 6 subtitle providers.
+- [SubtitlesPanel.vue](SubtitlesPanel.vue): Live reorderable `<`/`>` failover priority pipeline, 6-provider quota/cooldown cards, local timezone countdowns, and persisted provider toggles.
 - [UiIcon.vue](UiIcon.vue): Shared monochrome inline SVG icon component (`UiIconName`) inheriting `currentColor` for crisp button contrast.
 
 ## Work Guidance

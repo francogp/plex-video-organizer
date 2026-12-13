@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 
 import {
+  APP_DEFAULT_TIMEZONE,
   AUDIO_LANGUAGE_CODES,
   AUDIO_LANGUAGE_LABELS,
   METADATA_LANGUAGE_CODES,
@@ -11,7 +12,8 @@ import type {
   AudioLanguageCode,
   JobPhase,
   MetadataLanguageCode,
-  MountPaths
+  MountPaths,
+  SubtitleProviderQuotaInfo
 } from '../../domain/types.ts';
 import {
   animatePanelEnter,
@@ -19,9 +21,11 @@ import {
   captureFlipState,
   playFlip
 } from '../composables/useGsapMotion.ts';
-import type { WorkspaceTab } from '../types.ts';
-import { formatPhaseLabel } from '../utils/formatters.ts';
+import { useSubtitleCountdownTicker } from '../composables/useSubtitleCountdownTicker.ts';
+import { WORKSPACE_TABS, WORKSPACE_TAB_INDEX, type WorkspaceTab } from '../types.ts';
+import { computeRemainingSeconds, formatPhaseLabel } from '../utils/formatters.ts';
 import LanguageOrderBar from './LanguageOrderBar.vue';
+import SubtitleProviderDock, { type SubtitleProviderDockItem } from './SubtitleProviderDock.vue';
 import UiIcon, { type UiIconName } from './UiIcon.vue';
 
 export type { WorkspaceTab };
@@ -49,6 +53,9 @@ const props = defineProps<{
   mountPaths: MountPaths | null;
   preferredLanguages: readonly MetadataLanguageCode[];
   audioPreferredLanguages: readonly AudioLanguageCode[];
+  subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
+  refreshingSubtitleProviders?: boolean;
+  appTimeZone?: string;
 }>();
 
 const emit = defineEmits<{
@@ -59,12 +66,67 @@ const emit = defineEmits<{
   'process-queue': [];
   'scan-verifier': [];
   'fix-verifier': [];
+  'refresh-subtitle-providers': [];
   'set-preferred-languages': [languages: readonly MetadataLanguageCode[]];
   'set-audio-preferred-languages': [languages: readonly AudioLanguageCode[]];
 }>();
 
 const mountsExpanded = ref(false);
 const tabsRef = ref<HTMLElement | null>(null);
+
+const subtitleProvidersList = computed<readonly SubtitleProviderQuotaInfo[]>(
+  () => props.subtitleProviders ?? []
+);
+
+const { nowMs } = useSubtitleCountdownTicker(subtitleProvidersList);
+
+const readySubtitlesCount = computed<number>(
+  () => subtitleProvidersList.value.filter((p) => p.status === 'ready').length
+);
+
+const subtitlesTabAriaLabel = computed<string>(() => {
+  const total = subtitleProvidersList.value.length;
+  return total > 0
+    ? `Subtitles (${String(readySubtitlesCount.value)} of ${String(total)} providers ready)`
+    : 'Subtitles';
+});
+
+const formattedTimeZoneLabel = computed<string>(() => {
+  const tz = props.appTimeZone ?? APP_DEFAULT_TIMEZONE;
+  return tz === APP_DEFAULT_TIMEZONE ? 'Buenos Aires (ART)' : tz;
+});
+
+function formatDockBadgeValue(item: SubtitleProviderQuotaInfo): string {
+  if (item.status === 'disabled' || item.status === 'unconfigured') {
+    return 'OFF';
+  }
+  if (item.status === 'exhausted') {
+    return '0';
+  }
+  if (item.status === 'cooldown' && item.resetAt) {
+    const remSec = computeRemainingSeconds(item.resetAt, nowMs.value);
+    if (remSec > 0) {
+      return remSec >= 60 ? `${String(Math.ceil(remSec / 60))}m` : `${String(remSec)}s`;
+    }
+  }
+  if (item.remainingDownloads !== null) {
+    return String(item.remainingDownloads);
+  }
+  return '∞';
+}
+
+const dockItems = computed<readonly SubtitleProviderDockItem[]>(() =>
+  subtitleProvidersList.value.map((item) => {
+    const val = formatDockBadgeValue(item);
+    return {
+      provider: item.provider,
+      status: item.status,
+      cooldownKind: item.cooldownKind,
+      value: val,
+      title: `${item.displayName}: ${val}`
+    };
+  })
+);
 
 const mountsVisible = computed<boolean>(() => mountsExpanded.value && Boolean(props.mountPaths));
 
@@ -136,26 +198,29 @@ const verifierScanButton = computed<{ readonly icon: UiIconName; readonly label:
 );
 
 function onTabKeydown(evt: KeyboardEvent): void {
+  const currentIdx = WORKSPACE_TAB_INDEX[props.activeTab];
   let nextTab: WorkspaceTab | undefined;
   switch (evt.key) {
     case 'ArrowRight':
+      nextTab = WORKSPACE_TABS[(currentIdx + 1) % WORKSPACE_TABS.length];
+      break;
     case 'ArrowLeft':
-      nextTab = props.activeTab === 'organizer' ? 'verifier' : 'organizer';
+      nextTab = WORKSPACE_TABS[(currentIdx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length];
       break;
     case 'Home':
       nextTab = 'organizer';
       break;
     case 'End':
-      nextTab = 'verifier';
+      nextTab = 'subtitles';
       break;
     default:
       return;
   }
   evt.preventDefault();
-  if (nextTab !== props.activeTab) {
+  if (nextTab && nextTab !== props.activeTab) {
     emit('update:activeTab', nextTab);
   }
-  const targetId = nextTab === 'organizer' ? 'organizer-tab' : 'verifier-tab';
+  const targetId = nextTab ? `${nextTab}-tab` : 'organizer-tab';
   void nextTick().then((): void => {
     const el = tabsRef.value?.querySelector<HTMLButtonElement>(`#${targetId}`);
     el?.focus();
@@ -185,7 +250,8 @@ function onTabKeydown(evt: KeyboardEvent): void {
           </span>
         </div>
         <p class="vo-subtitle vo-mono">
-          Client: {{ props.clientId }} · TZ: Buenos Aires (ART)<template v-if="shortFfmpegVersion">
+          Client: {{ props.clientId }} · TZ: {{ formattedTimeZoneLabel
+          }}<template v-if="shortFfmpegVersion">
             ·
             <span class="vo-ffmpeg-chip" :title="props.ffmpegVersion ?? undefined">
               <span class="vo-status-dot" aria-hidden="true" />
@@ -244,6 +310,39 @@ function onTabKeydown(evt: KeyboardEvent): void {
             {{ props.verifierCount }}
           </span>
         </button>
+        <button
+          id="subtitles-tab"
+          type="button"
+          role="tab"
+          class="vo-tab vo-tab--subtitles"
+          aria-controls="subtitles-panel"
+          :aria-label="subtitlesTabAriaLabel"
+          :tabindex="props.activeTab === 'subtitles' ? 0 : -1"
+          :aria-selected="props.activeTab === 'subtitles'"
+          :data-active="props.activeTab === 'subtitles'"
+          @click="emit('update:activeTab', 'subtitles')"
+          @keydown="onTabKeydown"
+        >
+          <span
+            v-if="props.activeTab === 'subtitles'"
+            data-flip-id="vo-active-tab-pill"
+            class="vo-tab__pill"
+            aria-hidden="true"
+          />
+          <span class="vo-tab__label">Subtitles</span>
+          <span
+            v-if="subtitleProvidersList.length > 0"
+            class="vo-sub-dock vo-tab__badge"
+            aria-hidden="true"
+          >
+            <span class="vo-badge vo-badge--compact vo-sub-dock__summary vo-mono">
+              {{ readySubtitlesCount }}/{{ subtitleProvidersList.length }}
+            </span>
+            <span class="vo-sub-dock__logos">
+              <SubtitleProviderDock :items="dockItems" />
+            </span>
+          </span>
+        </button>
       </nav>
     </div>
     <div class="vo-header-actions">
@@ -283,7 +382,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
           <span class="vo-badge vo-badge--compact">{{ props.includedQueueCount }}</span>
         </button>
       </template>
-      <template v-else>
+      <template v-else-if="props.activeTab === 'verifier'">
         <label
           class="vo-btn vo-toggle-pill"
           :data-active="props.recalculateVerifierTags"
@@ -327,6 +426,22 @@ function onTabKeydown(evt: KeyboardEvent): void {
             </span>
             <span class="vo-badge vo-badge--compact">{{ props.selectedVerifierCount }}</span>
           </template>
+        </button>
+      </template>
+      <template v-else-if="props.activeTab === 'subtitles'">
+        <button
+          id="header-refresh-subtitles-btn"
+          type="button"
+          class="vo-btn vo-btn--scan"
+          :disabled="
+            props.isInitializing ||
+            props.isLockedByOther ||
+            Boolean(props.refreshingSubtitleProviders)
+          "
+          @click="emit('refresh-subtitle-providers')"
+        >
+          <UiIcon :name="props.refreshingSubtitleProviders ? 'spinner' : 'search'" />
+          {{ props.refreshingSubtitleProviders ? 'Refreshing...' : 'Refresh Quotas' }}
         </button>
       </template>
     </div>
@@ -531,6 +646,30 @@ function onTabKeydown(evt: KeyboardEvent): void {
 .vo-tab__badge {
   position: relative;
   z-index: var(--vo-z-pill-label, 1);
+}
+
+.vo-sub-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
+}
+
+.vo-sub-dock__summary {
+  display: none;
+
+  @media (width <= 1279px) {
+    display: inline-flex;
+  }
+}
+
+.vo-sub-dock__logos {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
+
+  @media (width <= 1279px) {
+    display: none;
+  }
 }
 
 .vo-mounts {

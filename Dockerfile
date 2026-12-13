@@ -34,7 +34,8 @@ WORKDIR /app
 
 ENV NODE_ENV=production \
   APP_PORT=3000 \
-  HOME=/tmp
+  HOME=/tmp \
+  TZ=America/Argentina/Buenos_Aires
 
 COPY --link --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --link --from=ffmpeg-source --chmod=0755 /ffmpeg /usr/local/bin/ffmpeg

@@ -423,7 +423,9 @@ describe('Client Modals & App', () => {
     const wrapper = mount(App);
     await flushPromises();
     const metaText = wrapper.find('.vo-progress__meta').text();
-    expect(metaText).toMatch(/^Scanning \(scan\) · ETA 15m 0s \(\d{2}:\d{2}\) · Analyzing audio$/);
+    expect(metaText).toMatch(
+      /^Scanning \(scan\) · ETA 15m 0s \((?:\+\d+d )?\d{2}:\d{2}\) · Analyzing audio$/
+    );
     expect(metaText).not.toContain('6/10');
     expect(metaText).not.toContain('Supergirl.2026.2160p.mp4');
 

@@ -213,7 +213,10 @@ export function saveAudioPreferredLanguages(languages: readonly AudioLanguageCod
 export function getInitialActiveTab(): WorkspaceTab {
   const session = typeof globalThis !== 'undefined' ? globalThis.sessionStorage : undefined;
   const saved = readStorage(session, ACTIVE_TAB_KEY);
-  return saved === 'verifier' ? 'verifier' : 'organizer';
+  if (saved === 'verifier' || saved === 'subtitles') {
+    return saved;
+  }
+  return 'organizer';
 }
 
 /** Persists the active workspace tab for this browser tab in `sessionStorage`. */

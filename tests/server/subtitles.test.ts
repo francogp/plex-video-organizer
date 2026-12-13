@@ -89,6 +89,7 @@ import { searchPodnapisiSubtitles } from '../../src/server/services/subtitles/pr
 import { searchSubdlSubtitles } from '../../src/server/services/subtitles/providers/subdlProvider.ts';
 import { searchYifySubtitles } from '../../src/server/services/subtitles/providers/yifySubtitlesProvider.ts';
 import { detectSubtitleTextLanguage } from '../../src/server/services/subtitles/subtitleLanguageDetector.ts';
+import { SubtitleProviderRegistry } from '../../src/server/services/subtitles/subtitleProviderRegistry.ts';
 import {
   detectSpanishVariant,
   rankSubtitleCandidates
@@ -1459,10 +1460,11 @@ describe('subtitles & verifier tag recalculation', () => {
       };
 
       const searchPromise = searchSpanishSubtitlesForItem(item, cfg, { fetchFn });
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.startsWith('keyless-start:'))).toBe(true);
+      });
       keyedStartedBeforeBarrier = events.some((e) => e.startsWith('keyed:'));
       expect(keyedStartedBeforeBarrier).toBe(false);
-      expect(events.some((e) => e.startsWith('keyless-start:'))).toBe(true);
 
       releaseKeyless();
       await searchPromise;
@@ -1928,9 +1930,21 @@ describe('subtitles & verifier tag recalculation', () => {
       }> => {
         const logs: { level: string; message: string }[] = [];
         let completedItems: readonly ScannedItem[] = [];
+        const scanCfg = { ...cfg, openSubtitlesApiKey: 'test-os-key' };
+        const providerRegistry = new SubtitleProviderRegistry({ config: scanCfg });
+        for (const p of [
+          'subdl',
+          'opensubtitles-stremio',
+          'gestdown',
+          'yify',
+          'podnapisi'
+        ] as const) {
+          providerRegistry.setProviderEnabled(p, false);
+        }
         await executeScanWorkflow({
-          config: cfg,
+          config: scanCfg,
           autoDownloadSubtitles: true,
+          providerRegistry,
           preferredLanguages: ['eng', 'spa'],
           audioPreferredLanguages: ['spa', 'eng'],
           isCancelled: () => false,
@@ -1950,13 +1964,15 @@ describe('subtitles & verifier tag recalculation', () => {
               score: 90
             }
           ],
-          downloadSubtitle: async () => {
+          downloadSubtitle: async (_item, _cand, _cfg, deps) => {
             downloadAttempts += 1;
-            throw new ApiRateLimitError(
+            const err = new ApiRateLimitError(
               'opensubtitles-rest',
               'OpenSubtitles REST download failed (HTTP 406): Quota reached (remaining: 0, reset: 05 hours and 36 minutes)',
               { httpStatus: 406, resetTime: '05 hours and 36 minutes' }
             );
+            deps?.providerRegistry?.recordRateLimit(err);
+            throw err;
           },
           onLog: (level, message) => {
             logs.push({ level, message });

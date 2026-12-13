@@ -16,6 +16,7 @@ const props = withDefaults(
     readonly isLockedByOther: boolean;
     readonly isCancellingJob: boolean;
     readonly isCancellingAudio?: boolean;
+    readonly isCancellingSubtitles?: boolean;
     readonly isDrainingJob?: boolean;
     readonly canSkipTasks?: boolean;
     readonly canInspectEta?: boolean;
@@ -31,6 +32,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   cancel: [];
   'cancel-audio': [];
+  'cancel-subtitles': [];
   drain: [];
   'dismiss-error': [];
   'open-eta-simulation': [];
@@ -97,6 +99,20 @@ const overallBarLabel = computed((): string => {
             @click="emit('cancel-audio')"
           >
             {{ props.isCancellingAudio ? 'Cancelling Audio...' : 'Cancel Audio Analysis' }}
+          </button>
+          <button
+            v-if="
+              !props.isLockedByOther &&
+              props.phase === 'SCANNING' &&
+              Boolean(props.activeJob?.subtitlesDownloadActive)
+            "
+            id="status-bar-cancel-subtitles-btn"
+            type="button"
+            class="vo-btn vo-btn--warn vo-progress__cancel"
+            :disabled="props.isCancellingJob || Boolean(props.isCancellingSubtitles)"
+            @click="emit('cancel-subtitles')"
+          >
+            {{ props.isCancellingSubtitles ? 'Cancelling Subtitles...' : 'Cancel Subtitles' }}
           </button>
           <button
             v-if="

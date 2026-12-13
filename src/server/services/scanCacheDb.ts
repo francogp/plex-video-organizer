@@ -16,6 +16,7 @@ import {
 import {
   EtaChannelProfileSchema,
   EtaWorkTypeSchema,
+  SubtitleProviderIdSchema,
   asItemId,
   asJobId,
   sanitizeConflictResolutions,
@@ -39,6 +40,7 @@ import { isDirUnwritable } from './fileMover.ts';
 export interface PersistedPreferences {
   readonly preferredLanguages?: readonly MetadataLanguageCode[];
   readonly audioPreferredLanguages?: readonly AudioLanguageCode[];
+  readonly subtitleProviderOrder?: readonly SubtitleProviderId[];
 }
 
 const ACTIVE_RUN_KINDS = ['scan', 'job', 'verifier_scan', 'verifier_fix'] as const;
@@ -141,12 +143,23 @@ export function formatAutoSubtitleCompositeKey(
   return `${storageScope}:${relativePath}`;
 }
 
+export interface PersistedSubtitleProviderState {
+  readonly provider: SubtitleProviderId;
+  readonly enabled: boolean;
+  readonly remainingDownloads: number | null;
+  readonly allowedDownloads: number | null;
+  readonly resetAt: string | null;
+  readonly lastError: string | null;
+  readonly updatedAt: number;
+}
+
 const MIGRATION_ETA_SAMPLES = '20261116195000_add_eta_samples_table';
 const MIGRATION_SERVER_LOGS = '20261117201500_add_server_logs_table';
 const MIGRATION_ITEM_TRACK_OVERRIDES = '20261210220000_add_item_track_overrides_table';
 const MIGRATION_AUTO_DOWNLOADED_SUBTITLES = '20261210230000_add_auto_downloaded_subtitles_table';
 const MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH =
   '20261212160000_refresh_probe_cache_for_pix_fmt_bit_depth';
+const MIGRATION_SUBTITLE_PROVIDER_STATE = '20261213010000_add_subtitle_provider_state_table';
 
 interface MigrationSpec {
   readonly id: string;
@@ -268,6 +281,20 @@ const MIGRATIONS: readonly MigrationSpec[] = [
           OR payload_json LIKE '%"codecName":"vp9"%'
         );
     `
+  },
+  {
+    id: MIGRATION_SUBTITLE_PROVIDER_STATE,
+    upSql: `
+      CREATE TABLE IF NOT EXISTS subtitle_provider_state (
+        provider TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        remaining_downloads INTEGER,
+        allowed_downloads INTEGER,
+        reset_at TEXT,
+        last_error TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+    `
   }
 ];
 
@@ -345,6 +372,8 @@ export class ScanCacheDb {
   readonly #upsertAutoSubtitleStmt: Statement;
   readonly #deleteAutoSubtitleByKeyStmt: Statement;
   readonly #deleteAutoSubtitlesByItemStmt: Statement;
+  readonly #getAllSubtitleProvidersStmt: Statement;
+  readonly #upsertSubtitleProviderStmt: Statement;
   #closed = false;
 
   public constructor(db: Database, dbPath = ':memory:') {
@@ -489,6 +518,22 @@ export class ScanCacheDb {
     this.#deleteActiveRunStmt = this.#db.prepare(
       "DELETE FROM system_config WHERE key = 'active_run'"
     );
+    this.#getAllSubtitleProvidersStmt = this.#db.prepare(`
+      SELECT provider, enabled, remaining_downloads, allowed_downloads, reset_at, last_error, updated_at
+      FROM subtitle_provider_state
+    `);
+    this.#upsertSubtitleProviderStmt = this.#db.prepare(`
+      INSERT INTO subtitle_provider_state (
+        provider, enabled, remaining_downloads, allowed_downloads, reset_at, last_error, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(provider) DO UPDATE SET
+        enabled = excluded.enabled,
+        remaining_downloads = excluded.remaining_downloads,
+        allowed_downloads = excluded.allowed_downloads,
+        reset_at = excluded.reset_at,
+        last_error = excluded.last_error,
+        updated_at = excluded.updated_at
+    `);
   }
 
   #configurePragmas(): void {
@@ -1326,6 +1371,55 @@ export class ScanCacheDb {
     this.#runWriteBatch(itemRelativePaths, (relPath) => {
       this.#deleteAutoSubtitlesByItemStmt.run(relPath);
     });
+  }
+
+  /** Loads all durable subtitle provider quota/enabled states from SQLite. */
+  public getAllSubtitleProviderStates(): PersistedSubtitleProviderState[] {
+    if (this.#closed) {
+      return [];
+    }
+    const rows = this.#getAllSubtitleProvidersStmt.all() as {
+      provider: string;
+      enabled: number;
+      remaining_downloads: number | null;
+      allowed_downloads: number | null;
+      reset_at: string | null;
+      last_error: string | null;
+      updated_at: number;
+    }[];
+    const results: PersistedSubtitleProviderState[] = [];
+    for (const row of rows) {
+      const parsed = v.safeParse(SubtitleProviderIdSchema, row.provider);
+      if (!parsed.success) {
+        continue;
+      }
+      results.push({
+        provider: parsed.output,
+        enabled: row.enabled !== 0,
+        remainingDownloads: row.remaining_downloads,
+        allowedDownloads: row.allowed_downloads,
+        resetAt: row.reset_at,
+        lastError: row.last_error,
+        updatedAt: row.updated_at
+      });
+    }
+    return results;
+  }
+
+  /** Persists durable subtitle provider quota/enabled state to SQLite. */
+  public upsertSubtitleProviderState(state: PersistedSubtitleProviderState): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#upsertSubtitleProviderStmt.run(
+      state.provider,
+      state.enabled ? 1 : 0,
+      state.remainingDownloads,
+      state.allowedDownloads,
+      state.resetAt,
+      state.lastError,
+      state.updatedAt
+    );
   }
 
   public close(): void {

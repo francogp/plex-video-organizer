@@ -1,15 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 
-import type { ScannedItem, SubtitleCandidate } from '../../domain/types.ts';
+import type {
+  ScannedItem,
+  SubtitleCandidate,
+  SubtitleProviderId,
+  SubtitleProviderQuotaInfo,
+  SubtitleProviderSearchSummary,
+  SubtitleProviderStatus
+} from '../../domain/types.ts';
 import { animateStaggerList } from '../composables/useGsapMotion.ts';
+import type { SubtitlePickerViewState } from '../composables/useOrganizerWorkflow.ts';
 import BaseModalShell from './BaseModalShell.vue';
-import type { SubtitlePickerViewState } from './QueueTable.vue';
+import SubtitleProviderDock, { type SubtitleProviderDockItem } from './SubtitleProviderDock.vue';
+import SubtitleProviderLogo from './SubtitleProviderLogo.vue';
 import UiIcon from './UiIcon.vue';
 
 const props = defineProps<{
   readonly picker: SubtitlePickerViewState | null;
   readonly item: ScannedItem | null;
+  readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
 }>();
 
 const emit = defineEmits<{
@@ -18,17 +28,72 @@ const emit = defineEmits<{
 }>();
 
 const filterQuery = ref('');
+const selectedProvider = ref<SubtitleProviderId | null>(null);
 const listRef = ref<HTMLElement | null>(null);
+
+const providerMetaMap = computed<ReadonlyMap<SubtitleProviderId, SubtitleProviderQuotaInfo>>(
+  () => new Map((props.subtitleProviders ?? []).map((p) => [p.provider, p]))
+);
+
+function getProviderStatus(provider: SubtitleProviderId): SubtitleProviderStatus {
+  return providerMetaMap.value.get(provider)?.status ?? 'ready';
+}
+
+function formatSummaryBadgeValue(summary: SubtitleProviderSearchSummary): string {
+  switch (summary.outcome) {
+    case 'unsupported':
+      return 'N/A';
+    case 'skipped':
+      return 'OFF';
+    case 'error':
+      return '!';
+    case 'ok':
+      return String(summary.count);
+  }
+}
+
+const providerSummaries = computed<readonly SubtitleProviderSearchSummary[]>(
+  () => props.picker?.providerSummaries ?? []
+);
+
+const matchedServerCount = computed<number>(
+  () => providerSummaries.value.filter((s) => s.count > 0).length
+);
+
+const summaryDockItems = computed<readonly SubtitleProviderDockItem[]>(() =>
+  providerSummaries.value.map((summary) => {
+    const meta = providerMetaMap.value.get(summary.provider);
+    const label = meta?.displayName ?? summary.provider;
+    const status = meta?.status ?? (summary.outcome === 'skipped' ? 'disabled' : 'ready');
+    const detail = summary.detail ?? `${String(summary.count)} results`;
+    return {
+      provider: summary.provider,
+      status,
+      cooldownKind: meta?.cooldownKind ?? null,
+      value: formatSummaryBadgeValue(summary),
+      title: `${label} — ${detail}`,
+      active: selectedProvider.value === summary.provider,
+      clickable: summary.count > 0
+    };
+  })
+);
+
+function toggleProviderFilter(provider: SubtitleProviderId): void {
+  selectedProvider.value = selectedProvider.value === provider ? null : provider;
+}
 
 const filteredCandidates = computed((): readonly SubtitleCandidate[] => {
   const sorted = (props.picker?.candidates ?? []).toSorted(
     (a, b) => Number(b.hashMatch) - Number(a.hashMatch) || b.score - a.score
   );
+  const byProvider = selectedProvider.value
+    ? sorted.filter((cand) => cand.provider === selectedProvider.value)
+    : sorted;
   const q = filterQuery.value.trim().toLowerCase();
   if (!q) {
-    return sorted;
+    return byProvider;
   }
-  return sorted.filter(
+  return byProvider.filter(
     (cand) =>
       cand.releaseName.toLowerCase().includes(q) ||
       cand.provider.toLowerCase().includes(q) ||
@@ -40,6 +105,7 @@ watch(
   () => props.picker?.itemId,
   () => {
     filterQuery.value = '';
+    selectedProvider.value = null;
   }
 );
 
@@ -73,6 +139,31 @@ watch(
       {{ props.picker.error }}
     </div>
     <template v-else-if="props.picker && props.item">
+      <div v-if="providerSummaries.length > 0" class="vo-subtitle-picker__summary-bar">
+        <div class="vo-subtitle-picker__summary-chips">
+          <button
+            id="subtitle-picker-filter-all"
+            type="button"
+            class="vo-subtitle-picker__all-btn vo-mono"
+            :data-active="selectedProvider === null"
+            :aria-pressed="selectedProvider === null"
+            @click="selectedProvider = null"
+          >
+            All ({{ props.picker.candidates.length }})
+          </button>
+          <SubtitleProviderDock
+            :items="summaryDockItems"
+            :interactive="true"
+            id-prefix="subtitle-picker-prov"
+            aria-label="Results per subtitle provider"
+            @select="toggleProviderFilter"
+          />
+        </div>
+        <span class="vo-mono vo-subtitle-picker__servers">
+          {{ matchedServerCount }}/{{ providerSummaries.length }} servers
+        </span>
+      </div>
+
       <div class="vo-subtitle-picker__toolbar">
         <label for="vo-subtitle-filter" class="vo-sr-only">Filter subtitle candidates</label>
         <input
@@ -87,7 +178,10 @@ watch(
         </span>
       </div>
 
-      <div ref="listRef" class="vo-subtitle-picker__list vo-operator-list">
+      <div v-if="filteredCandidates.length === 0" class="vo-subtitle-picker__empty vo-mono">
+        No Spanish subtitles found.
+      </div>
+      <div v-else ref="listRef" class="vo-subtitle-picker__list vo-operator-list">
         <div
           v-for="(cand, idx) in filteredCandidates"
           :key="cand.id"
@@ -113,7 +207,21 @@ watch(
               <span class="vo-badge" :class="cand.hashMatch ? 'vo-badge--ok' : 'vo-badge--neutral'">
                 {{ cand.hashMatch ? 'Hash match' : cand.variant }}
               </span>
-              <span>{{ cand.provider }}</span>
+              <span class="vo-subtitle-picker__provider">
+                <SubtitleProviderLogo
+                  :provider="cand.provider"
+                  :status="getProviderStatus(cand.provider)"
+                  size="sm"
+                  :show-dot="false"
+                />
+                <span>{{ cand.provider }}</span>
+              </span>
+              <span
+                v-if="getProviderStatus(cand.provider) === 'exhausted'"
+                class="vo-badge vo-badge--danger"
+              >
+                Quota 0
+              </span>
               <span v-if="cand.downloadCount !== undefined">{{ cand.downloadCount }} dl</span>
               <span class="vo-subtitle-picker__score">score {{ cand.score }}</span>
             </div>
@@ -131,6 +239,52 @@ watch(
 }
 
 .vo-subtitle-picker__error {
+  color: var(--vo-danger);
+  font-size: var(--vo-text-xs);
+}
+
+.vo-subtitle-picker__summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--vo-space-2);
+  padding-block-end: var(--vo-space-2);
+  border-block-end: 1px solid var(--vo-border);
+}
+
+.vo-subtitle-picker__summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--vo-space-1);
+}
+
+.vo-subtitle-picker__all-btn {
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background: var(--vo-surface);
+  color: var(--vo-text-muted);
+  font-size: var(--vo-text-xs);
+  padding-inline: var(--vo-space-2);
+  padding-block: 3px;
+  cursor: pointer;
+
+  &[data-active='true'] {
+    background: color-mix(in oklch, var(--vo-accent) 16%, var(--vo-surface));
+    color: var(--vo-text);
+    border-color: var(--vo-accent);
+  }
+}
+
+.vo-subtitle-picker__servers {
+  color: var(--vo-text-muted);
+  font-size: var(--vo-text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.vo-subtitle-picker__empty {
   color: var(--vo-danger);
   font-size: var(--vo-text-xs);
 }
@@ -206,6 +360,12 @@ watch(
 .vo-subtitle-picker__score {
   color: var(--vo-success);
   font-weight: var(--vo-weight-medium);
+}
+
+.vo-subtitle-picker__provider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
 }
 
 .vo-subtitle-picker__dl {

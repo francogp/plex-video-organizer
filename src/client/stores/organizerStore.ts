@@ -2,7 +2,7 @@ import gsap from 'gsap';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
-import { MAX_SERVER_LOG_ENTRIES } from '../../domain/constants.ts';
+import { APP_DEFAULT_TIMEZONE, MAX_SERVER_LOG_ENTRIES } from '../../domain/constants.ts';
 import type {
   ActiveJobProgress,
   AudioLanguageCode,
@@ -28,6 +28,10 @@ import type {
   ServerInitStatus,
   SseLogEvent,
   SubtitleCandidate,
+  SubtitleProviderId,
+  SubtitleProviderQuotaInfo,
+  SubtitleProviderSearchSummary,
+  SubtitleSearchResult,
   TrackSelection,
   VerifierEntryId,
   VerifierState
@@ -90,6 +94,10 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const items = ref<ScannedItem[]>([]);
   const activeJob = ref<ActiveJobProgress | null>(null);
   const isCancellingAudio = ref<boolean>(false);
+  const isCancellingSubtitles = ref<boolean>(false);
+  const appTimeZone = ref<string>(APP_DEFAULT_TIMEZONE);
+  const subtitleProviders = ref<readonly SubtitleProviderQuotaInfo[]>([]);
+  const refreshingSubtitleProviders = ref<boolean>(false);
   const bulkMutationLabel = ref<string | null>(null);
   const logs = ref<SseLogEvent[]>([]);
   const preflightConflicts = ref<ConflictComparison[]>([]);
@@ -181,6 +189,15 @@ export const useOrganizerStore = defineStore('organizer', () => {
     activeJob.value = state.activeJob;
     if (state.phase !== 'SCANNING' || !state.activeJob?.audioAnalysisActive) {
       isCancellingAudio.value = false;
+    }
+    if (state.phase !== 'SCANNING' || !state.activeJob?.subtitlesDownloadActive) {
+      isCancellingSubtitles.value = false;
+    }
+    if (state.appTimeZone) {
+      appTimeZone.value = state.appTimeZone;
+    }
+    if (Array.isArray(state.subtitleProviders)) {
+      subtitleProviders.value = state.subtitleProviders;
     }
     if (state.phase === 'SCANNING') {
       preflightConflicts.value = [];
@@ -472,10 +489,15 @@ export const useOrganizerStore = defineStore('organizer', () => {
             etaState: prog.etaState,
             drainRequested: prog.drainRequested ?? activeJob.value.drainRequested,
             audioAnalysisActive: prog.audioAnalysisActive ?? activeJob.value.audioAnalysisActive,
+            subtitlesDownloadActive:
+              prog.subtitlesDownloadActive ?? activeJob.value.subtitlesDownloadActive,
             secondaryProgress: prog.secondaryProgress
           };
           if (!prog.audioAnalysisActive) {
             isCancellingAudio.value = false;
+          }
+          if (!prog.subtitlesDownloadActive) {
+            isCancellingSubtitles.value = false;
           }
         }
       },
@@ -485,6 +507,10 @@ export const useOrganizerStore = defineStore('organizer', () => {
         if (log.level === 'error') {
           triggerErrorToast(log.message);
         }
+      },
+      onSubtitleProviders: (payload): void => {
+        lastSseActivityAt = performance.now();
+        subtitleProviders.value = payload.providers;
       }
     });
   }
@@ -578,6 +604,70 @@ export const useOrganizerStore = defineStore('organizer', () => {
     } finally {
       isCancellingAudio.value = false;
     }
+  }
+
+  async function cancelSubtitlesDownload(): Promise<void> {
+    if (isCancellingSubtitles.value) {
+      return;
+    }
+    isCancellingSubtitles.value = true;
+    try {
+      const res = await requestJson<{ readonly revision: number }>('/api/scan/cancel-subtitles', {
+        method: 'POST'
+      });
+      revision.value = res.revision;
+      if (activeJob.value) {
+        activeJob.value = {
+          ...activeJob.value,
+          subtitlesDownloadActive: false
+        };
+      }
+    } finally {
+      isCancellingSubtitles.value = false;
+    }
+  }
+
+  async function refreshSubtitleProviders(): Promise<void> {
+    if (refreshingSubtitleProviders.value) {
+      return;
+    }
+    refreshingSubtitleProviders.value = true;
+    try {
+      const res = await requestJson<{ readonly providers: readonly SubtitleProviderQuotaInfo[] }>(
+        '/api/subtitles/providers/refresh',
+        { method: 'POST' }
+      );
+      subtitleProviders.value = res.providers;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      refreshingSubtitleProviders.value = false;
+    }
+  }
+
+  async function setSubtitleProviderEnabled(
+    provider: SubtitleProviderId,
+    enabled: boolean
+  ): Promise<void> {
+    const res = await requestJson<{ readonly providers: readonly SubtitleProviderQuotaInfo[] }>(
+      `/api/subtitles/providers/${encodeURIComponent(provider)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled })
+      }
+    );
+    subtitleProviders.value = res.providers;
+  }
+
+  async function setSubtitleProviderOrder(order: readonly SubtitleProviderId[]): Promise<void> {
+    const res = await requestJson<{ readonly providers: readonly SubtitleProviderQuotaInfo[] }>(
+      '/api/subtitles/providers/order',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ order })
+      }
+    );
+    subtitleProviders.value = res.providers;
   }
 
   async function scanVerifier(recalculateTags = false): Promise<void> {
@@ -721,12 +811,18 @@ export const useOrganizerStore = defineStore('organizer', () => {
     return res.candidates;
   }
 
-  async function searchItemSubtitles(itemId: ItemId): Promise<readonly SubtitleCandidate[]> {
-    const res = await requestJson<{ readonly candidates: readonly SubtitleCandidate[] }>(
-      `/api/queue/items/${encodeURIComponent(itemId)}/subtitles/search`,
-      { method: 'POST', body: JSON.stringify({}) }
-    );
-    return res.candidates;
+  async function searchItemSubtitles(itemId: ItemId): Promise<SubtitleSearchResult> {
+    const res = await requestJson<{
+      readonly candidates: readonly SubtitleCandidate[];
+      readonly providerSummaries?: readonly SubtitleProviderSearchSummary[];
+    }>(`/api/queue/items/${encodeURIComponent(itemId)}/subtitles/search`, {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+    return {
+      candidates: res.candidates,
+      providerSummaries: res.providerSummaries ?? []
+    };
   }
 
   async function downloadItemSubtitle(
@@ -816,6 +912,10 @@ export const useOrganizerStore = defineStore('organizer', () => {
     items,
     activeJob,
     isCancellingAudio,
+    isCancellingSubtitles,
+    appTimeZone,
+    subtitleProviders,
+    refreshingSubtitleProviders,
     bulkMutationLabel,
     logs,
     preflightConflicts,
@@ -839,6 +939,10 @@ export const useOrganizerStore = defineStore('organizer', () => {
     startScan,
     skipScanTask,
     cancelAudioAnalysis,
+    cancelSubtitlesDownload,
+    refreshSubtitleProviders,
+    setSubtitleProviderEnabled,
+    setSubtitleProviderOrder,
     scanVerifier,
     fixVerifier,
     patchItem,

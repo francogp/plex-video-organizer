@@ -9,6 +9,7 @@ import {
   type ComponentPublicInstance
 } from 'vue';
 
+import { APP_DEFAULT_TIMEZONE } from '../../domain/constants.ts';
 import type { SseLogEvent } from '../../domain/types.ts';
 import {
   animatePanelEnter,
@@ -16,12 +17,18 @@ import {
   animateStaggerList,
   smoothScrollToBottom
 } from '../composables/useGsapMotion.ts';
-import { formatBuenosAiresTimestamp } from '../utils/formatters.ts';
+import { formatLocalTimestamp } from '../utils/formatters.ts';
 import { getLogsAutoScrollPreference, saveLogsAutoScrollPreference } from '../utils/storage.ts';
 
-const props = defineProps<{
-  readonly logs: readonly SseLogEvent[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    readonly logs: readonly SseLogEvent[];
+    readonly appTimeZone?: string;
+  }>(),
+  {
+    appTimeZone: APP_DEFAULT_TIMEZONE
+  }
+);
 
 const emit = defineEmits<{
   clear: [];
@@ -195,7 +202,7 @@ watch(autoScroll, (enabled: boolean): void => {
           :data-level="entry.level"
         >
           <time class="vo-logs__time" :datetime="entry.timestamp">
-            {{ formatBuenosAiresTimestamp(entry.timestamp) }}
+            {{ formatLocalTimestamp(entry.timestamp, props.appTimeZone) }}
           </time>
           <span class="vo-logs__level">[{{ entry.level.toUpperCase() }}]</span>
           <span class="vo-logs__msg">{{ entry.message }}</span>

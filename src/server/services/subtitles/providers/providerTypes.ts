@@ -1,11 +1,52 @@
 import type { MediaKind, SubtitleCandidate, SubtitleProviderId } from '../../../../domain/types.ts';
 import {
   ApiRateLimitError,
-  extractRetryAfterDetail,
   formatExternalApiName,
   HTTP_NOT_ACCEPTABLE,
-  HTTP_TOO_MANY_REQUESTS
+  HTTP_SERVICE_UNAVAILABLE,
+  HTTP_TOO_MANY_REQUESTS,
+  parseRetryAfterInfo
 } from '../../apiRateLimitGuard.ts';
+
+function throwRateLimitFromResponse(response: Response, provider: SubtitleProviderId): never {
+  const retryInfo = parseRetryAfterInfo(response);
+  const resetSuffix = retryInfo.detail ? ` (reset/retry-after: ${retryInfo.detail})` : '';
+  const rawRemaining = response.headers.get('x-ratelimit-remaining');
+  const remainingDownloads =
+    rawRemaining !== null && Number.isFinite(Number(rawRemaining))
+      ? Math.max(0, Math.trunc(Number(rawRemaining)))
+      : undefined;
+  throw new ApiRateLimitError(
+    provider,
+    `${formatExternalApiName(provider)} rate/quota limit reached (HTTP ${String(response.status)})${resetSuffix}.`,
+    {
+      httpStatus: response.status,
+      resetTime: retryInfo.detail,
+      retryAfterSeconds: retryInfo.retryAfterSeconds,
+      resetAtIso: retryInfo.resetAtIso,
+      isQuotaExhausted: response.status === HTTP_NOT_ACCEPTABLE,
+      remainingDownloads
+    }
+  );
+}
+
+/** Throws `ApiRateLimitError` on 406/429/503 or a descriptive `Error` for other non-2xx quota responses. */
+export function throwQuotaResponseError(
+  response: Response,
+  provider: SubtitleProviderId,
+  endpointLabel: string
+): never {
+  if (
+    response.status === HTTP_NOT_ACCEPTABLE ||
+    response.status === HTTP_TOO_MANY_REQUESTS ||
+    response.status === HTTP_SERVICE_UNAVAILABLE
+  ) {
+    throwRateLimitFromResponse(response, provider);
+  }
+  throw new Error(
+    `${formatExternalApiName(provider)} ${endpointLabel} failed (HTTP ${String(response.status)})`
+  );
+}
 
 export interface SubtitleSearchQuery {
   readonly mediaKind: MediaKind;
@@ -51,14 +92,12 @@ export async function fetchSubtitleOk(
     headers: init.headers ?? createSubtitleHeaders(),
     signal: init.signal ?? AbortSignal.timeout(SUBTITLE_REQUEST_TIMEOUT_MS)
   });
-  if (response.status === HTTP_TOO_MANY_REQUESTS || response.status === HTTP_NOT_ACCEPTABLE) {
-    const resetTime = extractRetryAfterDetail(response);
-    const resetSuffix = resetTime ? ` (reset/retry-after: ${resetTime})` : '';
-    throw new ApiRateLimitError(
-      provider,
-      `${formatExternalApiName(provider)} rate/quota limit reached (HTTP ${String(response.status)})${resetSuffix}.`,
-      { httpStatus: response.status, resetTime }
-    );
+  if (
+    response.status === HTTP_TOO_MANY_REQUESTS ||
+    response.status === HTTP_NOT_ACCEPTABLE ||
+    response.status === HTTP_SERVICE_UNAVAILABLE
+  ) {
+    throwRateLimitFromResponse(response, provider);
   }
   return response.ok ? response : null;
 }

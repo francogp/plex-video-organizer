@@ -1,6 +1,8 @@
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 
+import * as v from 'valibot';
+
 import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
@@ -8,6 +10,7 @@ import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
 import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
 import { buildMergedTrackSelection } from '../../domain/trackSelection.ts';
 import {
+  SubtitleProviderIdSchema,
   asJobId,
   asTvdbId,
   type ActiveParallelTask,
@@ -29,12 +32,14 @@ import {
   type SecondaryJobProgress,
   type SseProgressEvent,
   type SubtitleCandidate,
+  type SubtitleProviderId,
   type TvdbId
 } from '../../domain/types.ts';
 import { buildMountPathsMap, type AppConfig } from '../config.ts';
 import {
   ApiRateLimitError,
   createApiRateLimitGuard,
+  formatExternalApiName,
   type ApiRateLimitGuard
 } from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
@@ -60,6 +65,7 @@ import {
   type ItemTrackOverride
 } from './scanCacheDb.ts';
 import { cleanTitleFromName, enrichItemsWithAudioAnalysis, scanInputDirectory } from './scanner.ts';
+import { SubtitleProviderRegistry } from './subtitles/subtitleProviderRegistry.ts';
 import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
@@ -642,6 +648,8 @@ export interface ExecuteScanWorkflowOptions {
   readonly autoDownloadSubtitles: boolean;
   readonly isCancelled: () => boolean;
   readonly isAudioCancelled?: () => boolean;
+  readonly isSubtitlesCancelled?: () => boolean;
+  readonly providerRegistry?: SubtitleProviderRegistry;
   readonly isItemSkipped: (itemId: ItemId) => boolean;
   readonly createChildTracker: () => (child: ChildProcess | null) => void;
   readonly createScanChildTracker: (itemId: ItemId) => (child: ChildProcess | null) => void;
@@ -989,6 +997,10 @@ function createParallelScanProgressEmitter(
       etaSeconds,
       etaState,
       audioAnalysisActive: audioRunning,
+      subtitlesDownloadActive:
+        networkRunning &&
+        networkState.stageKind === 'subtitles' &&
+        !options.isSubtitlesCancelled?.(),
       secondaryProgress
     });
   };
@@ -1085,6 +1097,55 @@ function mergeAudioAndMetadataItems(
   });
 }
 
+async function downloadFirstAvailableCandidate(
+  item: ScannedItem,
+  candidates: readonly SubtitleCandidate[],
+  registry: SubtitleProviderRegistry,
+  options: ExecuteScanWorkflowOptions,
+  notifiedProviders: Set<SubtitleProviderId>,
+  onAllExhausted: (provider: SubtitleProviderId, message: string) => void
+): Promise<{
+  readonly downloaded: ExternalSubtitleFile;
+  readonly candidate: SubtitleCandidate;
+} | null> {
+  const orderRank = new Map(registry.getProviderOrder().map((id, idx) => [id, idx]));
+  const orderedCandidates = candidates.toSorted((a, b) => {
+    const rankDiff =
+      (orderRank.get(a.provider) ?? orderRank.size) - (orderRank.get(b.provider) ?? orderRank.size);
+    return rankDiff !== 0 ? rankDiff : b.score - a.score;
+  });
+  for (const candidate of orderedCandidates) {
+    if (options.isCancelled() || options.isSubtitlesCancelled?.()) {
+      return null;
+    }
+    if (!registry.isProviderAvailable(candidate.provider)) {
+      continue;
+    }
+    try {
+      const downloaded = await options.downloadSubtitle(item, candidate, options.config, {
+        providerRegistry: registry
+      });
+      return { downloaded, candidate };
+    } catch (err) {
+      if (!(err instanceof Error && err instanceof ApiRateLimitError)) {
+        throw err;
+      }
+      if (!registry.hasAnyAvailableProvider()) {
+        onAllExhausted(candidate.provider, err.message);
+        return null;
+      }
+      if (!notifiedProviders.has(candidate.provider)) {
+        notifiedProviders.add(candidate.provider);
+        options.onLog(
+          'warn',
+          `[API Limit: ${formatExternalApiName(candidate.provider)}] ${err.message} Continuing with remaining subtitle providers.`
+        );
+      }
+    }
+  }
+  return null;
+}
+
 async function autoDownloadMissingSpanishSubtitles(
   items: readonly ScannedItem[],
   options: ExecuteScanWorkflowOptions,
@@ -1102,10 +1163,31 @@ async function autoDownloadMissingSpanishSubtitles(
     return items;
   }
 
-  const subtitleGuard = createApiRateLimitGuard(options.onLog, 'automatic subtitle download');
+  const registry =
+    options.providerRegistry ??
+    new SubtitleProviderRegistry({ config: options.config, onLog: options.onLog });
+  const notifiedProviders = new Set<SubtitleProviderId>();
+  let allExhaustedNotified = false;
+  const notifyAllExhausted = (provider: SubtitleProviderId, message: string): void => {
+    if (allExhaustedNotified) {
+      return;
+    }
+    allExhaustedNotified = true;
+    options.onLog(
+      'error',
+      `[API Limit: ${formatExternalApiName(provider)}] ${message} All subtitle providers are exhausted or disabled; stopping remaining automatic subtitle download requests for this scan.`
+    );
+  };
+
   const result = [...items];
   const total = missingIndices.length;
   emitter.updateSubtitles(0, total, 0, []);
+
+  const isLoopStopped = (): boolean =>
+    options.isCancelled() ||
+    Boolean(options.isSubtitlesCancelled?.()) ||
+    allExhaustedNotified ||
+    !registry.hasAnyAvailableProvider();
 
   try {
     await runTrackedSlotPool({
@@ -1115,41 +1197,69 @@ async function autoDownloadMissingSpanishSubtitles(
         const item = result[idx]!;
         return { fileName: item.fileName, itemId: item.id };
       },
-      isCancelled: (): boolean => options.isCancelled() || subtitleGuard.isAborted(),
+      isCancelled: isLoopStopped,
       runItem: async (idx): Promise<void> => {
-        if (subtitleGuard.isAborted()) {
+        if (isLoopStopped()) {
           return;
+        }
+        if (registry.hasOnlyCoolingDownProviders()) {
+          await registry.waitForSoonestCooldown(
+            () => options.isCancelled() || Boolean(options.isSubtitlesCancelled?.())
+          );
         }
         const item = result[idx]!;
         try {
           const candidates = await options.searchSubtitles(
             item,
             options.config,
-            undefined,
+            { providerRegistry: registry },
             options.onLog
           );
-          const best = candidates[0];
-          if (!best) {
+          if (candidates.length === 0) {
             result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
             return;
           }
-          if (subtitleGuard.isAborted()) {
+          if (isLoopStopped()) {
             return;
           }
-          const downloaded = await options.downloadSubtitle(item, best, options.config);
+          const resolved = await downloadFirstAvailableCandidate(
+            item,
+            candidates,
+            registry,
+            options,
+            notifiedProviders,
+            notifyAllExhausted
+          );
+          if (!resolved) {
+            if (isLoopStopped()) {
+              return;
+            }
+            result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
+            return;
+          }
           options.onRecordAutoDownloadedSubtitle?.({
-            ...buildAutoSubtitleKey(options.config, downloaded),
+            ...buildAutoSubtitleKey(options.config, resolved.downloaded),
             itemRelativePath: normalizePosixRelativePath(item.relativePath),
-            provider: best.provider
+            provider: resolved.candidate.provider
           });
-          result[idx] = attachDownloadedSubtitle(item, downloaded, best, 'auto');
+          result[idx] = attachDownloadedSubtitle(
+            item,
+            resolved.downloaded,
+            resolved.candidate,
+            'auto'
+          );
           options.onLog(
             'info',
-            `Auto-downloaded spa subtitle for ${item.fileName} (${best.provider}, ${best.variant})`
+            `Auto-downloaded spa subtitle for ${item.fileName} (${resolved.candidate.provider}, ${resolved.candidate.variant})`
           );
         } catch (err) {
           if (err instanceof Error && err instanceof ApiRateLimitError) {
-            subtitleGuard.trip(err.provider, err.message);
+            if (!registry.hasAnyAvailableProvider()) {
+              const parsedProvider = v.safeParse(SubtitleProviderIdSchema, err.provider);
+              if (parsedProvider.success) {
+                notifyAllExhausted(parsedProvider.output, err.message);
+              }
+            }
             result[idx] = { ...item, subtitleStatus: { status: 'failed', message: err.message } };
             return;
           }
@@ -1320,7 +1430,7 @@ async function runMetadataAndSubtitlesBranch(
     return enriched;
   }
   const unifiedEnriched = unifyTvSeriesMetadataByTvdbId(enriched);
-  if (options.isCancelled() || !options.autoDownloadSubtitles) {
+  if (options.isCancelled() || options.isSubtitlesCancelled?.() || !options.autoDownloadSubtitles) {
     return unifiedEnriched;
   }
   return autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter);

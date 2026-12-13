@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import QueueTable from '../../src/client/components/QueueTable.vue';
 import {
-  formatBuenosAiresTimestamp,
+  formatLocalTimestamp,
   formatEta,
   formatPlexOutputSegments,
   formatSizeDeltaMb,
@@ -170,7 +170,7 @@ describe('QueueTable', () => {
     expect(titleHeader.attributes('aria-sort')).toBe('descending');
     expect(wrapper.findAll('tbody .vo-file-title')[0]!.text()).toBe('Andor');
 
-    const baTime = formatBuenosAiresTimestamp('2026-11-13T00:34:15.000Z');
+    const baTime = formatLocalTimestamp('2026-11-13T00:34:15.000Z');
     expect(baTime).toContain('21:34:15');
     expect(formatEta(undefined)).toBe('');
     expect(formatEta(45)).toMatch(/^ETA 45s \(\d{2}:\d{2}\)$/);
@@ -528,10 +528,10 @@ describe('QueueTable', () => {
       'loudnorm'
     ]);
 
-    const { formatBuenosAiresTimestamp, formatSizeDeltaMb, formatSizeMb } =
+    const { formatLocalTimestamp, formatSizeDeltaMb, formatSizeMb } =
       await import('../../src/client/utils/formatters.ts');
-    expect(formatBuenosAiresTimestamp('invalid-date')).toBe('invalid-date');
-    expect(formatBuenosAiresTimestamp('')).toBe('');
+    expect(formatLocalTimestamp('invalid-date')).toBe('invalid-date');
+    expect(formatLocalTimestamp('')).toBe('');
     expect(formatSizeMb(1_234_567_890)).toBe('1.177,4 MB');
     expect(formatSizeDeltaMb(2_097_152, 1_048_576)).toBe('+1,0 MB');
     expect(formatSizeDeltaMb(1_048_576, 2_097_152)).toBe('-1,0 MB');

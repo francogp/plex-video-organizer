@@ -1,3 +1,4 @@
+import { APP_DEFAULT_TIMEZONE, formatCountdownDuration } from '../../domain/constants.ts';
 import type { LogLevel, MetadataProviderId, SubtitleProviderId } from '../../domain/types.ts';
 
 export type ExternalApiProviderId = MetadataProviderId | SubtitleProviderId;
@@ -22,11 +23,10 @@ export function formatExternalApiName(provider: ExternalApiProviderId): string {
 
 export const HTTP_NOT_ACCEPTABLE = 406;
 export const HTTP_TOO_MANY_REQUESTS = 429;
+export const HTTP_SERVICE_UNAVAILABLE = 503;
 
 const EPOCH_SECONDS_THRESHOLD = 1_000_000_000;
 const MS_PER_SECOND = 1000;
-const SECONDS_PER_MINUTE = 60;
-const SECONDS_PER_HOUR = 3600;
 const RFC_MONTH_ABBREVS = [
   'jan',
   'feb',
@@ -48,6 +48,11 @@ const IMF_FIXDATE_REGEX =
 export interface ApiRateLimitErrorOptions {
   readonly httpStatus?: number;
   readonly resetTime?: string;
+  readonly retryAfterSeconds?: number;
+  readonly resetAtIso?: string;
+  readonly isQuotaExhausted?: boolean;
+  readonly remainingDownloads?: number;
+  readonly allowedDownloads?: number;
 }
 
 /** Shared typed error thrown when any external subtitle or metadata API reports quota/rate-limit exhaustion. */
@@ -55,6 +60,11 @@ export class ApiRateLimitError extends Error {
   public readonly provider: ExternalApiProviderId;
   public readonly httpStatus?: number;
   public readonly resetTime?: string;
+  public readonly retryAfterSeconds?: number;
+  public readonly resetAtIso?: string;
+  public readonly isQuotaExhausted?: boolean;
+  public readonly remainingDownloads?: number;
+  public readonly allowedDownloads?: number;
 
   public constructor(
     provider: ExternalApiProviderId,
@@ -66,11 +76,30 @@ export class ApiRateLimitError extends Error {
     this.provider = provider;
     this.httpStatus = options.httpStatus;
     this.resetTime = options.resetTime;
+    this.retryAfterSeconds = options.retryAfterSeconds;
+    this.resetAtIso = options.resetAtIso;
+    this.isQuotaExhausted = options.isQuotaExhausted;
+    this.remainingDownloads = options.remainingDownloads;
+    this.allowedDownloads = options.allowedDownloads;
   }
 }
 
+/** Resolves the configured local timezone, falling back to `APP_DEFAULT_TIMEZONE` when unset or UTC. */
+export function resolveAppTimeZone(): string {
+  const raw = process.env['TZ']?.trim();
+  if (raw && raw !== 'UTC' && raw !== 'Etc/UTC') {
+    try {
+      Temporal.Now.zonedDateTimeISO(raw);
+      return raw;
+    } catch {
+      // Invalid TZ env value: fall back to APP_DEFAULT_TIMEZONE
+    }
+  }
+  return APP_DEFAULT_TIMEZONE;
+}
+
 function formatLocalResetTimestamp(instant: Temporal.Instant): string {
-  const local = instant.toZonedDateTimeISO(Temporal.Now.timeZoneId());
+  const local = instant.toZonedDateTimeISO(resolveAppTimeZone());
   return `${local.toPlainDate().toString()} ${local.toPlainTime().toString({ smallestUnit: 'second' })}`;
 }
 
@@ -116,62 +145,63 @@ function parseInstantFromResetString(raw: string): Temporal.Instant | undefined 
   }
 }
 
-function formatInstantWithRemaining(resetInstant: Temporal.Instant): string {
-  const remainingSeconds = Math.max(
+export interface ParsedResetInfo {
+  readonly detail?: string;
+  readonly retryAfterSeconds?: number;
+  readonly resetAtIso?: string;
+}
+
+function computeDeltaSeconds(resetInstant: Temporal.Instant): number {
+  return Math.max(
     0,
     Math.ceil(
       (resetInstant.epochMilliseconds - Temporal.Now.instant().epochMilliseconds) / MS_PER_SECOND
     )
   );
+}
+
+function formatInstantWithRemaining(resetInstant: Temporal.Instant): string {
+  const remainingSeconds = computeDeltaSeconds(resetInstant);
   const localReset = formatLocalResetTimestamp(resetInstant);
   return remainingSeconds > 0
     ? `${formatRelativeDuration(remainingSeconds)} (reset at ${localReset})`
     : `reset at ${localReset}`;
 }
 
-/** Formats external API reset fields (relative text and/or UTC timestamp) with a concrete local reset timestamp. */
-export function formatExternalResetDetail(
-  resetTime?: string,
-  resetTimeUtc?: string
-): string | undefined {
+/** Parses external API reset fields into human-readable detail, delta seconds, and ISO UTC instant. */
+export function parseExternalResetInfo(resetTime?: string, resetTimeUtc?: string): ParsedResetInfo {
   const trimmedRelative = resetTime?.trim();
   const trimmedUtc = resetTimeUtc?.trim();
   const parsedUtc = trimmedUtc ? parseInstantFromResetString(trimmedUtc) : undefined;
   if (parsedUtc) {
     const localReset = formatLocalResetTimestamp(parsedUtc);
-    return trimmedRelative
-      ? `${trimmedRelative} (reset at ${localReset})`
-      : formatInstantWithRemaining(parsedUtc);
+    return {
+      detail: trimmedRelative
+        ? `${trimmedRelative} (reset at ${localReset})`
+        : formatInstantWithRemaining(parsedUtc),
+      retryAfterSeconds: computeDeltaSeconds(parsedUtc),
+      resetAtIso: parsedUtc.toString()
+    };
   }
-  return trimmedRelative || trimmedUtc || undefined;
+  const fallback = trimmedRelative || trimmedUtc || undefined;
+  return fallback ? { detail: fallback } : {};
 }
 
 function formatRelativeDuration(totalSeconds: number): string {
-  const clamped = Math.max(0, Math.ceil(totalSeconds));
-  const hours = Math.floor(clamped / SECONDS_PER_HOUR);
-  const minutes = Math.floor((clamped % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE);
-  const seconds = clamped % SECONDS_PER_MINUTE;
-  const parts: string[] = [];
-  if (hours > 0) {
-    parts.push(`${String(hours)}h`);
-  }
-  if (minutes > 0) {
-    parts.push(`${String(minutes)}m`);
-  }
-  if (seconds > 0 || parts.length === 0) {
-    parts.push(`${String(seconds)}s`);
-  }
-  return parts.join(' ');
+  return formatCountdownDuration(totalSeconds, {
+    padMinutesSeconds: false,
+    omitZeroSegments: true
+  });
 }
 
-/** Extracts a human-readable retry/cooldown timestamp or delay from standard rate-limit HTTP headers. */
-export function extractRetryAfterDetail(response: Response): string | undefined {
+/** Parses `retry-after` / `x-ratelimit-reset` headers into detail, delta seconds, and ISO UTC instant. */
+export function parseRetryAfterInfo(response: Response): ParsedResetInfo {
   const raw =
     response.headers.get('retry-after')?.trim() ||
     response.headers.get('x-ratelimit-reset')?.trim() ||
     response.headers.get('ratelimit-reset')?.trim();
   if (!raw) {
-    return undefined;
+    return {};
   }
   const numeric = Number(raw);
   if (Number.isFinite(numeric) && numeric > 0) {
@@ -179,14 +209,34 @@ export function extractRetryAfterDetail(response: Response): string | undefined 
       const resetInstant = Temporal.Instant.fromEpochMilliseconds(
         Math.round(numeric * MS_PER_SECOND)
       );
-      return formatInstantWithRemaining(resetInstant);
+      return {
+        detail: formatInstantWithRemaining(resetInstant),
+        retryAfterSeconds: computeDeltaSeconds(resetInstant),
+        resetAtIso: resetInstant.toString()
+      };
     }
     const waitSeconds = Math.ceil(numeric);
     const resetInstant = Temporal.Now.instant().add({ seconds: waitSeconds });
-    return `${formatRelativeDuration(waitSeconds)} (reset at ${formatLocalResetTimestamp(resetInstant)})`;
+    return {
+      detail: `${formatRelativeDuration(waitSeconds)} (reset at ${formatLocalResetTimestamp(resetInstant)})`,
+      retryAfterSeconds: waitSeconds,
+      resetAtIso: resetInstant.toString()
+    };
   }
   const parsed = parseInstantFromResetString(raw);
-  return parsed ? formatInstantWithRemaining(parsed) : raw;
+  if (parsed) {
+    return {
+      detail: formatInstantWithRemaining(parsed),
+      retryAfterSeconds: computeDeltaSeconds(parsed),
+      resetAtIso: parsed.toString()
+    };
+  }
+  return { detail: raw };
+}
+
+/** Extracts a human-readable retry/cooldown timestamp or delay from standard rate-limit HTTP headers. */
+export function extractRetryAfterDetail(response: Response): string | undefined {
+  return parseRetryAfterInfo(response).detail;
 }
 
 export interface ApiRateLimitGuard {

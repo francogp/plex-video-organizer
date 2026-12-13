@@ -14,6 +14,9 @@ import type {
   OutputCategory,
   ScannedItem,
   SubtitleCandidate,
+  SubtitleProviderQuotaInfo,
+  SubtitleProviderSearchSummary,
+  SubtitleSearchResult,
   TrackSelection,
   VerifierEntry,
   VerifierEntryId,
@@ -27,6 +30,7 @@ export interface WorkflowStorePort {
   readonly savedConflictResolutions: Partial<Record<ItemId, ConflictDecision>>;
   readonly hasUnresolvedConflicts: boolean;
   readonly verifierState: VerifierState;
+  readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
   patchItem(itemId: ItemId, patch: ItemPatch): Promise<void>;
   patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch, label?: string): Promise<void>;
   applyTracksToItems(itemIds: readonly ItemId[], selection: TrackSelection): Promise<void>;
@@ -36,7 +40,7 @@ export interface WorkflowStorePort {
     readonly query: string;
     readonly year?: number;
   }): Promise<readonly MetadataCandidate[]>;
-  searchItemSubtitles(itemId: ItemId): Promise<readonly SubtitleCandidate[]>;
+  searchItemSubtitles(itemId: ItemId): Promise<SubtitleSearchResult>;
   downloadItemSubtitle(itemId: ItemId, candidate: SubtitleCandidate): Promise<void>;
   runPreflight(): Promise<boolean>;
   refreshPreflightSafely(): Promise<void>;
@@ -57,6 +61,7 @@ export interface SubtitlePickerViewState {
   readonly downloadingId: string | null;
   readonly error: string | null;
   readonly candidates: readonly SubtitleCandidate[];
+  readonly providerSummaries?: readonly SubtitleProviderSearchSummary[];
 }
 
 export interface OrganizerWorkflow {
@@ -206,10 +211,11 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
       loading: true,
       downloadingId: null,
       error: null,
-      candidates: []
+      candidates: [],
+      providerSummaries: []
     };
     try {
-      const candidates = await store.searchItemSubtitles(item.id);
+      const result = await store.searchItemSubtitles(item.id);
       if (subtitlePicker.value?.itemId !== item.id) {
         return;
       }
@@ -217,8 +223,9 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
         itemId: item.id,
         loading: false,
         downloadingId: null,
-        error: candidates.length === 0 ? 'No Spanish subtitles found.' : null,
-        candidates
+        error: null,
+        candidates: result.candidates,
+        providerSummaries: result.providerSummaries
       };
     } catch (err) {
       if (subtitlePicker.value?.itemId !== item.id) {

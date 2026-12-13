@@ -1,7 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { asIso639_2Code } from '../../../../domain/types.ts';
 import {
-  extractRetryAfterDetail,
-  formatExternalResetDetail,
+  parseExternalResetInfo,
+  parseRetryAfterInfo,
   HTTP_NOT_ACCEPTABLE,
   HTTP_TOO_MANY_REQUESTS
 } from '../../apiRateLimitGuard.ts';
@@ -11,6 +13,7 @@ import {
   applyMediaTypeAndEpisodeParams,
   createSubtitleHeaders,
   fetchSubtitleOk,
+  throwQuotaResponseError,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
@@ -20,6 +23,7 @@ const OS_API_BASE_URL = 'https://api.opensubtitles.com/api/v1';
 const OS_USER_AGENT = 'plex-video-organizer v1.0';
 const HTTP_UNAUTHORIZED = 401;
 const MAX_ERROR_SNIPPET_LENGTH = 200;
+const LOGIN_MIN_INTERVAL_MS = 1100;
 
 interface CachedAuthSession {
   readonly token: string;
@@ -27,6 +31,15 @@ interface CachedAuthSession {
 }
 
 const authSessionCache = new Map<string, CachedAuthSession>();
+const inFlightLoginByKey = new Map<string, Promise<CachedAuthSession | null>>();
+let lastLoginRequestAtMs = 0;
+
+export interface OpenSubtitlesUserQuota {
+  readonly allowedDownloads: number;
+  readonly downloadsCount: number;
+  readonly remainingDownloads: number;
+  readonly resetTimeUtc?: string;
+}
 
 export interface OpenSubtitlesCredentials {
   readonly username?: string;
@@ -64,18 +77,36 @@ interface OpenSubtitlesDownloadResponse {
   readonly link?: string;
   readonly message?: string;
   readonly remaining?: number;
+  readonly requests?: number;
   readonly reset_time?: string;
   readonly reset_time_utc?: string;
 }
 
+interface OpenSubtitlesUserInfoResponse {
+  readonly data?: {
+    readonly allowed_downloads?: number;
+    readonly downloads_count?: number;
+    readonly remaining_downloads?: number;
+    readonly reset_time_utc?: string;
+  };
+}
+
 export type OpenSubtitlesDownloadUrlResult =
-  | { readonly kind: 'resolved'; readonly url: string }
+  | {
+      readonly kind: 'resolved';
+      readonly url: string;
+      readonly remainingDownloads?: number;
+      readonly resetAtIso?: string;
+    }
   | {
       readonly kind: 'error';
       readonly reason: string;
       readonly httpStatus?: number;
       readonly quotaExhausted?: boolean;
       readonly resetTime?: string;
+      readonly retryAfterSeconds?: number;
+      readonly resetAtIso?: string;
+      readonly remainingDownloads?: number;
     };
 
 function normalizeMatchText(value: string): string {
@@ -220,6 +251,57 @@ function createOpenSubtitlesHeaders(apiKey: string, includeContentType = false):
   return headers;
 }
 
+async function performSingleFlightLogin(
+  cacheKey: string,
+  apiKey: string,
+  credentials: OpenSubtitlesCredentials,
+  fetchFn: FetchLike
+): Promise<CachedAuthSession | null> {
+  const existingInFlight = inFlightLoginByKey.get(cacheKey);
+  if (existingInFlight) {
+    return await existingInFlight;
+  }
+  const loginPromise = (async (): Promise<CachedAuthSession | null> => {
+    const elapsed = Temporal.Now.instant().epochMilliseconds - lastLoginRequestAtMs;
+    if (elapsed < LOGIN_MIN_INTERVAL_MS) {
+      await delay(LOGIN_MIN_INTERVAL_MS - elapsed);
+    }
+    lastLoginRequestAtMs = Temporal.Now.instant().epochMilliseconds;
+    const loginHeaders = createOpenSubtitlesHeaders(apiKey, true);
+    const response = await fetchSubtitleOk(
+      fetchFn,
+      `${OS_API_BASE_URL}/login`,
+      'opensubtitles-rest',
+      {
+        method: 'POST',
+        headers: loginHeaders,
+        body: JSON.stringify({
+          username: credentials.username,
+          password: credentials.password
+        })
+      }
+    );
+    if (!response) {
+      return null;
+    }
+    const payload = (await response.json()) as OpenSubtitlesLoginResponse;
+    if (!payload.token) {
+      return null;
+    }
+    const session: CachedAuthSession = {
+      token: payload.token,
+      baseUrl: payload.base_url?.trim() || undefined
+    };
+    authSessionCache.set(cacheKey, session);
+    return session;
+  })().finally(() => {
+    inFlightLoginByKey.delete(cacheKey);
+  });
+
+  inFlightLoginByKey.set(cacheKey, loginPromise);
+  return await loginPromise;
+}
+
 async function getOrCreateAuthSession(
   apiKey: string,
   credentials: OpenSubtitlesCredentials | undefined,
@@ -238,34 +320,59 @@ async function getOrCreateAuthSession(
   } else {
     authSessionCache.delete(cacheKey);
   }
+  return await performSingleFlightLogin(cacheKey, apiKey, credentials, fetchFn);
+}
 
-  const loginHeaders = createOpenSubtitlesHeaders(apiKey, true);
-  const response = await fetchSubtitleOk(
-    fetchFn,
-    `${OS_API_BASE_URL}/login`,
-    'opensubtitles-rest',
-    {
-      method: 'POST',
-      headers: loginHeaders,
-      body: JSON.stringify({
-        username: credentials.username,
-        password: credentials.password
-      })
+/** Queries OpenSubtitles REST `/api/v1/infos/user` for live daily download quota. */
+export async function fetchOpenSubtitlesUserQuota(
+  apiKey: string | undefined,
+  credentials?: OpenSubtitlesCredentials,
+  fetchFn: FetchLike = fetch
+): Promise<OpenSubtitlesUserQuota | null> {
+  if (!apiKey) {
+    return null;
+  }
+  let session = await getOrCreateAuthSession(apiKey, credentials, fetchFn);
+  const queryInfo = async (activeSession: CachedAuthSession | null): Promise<Response> => {
+    const baseUrl = activeSession?.baseUrl
+      ? `https://${activeSession.baseUrl}/api/v1`
+      : OS_API_BASE_URL;
+    const headers = createOpenSubtitlesHeaders(apiKey);
+    if (activeSession?.token) {
+      headers.set('Authorization', `Bearer ${activeSession.token}`);
     }
-  );
-  if (!response) {
-    return null;
-  }
-  const payload = (await response.json()) as OpenSubtitlesLoginResponse;
-  if (!payload.token) {
-    return null;
-  }
-  const session: CachedAuthSession = {
-    token: payload.token,
-    baseUrl: payload.base_url?.trim() || undefined
+    return await fetchFn(`${baseUrl}/infos/user`, {
+      headers,
+      signal: AbortSignal.timeout(SUBTITLE_REQUEST_TIMEOUT_MS)
+    });
   };
-  authSessionCache.set(cacheKey, session);
-  return session;
+
+  let response = await queryInfo(session);
+  if (response.status === HTTP_UNAUTHORIZED && session) {
+    session = await getOrCreateAuthSession(apiKey, credentials, fetchFn, true);
+    if (session) {
+      response = await queryInfo(session);
+    }
+  }
+  if (!response.ok) {
+    throwQuotaResponseError(response, 'opensubtitles-rest', '/infos/user');
+  }
+  const payload = (await response.json()) as OpenSubtitlesUserInfoResponse;
+  const data = payload.data;
+  if (!data || typeof data.allowed_downloads !== 'number') {
+    return null;
+  }
+  const downloadsCount = typeof data.downloads_count === 'number' ? data.downloads_count : 0;
+  const remainingDownloads =
+    typeof data.remaining_downloads === 'number'
+      ? Math.max(0, data.remaining_downloads)
+      : Math.max(0, data.allowed_downloads - downloadsCount);
+  return {
+    allowedDownloads: data.allowed_downloads,
+    downloadsCount,
+    remainingDownloads,
+    resetTimeUtc: data.reset_time_utc
+  };
 }
 
 async function postDownloadRequest(
@@ -307,7 +414,7 @@ function formatOpenSubtitlesDownloadError(
 ): string {
   const trimmed = bodyText.trim();
   const reset =
-    formatExternalResetDetail(parsed?.reset_time, parsed?.reset_time_utc) ?? headerResetTime;
+    parseExternalResetInfo(parsed?.reset_time, parsed?.reset_time_utc).detail ?? headerResetTime;
   if (trimmed) {
     if (parsed) {
       const details: string[] = [];
@@ -362,16 +469,20 @@ export async function resolveOpenSubtitlesRestDownloadUrl(
   }
   const bodyText = await response.text();
   const parsed = parseDownloadPayload(bodyText);
-  const headerResetTime = extractRetryAfterDetail(response);
-  const resetTime =
-    formatExternalResetDetail(parsed?.reset_time, parsed?.reset_time_utc) ?? headerResetTime;
+  const headerInfo = parseRetryAfterInfo(response);
+  const parsedReset = parseExternalResetInfo(parsed?.reset_time, parsed?.reset_time_utc);
+  const resetTime = parsedReset.detail ?? headerInfo.detail;
+  const resetAtIso = parsedReset.resetAtIso ?? headerInfo.resetAtIso;
+  const retryAfterSeconds = parsedReset.retryAfterSeconds ?? headerInfo.retryAfterSeconds;
+  const remainingDownloads =
+    typeof parsed?.remaining === 'number' ? Math.max(0, parsed.remaining) : undefined;
 
   if (!response.ok) {
     const reason = formatOpenSubtitlesDownloadError(
       response.status,
       bodyText,
       parsed,
-      headerResetTime
+      headerInfo.detail
     );
     const quotaExhausted =
       response.status === HTTP_NOT_ACCEPTABLE ||
@@ -380,12 +491,25 @@ export async function resolveOpenSubtitlesRestDownloadUrl(
     return {
       kind: 'error',
       httpStatus: response.status,
-      ...(quotaExhausted ? { quotaExhausted: true, resetTime } : {}),
+      ...(quotaExhausted
+        ? {
+            quotaExhausted: true,
+            resetTime,
+            retryAfterSeconds,
+            resetAtIso,
+            remainingDownloads
+          }
+        : {}),
       reason
     };
   }
   if (parsed?.link) {
-    return { kind: 'resolved', url: parsed.link };
+    return {
+      kind: 'resolved',
+      url: parsed.link,
+      ...(remainingDownloads !== undefined ? { remainingDownloads } : {}),
+      ...(resetAtIso ? { resetAtIso } : {})
+    };
   }
   return {
     kind: 'error',

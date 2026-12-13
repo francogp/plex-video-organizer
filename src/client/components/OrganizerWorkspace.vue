@@ -15,6 +15,8 @@ import type {
   OutputCategory,
   ScannedItem,
   SseLogEvent,
+  SubtitleProviderId,
+  SubtitleProviderQuotaInfo,
   VerifierEntryId,
   VerifierState
 } from '../../domain/types.ts';
@@ -29,7 +31,7 @@ import {
   useOrganizerWorkflow,
   type WorkflowStorePort
 } from '../composables/useOrganizerWorkflow.ts';
-import type { ErrorToastState, WorkspaceTab } from '../types.ts';
+import { WORKSPACE_TAB_INDEX, type ErrorToastState, type WorkspaceTab } from '../types.ts';
 import { formatEta, formatPhaseLabel } from '../utils/formatters.ts';
 import { getPhaseFallbackStage } from '../utils/progressDisplay.ts';
 import { getInitialActiveTab, saveActiveTab } from '../utils/storage.ts';
@@ -39,6 +41,7 @@ import OrganizerModals from './OrganizerModals.vue';
 import OrganizerStatusBar from './OrganizerStatusBar.vue';
 import QueueTable from './QueueTable.vue';
 import ServerLogsPanel from './ServerLogsPanel.vue';
+import SubtitlesPanel from './SubtitlesPanel.vue';
 import VerifierView from './VerifierView.vue';
 
 export interface WorkspaceViewStore extends WorkflowStorePort {
@@ -59,6 +62,10 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   readonly isLockedByOther: boolean;
   readonly isBusy: boolean;
   readonly isCancellingAudio: boolean;
+  readonly isCancellingSubtitles: boolean;
+  readonly appTimeZone: string;
+  readonly subtitleProviders: readonly SubtitleProviderQuotaInfo[];
+  readonly refreshingSubtitleProviders: boolean;
   readonly logs: readonly SseLogEvent[];
   readonly items: readonly ScannedItem[];
   readonly verifierState: VerifierState;
@@ -71,6 +78,10 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   dismissErrorToast(): void;
   skipScanTask(itemId: ItemId): Promise<void>;
   cancelAudioAnalysis(): Promise<void>;
+  cancelSubtitlesDownload(): Promise<void>;
+  refreshSubtitleProviders(): Promise<void>;
+  setSubtitleProviderEnabled(provider: SubtitleProviderId, enabled: boolean): Promise<void>;
+  setSubtitleProviderOrder(order: readonly SubtitleProviderId[]): Promise<void>;
   clearVerifierErrors(): void;
   clearLogs(): Promise<void>;
 }
@@ -90,7 +101,7 @@ watch(activeTab, (next, prev) => {
   if (next === prev) {
     return;
   }
-  tabDirection.value = next === 'verifier' ? 1 : -1;
+  tabDirection.value = WORKSPACE_TAB_INDEX[next] > WORKSPACE_TAB_INDEX[prev] ? 1 : -1;
 });
 
 function scrollToLogs(): void {
@@ -191,11 +202,15 @@ const activeJobSummaryText = computed<string>(() => {
     :mount-paths="store.mountPaths"
     :preferred-languages="store.preferredLanguages"
     :audio-preferred-languages="store.audioPreferredLanguages"
+    :subtitle-providers="store.subtitleProviders"
+    :refreshing-subtitle-providers="store.refreshingSubtitleProviders"
+    :app-time-zone="store.appTimeZone"
     @toggle-theme="store.toggleTheme()"
     @scan-input="void store.startScan().catch(() => undefined)"
     @process-queue="wf.handleProcess()"
     @scan-verifier="store.scanVerifier(wf.recalculateVerifierTags.value)"
     @fix-verifier="wf.handleFixVerifierSelected()"
+    @refresh-subtitle-providers="void store.refreshSubtitleProviders()"
     @set-preferred-languages="(langs) => void store.setPreferredLanguages(langs)"
     @set-audio-preferred-languages="(langs) => void store.setAudioPreferredLanguages(langs)"
   />
@@ -253,11 +268,11 @@ const activeJobSummaryText = computed<string>(() => {
 
   <Transition :css="false" mode="out-in" @enter="onTabEnter" @leave="onTabLeave">
     <div
-      :id="activeTab === 'organizer' ? 'organizer-panel' : 'verifier-panel'"
+      :id="`${activeTab}-panel`"
       :key="activeTab"
       class="vo-workspace-tab"
       role="tabpanel"
-      :aria-labelledby="activeTab === 'organizer' ? 'organizer-tab' : 'verifier-tab'"
+      :aria-labelledby="`${activeTab}-tab`"
     >
       <template v-if="activeTab === 'organizer'">
         <OrganizerStatusBar
@@ -267,6 +282,7 @@ const activeJobSummaryText = computed<string>(() => {
           :is-locked-by-other="store.isLockedByOther"
           :is-cancelling-job="wf.isCancellingJob.value"
           :is-cancelling-audio="store.isCancellingAudio"
+          :is-cancelling-subtitles="store.isCancellingSubtitles"
           :is-draining-job="wf.isDrainingJob.value"
           :can-skip-tasks="store.activeJob?.jobId === 'scan' && !store.isLockedByOther"
           :can-inspect-eta="wf.includedQueueCount.value > 0"
@@ -275,6 +291,7 @@ const activeJobSummaryText = computed<string>(() => {
           :phase="store.phase"
           @cancel="wf.handleCancelJob"
           @cancel-audio="() => void store.cancelAudioAnalysis().catch(() => undefined)"
+          @cancel-subtitles="() => void store.cancelSubtitlesDownload().catch(() => undefined)"
           @drain="wf.handleDrainJob"
           @dismiss-error="store.clearError()"
           @open-eta-simulation="() => wf.openEtaSimulation()"
@@ -324,7 +341,7 @@ const activeJobSummaryText = computed<string>(() => {
       </template>
 
       <VerifierView
-        v-else
+        v-else-if="activeTab === 'verifier'"
         :state="store.verifierState"
         :disabled="tablesDisabled"
         :conflict-resolutions="wf.verifierConflictResolutions.value"
@@ -335,11 +352,29 @@ const activeJobSummaryText = computed<string>(() => {
         @resolve-conflict="wf.handleResolveVerifierConflict"
         @open-eta-simulation="() => wf.openEtaSimulation(selectedExecutableVerifierIds)"
       />
+
+      <SubtitlesPanel
+        v-else
+        :providers="store.subtitleProviders"
+        :app-time-zone="store.appTimeZone"
+        :disabled="store.isInitializing || store.isLockedByOther"
+        @toggle-provider="
+          (provider, enabled) =>
+            void store.setSubtitleProviderEnabled(provider, enabled).catch(() => undefined)
+        "
+        @reorder-providers="
+          (order) => void store.setSubtitleProviderOrder(order).catch(() => undefined)
+        "
+      />
     </div>
   </Transition>
 
   <div ref="logsContainerRef">
-    <ServerLogsPanel :logs="store.logs" @clear="store.clearLogs()" />
+    <ServerLogsPanel
+      :logs="store.logs"
+      :app-time-zone="store.appTimeZone"
+      @clear="store.clearLogs()"
+    />
   </div>
 
   <ErrorToast

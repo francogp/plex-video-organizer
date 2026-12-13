@@ -28,8 +28,12 @@ import {
   METADATA_LANGUAGE_CODES,
   OUTPUT_CATEGORIES,
   SERVER_INIT_STATUSES,
+  SUBTITLE_COOLDOWN_KINDS,
   SUBTITLE_MERGE_MODES,
+  SUBTITLE_PROVIDER_AUTH_MODES,
   SUBTITLE_PROVIDER_IDS,
+  SUBTITLE_PROVIDER_SEARCH_OUTCOMES,
+  SUBTITLE_PROVIDER_STATUSES,
   SUBTITLE_VARIANTS,
   VERIFIER_ISSUE_CODES,
   type AudioNormalizationMode,
@@ -221,11 +225,38 @@ export interface ExternalSubtitleFile {
   readonly downloadOrigin?: 'auto' | 'manual';
 }
 
-const SubtitleProviderIdSchema = v.picklist(SUBTITLE_PROVIDER_IDS);
+export const SubtitleProviderIdSchema = v.picklist(SUBTITLE_PROVIDER_IDS);
 const SubtitleVariantSchema = v.picklist(SUBTITLE_VARIANTS);
 const AutoSubtitleStatusSchema = v.picklist(AUTO_SUBTITLE_STATUSES);
+const SubtitleProviderStatusSchema = v.picklist(SUBTITLE_PROVIDER_STATUSES);
+const SubtitleProviderAuthModeSchema = v.picklist(SUBTITLE_PROVIDER_AUTH_MODES);
+const SubtitleCooldownKindSchema = v.picklist(SUBTITLE_COOLDOWN_KINDS);
 
 export type SubtitleProviderId = v.InferOutput<typeof SubtitleProviderIdSchema>;
+export type SubtitleProviderStatus = v.InferOutput<typeof SubtitleProviderStatusSchema>;
+export type SubtitleProviderAuthMode = v.InferOutput<typeof SubtitleProviderAuthModeSchema>;
+export type SubtitleCooldownKind = v.InferOutput<typeof SubtitleCooldownKindSchema>;
+
+export interface SubtitleProviderQuotaInfo {
+  readonly provider: SubtitleProviderId;
+  readonly displayName: string;
+  readonly shortCode: string;
+  readonly authMode: SubtitleProviderAuthMode;
+  readonly configured: boolean;
+  readonly enabled: boolean;
+  readonly status: SubtitleProviderStatus;
+  readonly remainingDownloads: number | null;
+  readonly allowedDownloads: number | null;
+  readonly usedDownloadsToday: number;
+  readonly resetAt: string | null;
+  readonly cooldownKind: SubtitleCooldownKind | null;
+  readonly lastError: string | null;
+  readonly lastCheckedAt: string | null;
+}
+
+export interface SseSubtitleProvidersEvent {
+  readonly providers: readonly SubtitleProviderQuotaInfo[];
+}
 
 export type SubtitleVariant = v.InferOutput<typeof SubtitleVariantSchema>;
 
@@ -241,6 +272,23 @@ export interface SubtitleCandidate {
   readonly downloadCount?: number;
   readonly isArchive?: boolean;
   readonly score: number;
+}
+
+const SubtitleProviderSearchOutcomeSchema = v.picklist(SUBTITLE_PROVIDER_SEARCH_OUTCOMES);
+export type SubtitleProviderSearchOutcome = v.InferOutput<
+  typeof SubtitleProviderSearchOutcomeSchema
+>;
+
+export interface SubtitleProviderSearchSummary {
+  readonly provider: SubtitleProviderId;
+  readonly count: number;
+  readonly outcome: SubtitleProviderSearchOutcome;
+  readonly detail?: string;
+}
+
+export interface SubtitleSearchResult {
+  readonly candidates: readonly SubtitleCandidate[];
+  readonly providerSummaries: readonly SubtitleProviderSearchSummary[];
 }
 
 export type AutoSubtitleStatus = v.InferOutput<typeof AutoSubtitleStatusSchema>;
@@ -395,6 +443,7 @@ export interface ActiveJobProgress {
   readonly etaState?: EtaState;
   readonly drainRequested?: boolean;
   readonly audioAnalysisActive?: boolean;
+  readonly subtitlesDownloadActive?: boolean;
   readonly secondaryProgress?: SecondaryJobProgress;
 }
 
@@ -513,6 +562,8 @@ export interface OrganizerStatePayload {
   readonly preferredLanguages?: readonly MetadataLanguageCode[];
   readonly audioPreferredLanguages?: readonly AudioLanguageCode[];
   readonly conflictResolutions?: Readonly<Partial<Record<ItemId, ConflictDecision>>>;
+  readonly appTimeZone?: string;
+  readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
 }
 
 export interface SseProgressEvent {
@@ -527,6 +578,7 @@ export interface SseProgressEvent {
   readonly etaState?: EtaState;
   readonly drainRequested?: boolean;
   readonly audioAnalysisActive?: boolean;
+  readonly subtitlesDownloadActive?: boolean;
   readonly secondaryProgress?: SecondaryJobProgress;
 }
 

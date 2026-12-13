@@ -18,6 +18,7 @@ import type {
   OutputCategory,
   ScannedItem
 } from '../../domain/types.ts';
+import type { SubtitlePickerViewState } from '../composables/useOrganizerWorkflow.ts';
 import { formatSizeMb } from '../utils/formatters.ts';
 import QueueAudioCell from './QueueAudioCell.vue';
 import QueueMetadataCell from './QueueMetadataCell.vue';
@@ -107,14 +108,6 @@ const QUEUE_COLUMNS: readonly TableColumnDef<QueueColId>[] = [
 
 type SortKey = 'include' | 'title' | 'mediaKind' | 'category' | 'size';
 type SortDir = 'ascending' | 'descending';
-
-export interface SubtitlePickerViewState {
-  readonly itemId: ItemId;
-  readonly loading: boolean;
-  readonly downloadingId: string | null;
-  readonly error: string | null;
-  readonly candidates: readonly SubtitleCandidate[];
-}
 
 const props = defineProps<{
   readonly items: readonly ScannedItem[];

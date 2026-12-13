@@ -1372,4 +1372,96 @@ describe('JobRunner & HTTP routes', () => {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it('serves subtitle provider endpoints and POST /api/scan/cancel-subtitles over HTTP', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-sub-routes-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: tmpDir,
+      OUTPUT_DOCUMENTARIES_DIR: tmpDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: tmpDir,
+      OUTPUT_TV_SHOWS_DIR: tmpDir,
+      OUTPUT_ANIMATED_SERIES_DIR: tmpDir
+    });
+
+    const runner = new JobRunner(cfg, { refreshSubtitleQuotasOnInit: false });
+    await runner.init();
+
+    const server = http.createServer(createRequestHandler(runner, tmpDir));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address() as { readonly port: number };
+      const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+      const headers = { 'Content-Type': 'application/json', 'x-client-id': 'client-1:tab1' };
+
+      const listRes = await fetch(`${baseUrl}/api/subtitles/providers`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        readonly providers: readonly { readonly provider: string; readonly enabled: boolean }[];
+      };
+      expect(listJson.providers).toHaveLength(6);
+
+      const refreshRes = await fetch(`${baseUrl}/api/subtitles/providers/refresh`, {
+        method: 'POST',
+        headers,
+        body: '{}'
+      });
+      expect(refreshRes.status).toBe(200);
+
+      const patchRes = await fetch(`${baseUrl}/api/subtitles/providers/gestdown`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ enabled: false })
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as {
+        readonly providers: readonly { readonly provider: string; readonly enabled: boolean }[];
+      };
+      expect(patchJson.providers.find((p) => p.provider === 'gestdown')?.enabled).toBe(false);
+
+      const badOrderRes = await fetch(`${baseUrl}/api/subtitles/providers/order`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ order: ['gestdown'] })
+      });
+      expect(badOrderRes.status).toBe(400);
+
+      const validOrder = [
+        'subdl',
+        'opensubtitles-rest',
+        'opensubtitles-stremio',
+        'yify',
+        'gestdown',
+        'podnapisi'
+      ];
+      const orderRes = await fetch(`${baseUrl}/api/subtitles/providers/order`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ order: validOrder })
+      });
+      expect(orderRes.status).toBe(200);
+      const orderJson = (await orderRes.json()) as {
+        readonly providers: readonly { readonly provider: string }[];
+      };
+      expect(orderJson.providers.map((p) => p.provider)).toEqual(validOrder);
+
+      const idleCancelSubRes = await fetch(`${baseUrl}/api/scan/cancel-subtitles`, {
+        method: 'POST',
+        headers,
+        body: '{}'
+      });
+      expect(idleCancelSubRes.status).toBe(409);
+    } finally {
+      await runner.unlock(asClientId('client-1:tab1'), true);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

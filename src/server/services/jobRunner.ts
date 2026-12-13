@@ -17,6 +17,7 @@ import { reapplyAudioFilterToItem } from '../../domain/trackSelection.ts';
 import {
   AudioLanguageCodeSchema,
   MetadataLanguageCodeSchema,
+  SubtitleProviderIdSchema,
   asJobId,
   sanitizeConflictResolutions,
   type ActiveJobProgress,
@@ -43,6 +44,9 @@ import {
   type SseLogEvent,
   type SseProgressEvent,
   type SubtitleCandidate,
+  type SubtitleProviderQuotaInfo,
+  type SubtitleProviderSearchSummary,
+  type SubtitleSearchResult,
   type VerifierEntry,
   type VerifierEntryId,
   type VerifierState
@@ -55,6 +59,7 @@ import {
   resolveServerTag,
   type AppConfig
 } from '../config.ts';
+import { resolveAppTimeZone } from './apiRateLimitGuard.ts';
 import { EtaPredictor } from './etaPredictor.ts';
 import { cleanupOrphanTempFiles } from './fileMover.ts';
 import {
@@ -73,7 +78,8 @@ import {
   type AutoDownloadedSubtitleKey,
   type AutoDownloadedSubtitleRecord,
   type ItemTrackOverride,
-  type PersistedActiveRun
+  type PersistedActiveRun,
+  type PersistedSubtitleProviderState
 } from './scanCacheDb.ts';
 import {
   annotateQueueItemsWithMounts,
@@ -86,6 +92,10 @@ import {
   normalizePosixRelativePath,
   searchMetadataCatalog
 } from './scanMetadataService.ts';
+import {
+  SubtitleProviderRegistry,
+  parseCompleteSubtitleProviderOrder
+} from './subtitles/subtitleProviderRegistry.ts';
 import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
@@ -111,6 +121,12 @@ export class InvalidPreferencesError extends Error {
   public constructor(
     message = 'Preferences must provide non-empty arrays of valid language codes.'
   ) {
+    super(message);
+  }
+}
+
+export class InvalidSubtitleProviderError extends Error {
+  public constructor(message = 'Invalid subtitle provider or payload.') {
     super(message);
   }
 }
@@ -146,6 +162,7 @@ export class JobRunner {
   readonly #skippedScanItemIds = new Set<ItemId>();
   #cancelledByUnlock = false;
   #audioAnalysisCancelled = false;
+  #subtitlesCancelled = false;
   #shuttingDown = false;
   #drainingAfterCurrent = false;
   #activeRun: PersistedActiveRun | null = null;
@@ -168,12 +185,16 @@ export class JobRunner {
   readonly #autoDownloadSubtitles: boolean;
   readonly #searchSubtitles: typeof searchSpanishSubtitlesForItem;
   readonly #downloadSubtitle: typeof downloadSubtitleCandidateForItem;
+  readonly #subtitleRegistry: SubtitleProviderRegistry;
+  readonly #refreshSubtitleQuotasOnInit: boolean;
   readonly #serverTag: string;
+  #hydratedSubtitleStates: readonly PersistedSubtitleProviderState[] = [];
 
   public constructor(
     config: AppConfig,
     options?: {
       readonly autoDownloadSubtitles?: boolean;
+      readonly refreshSubtitleQuotasOnInit?: boolean;
       readonly searchSubtitles?: typeof searchSpanishSubtitlesForItem;
       readonly downloadSubtitle?: typeof downloadSubtitleCandidateForItem;
     }
@@ -182,8 +203,25 @@ export class JobRunner {
     this.#serverTag = resolveServerTag(config.serverId);
     this.#autoDownloadSubtitles =
       options?.autoDownloadSubtitles ?? process.env['VITEST'] !== 'true';
+    this.#refreshSubtitleQuotasOnInit =
+      options?.refreshSubtitleQuotasOnInit ?? process.env['VITEST'] !== 'true';
     this.#searchSubtitles = options?.searchSubtitles ?? searchSpanishSubtitlesForItem;
     this.#downloadSubtitle = options?.downloadSubtitle ?? downloadSubtitleCandidateForItem;
+    this.#subtitleRegistry = new SubtitleProviderRegistry({
+      config: this.#config,
+      loadStates: () => this.#hydratedSubtitleStates,
+      saveState: (state) => {
+        this.#withLogDb((db) => {
+          db.upsertSubtitleProviderState(state);
+        }, 'persist subtitle provider state');
+      },
+      onChange: (providers) => {
+        this.#emitSubtitleProviders(providers);
+      },
+      onLog: (level, message) => {
+        this.#emitLog(level, message);
+      }
+    });
   }
 
   #emitFallbackWarningOnce = (warning: string): void => {
@@ -232,6 +270,14 @@ export class JobRunner {
           AudioLanguageCodeSchema
         );
       }
+      if (savedPrefs?.subtitleProviderOrder) {
+        const validatedOrder = parseCompleteSubtitleProviderOrder(savedPrefs.subtitleProviderOrder);
+        if (validatedOrder) {
+          this.#subtitleRegistry.setProviderOrder(validatedOrder);
+        }
+      }
+      this.#hydratedSubtitleStates = db.getAllSubtitleProviderStates();
+      this.#subtitleRegistry.hydrate();
     } finally {
       db.close();
     }
@@ -277,6 +323,16 @@ export class JobRunner {
     }
     this.#initStatus = 'ready';
     this.#emitState();
+    if (this.#refreshSubtitleQuotasOnInit) {
+      void this.#subtitleRegistry.refreshQuotas();
+    }
+  }
+
+  #emitSubtitleProviders(providers: readonly SubtitleProviderQuotaInfo[]): void {
+    const payload = { providers };
+    for (const sub of this.#subscribers) {
+      sub.send('subtitle-providers', payload);
+    }
   }
 
   public subscribe(sub: SseSubscriber): () => void {
@@ -303,8 +359,72 @@ export class JobRunner {
       verifier: this.#verifier,
       preferredLanguages: [...this.#preferredLanguages],
       audioPreferredLanguages: [...this.#audioPreferredLanguages],
-      conflictResolutions: { ...this.#conflictResolutions }
+      conflictResolutions: { ...this.#conflictResolutions },
+      appTimeZone: resolveAppTimeZone(),
+      subtitleProviders: this.#subtitleRegistry.getSnapshots()
     };
+  }
+
+  /** Returns live snapshots for all 6 subtitle API providers. */
+  public getSubtitleProviders(): readonly SubtitleProviderQuotaInfo[] {
+    return this.#subtitleRegistry.getSnapshots();
+  }
+
+  /** Refreshes live subtitle provider quotas from upstream APIs. */
+  public async refreshSubtitleProviders(
+    clientId: ClientId
+  ): Promise<readonly SubtitleProviderQuotaInfo[]> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    return await this.#subtitleRegistry.refreshQuotas();
+  }
+
+  /** Enables or disables a subtitle provider persistently in SQLite. */
+  public setSubtitleProviderEnabled(
+    clientId: ClientId,
+    rawProvider: string,
+    rawEnabled: unknown
+  ): readonly SubtitleProviderQuotaInfo[] {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    const parsedProvider = v.safeParse(SubtitleProviderIdSchema, rawProvider);
+    const parsedEnabled = v.safeParse(v.boolean(), rawEnabled);
+    if (!parsedProvider.success || !parsedEnabled.success) {
+      throw new InvalidSubtitleProviderError(
+        `Invalid subtitle provider "${rawProvider}" or enabled flag.`
+      );
+    }
+    const snapshots = this.#subtitleRegistry.setProviderEnabled(
+      parsedProvider.output,
+      parsedEnabled.output
+    );
+    this.#emitLog(
+      'info',
+      `Subtitle provider ${parsedProvider.output} ${parsedEnabled.output ? 'enabled' : 'disabled'} by ${clientId}.`
+    );
+    return snapshots;
+  }
+
+  /** Updates and persists the failover priority order of subtitle providers. */
+  public async setSubtitleProviderOrder(
+    clientId: ClientId,
+    rawOrder: unknown
+  ): Promise<readonly SubtitleProviderQuotaInfo[]> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    const validatedOrder = parseCompleteSubtitleProviderOrder(rawOrder);
+    if (!validatedOrder) {
+      throw new InvalidSubtitleProviderError(
+        'Subtitle provider order must contain all 6 unique provider IDs.'
+      );
+    }
+    const snapshots = this.#subtitleRegistry.setProviderOrder(validatedOrder);
+    await this.#persistPreferences();
+    this.#emitLog(
+      'info',
+      `Subtitle failover order updated by ${clientId}: ${validatedOrder.join(' -> ')}.`
+    );
+    return snapshots;
   }
 
   /** Returns live or pre-flight ETA simulation data across all parallel slots and pending items. */
@@ -589,7 +709,8 @@ export class JobRunner {
     try {
       db.savePreferences({
         preferredLanguages: this.#preferredLanguages,
-        audioPreferredLanguages: this.#audioPreferredLanguages
+        audioPreferredLanguages: this.#audioPreferredLanguages,
+        subtitleProviderOrder: this.#subtitleRegistry.getProviderOrder()
       });
     } finally {
       db.close();
@@ -912,6 +1033,32 @@ export class JobRunner {
     return { revision: this.#revision };
   }
 
+  /** Cancels in-progress automatic Spanish subtitle downloads without aborting the rest of the scan. */
+  public cancelSubtitlesDownload(clientId: ClientId): { readonly revision: number } {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    if (this.#phase !== 'SCANNING') {
+      throw new LockConflictError(
+        'JOB_IN_PROGRESS',
+        'No active scan job to cancel subtitle downloads.'
+      );
+    }
+    if (this.#subtitlesCancelled || !this.#activeJob?.subtitlesDownloadActive) {
+      return { revision: this.#revision };
+    }
+    this.#subtitlesCancelled = true;
+    this.#activeJob = {
+      ...this.#activeJob,
+      subtitlesDownloadActive: false
+    };
+    this.#emitLog(
+      'info',
+      `Subtitle download cancelled by ${clientId}. Remaining scan stages will continue.`
+    );
+    this.#emitState();
+    return { revision: this.#revision };
+  }
+
   public startScan(clientId: ClientId): number {
     this.#assertInitialized();
     this.#assertLockOwner(clientId);
@@ -920,6 +1067,7 @@ export class JobRunner {
     this.#lockOwnerClientId = clientId;
     this.#cancelledByUnlock = false;
     this.#audioAnalysisCancelled = false;
+    this.#subtitlesCancelled = false;
     this.#drainingAfterCurrent = false;
     this.#skippedScanItemIds.clear();
     this.#activeScanChildrenByItemId.clear();
@@ -1002,6 +1150,8 @@ export class JobRunner {
         },
         isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isAudioCancelled: () => this.#audioAnalysisCancelled,
+        isSubtitlesCancelled: () => this.#subtitlesCancelled,
+        providerRegistry: this.#subtitleRegistry,
         isItemSkipped: (itemId) => this.#skippedScanItemIds.has(itemId),
         createChildTracker: () => this.#createChildTracker(),
         createScanChildTracker: (itemId) => this.#createScanChildTracker(itemId),
@@ -1297,11 +1447,22 @@ export class JobRunner {
     return resolvePortableInputPath(this.#config, spaSub.path, spaSub.relativePath);
   }
 
-  public async searchItemSubtitles(itemId: ItemId): Promise<readonly SubtitleCandidate[]> {
+  public async searchItemSubtitles(itemId: ItemId): Promise<SubtitleSearchResult> {
     const item = this.#requireItem(itemId);
-    return this.#searchSubtitles(item, this.#config, undefined, (level, msg) =>
-      this.#emitLog(level, msg)
+    let providerSummaries: readonly SubtitleProviderSearchSummary[] = [];
+    const candidates = await this.#searchSubtitles(
+      item,
+      this.#config,
+      {
+        providerRegistry: this.#subtitleRegistry,
+        includeExhaustedProviders: true,
+        onProviderSummaries: (summaries) => {
+          providerSummaries = summaries;
+        }
+      },
+      (level, msg) => this.#emitLog(level, msg)
     );
+    return { candidates, providerSummaries };
   }
 
   #requireIdleItemIndex(revision: number, itemId: ItemId): number {
@@ -1325,8 +1486,11 @@ export class JobRunner {
     const item = this.#items[idx]!;
     let chosen = candidate;
     if (!chosen) {
-      const candidates = await this.#searchSubtitles(item, this.#config, undefined, (level, msg) =>
-        this.#emitLog(level, msg)
+      const candidates = await this.#searchSubtitles(
+        item,
+        this.#config,
+        { providerRegistry: this.#subtitleRegistry },
+        (level, msg) => this.#emitLog(level, msg)
       );
       chosen = candidates[0];
     }
@@ -1343,7 +1507,9 @@ export class JobRunner {
     }
 
     this.#requireIdleItemIndex(revision, itemId);
-    const downloaded = await this.#downloadSubtitle(item, chosen, this.#config);
+    const downloaded = await this.#downloadSubtitle(item, chosen, this.#config, {
+      providerRegistry: this.#subtitleRegistry
+    });
     const targetIdx = this.#requireIdleItemIndex(revision, itemId);
     this.#items[targetIdx] = attachDownloadedSubtitle(
       this.#items[targetIdx]!,

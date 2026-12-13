@@ -1,4 +1,10 @@
-import { fitTvEpisodeTitleToBudget, sanitizePlexSegment } from '../../domain/constants.ts';
+import {
+  APP_DEFAULT_TIMEZONE,
+  fitTvEpisodeTitleToBudget,
+  formatCountdownDuration,
+  parseIsoEpochMs,
+  sanitizePlexSegment
+} from '../../domain/constants.ts';
 import { formatTitleWithYear } from '../../domain/plexFormatter.ts';
 import type {
   EtaState,
@@ -24,23 +30,23 @@ export function formatPhaseLabel(phase: JobPhase): string {
 }
 
 const BYTES_PER_MB = 1024 * 1024;
-const BUENOS_AIRES_TZ = 'America/Argentina/Buenos_Aires';
 const PAD_TWO = 2;
+
+/** Computes clamped whole remaining seconds until an ISO reset timestamp. */
+export function computeRemainingSeconds(resetAt: string | null, nowMs: number): number {
+  if (!resetAt) {
+    return 0;
+  }
+  const targetMs = parseIsoEpochMs(resetAt);
+  if (targetMs === null) {
+    return 0;
+  }
+  return Math.max(0, Math.ceil((targetMs - nowMs) / MS_PER_SECOND));
+}
 
 const mbNumberFormatter = new Intl.NumberFormat('es-AR', {
   minimumFractionDigits: 1,
   maximumFractionDigits: 1
-});
-
-const baFormatter = new Intl.DateTimeFormat('es-AR', {
-  timeZone: BUENOS_AIRES_TZ,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false
 });
 
 /** Formats a byte count into a human-readable megabytes label using Argentine (`es-AR`) notation. */
@@ -55,11 +61,11 @@ export function formatSizeDeltaMb(incomingBytes: number, existingBytes: number):
   return `${sign}${mbNumberFormatter.format(diffMb)} MB`;
 }
 
-/** Formats an ISO-8601 UTC timestamp into `America/Argentina/Buenos_Aires` local time. */
-export function formatBuenosAiresTimestamp(iso: string): string {
+/** Formats an ISO-8601 UTC timestamp into local time (defaulting to `APP_DEFAULT_TIMEZONE`). */
+export function formatLocalTimestamp(iso: string, timeZone = APP_DEFAULT_TIMEZONE): string {
   try {
     if (typeof Temporal !== 'undefined') {
-      const zoned = Temporal.Instant.from(iso).toZonedDateTimeISO(BUENOS_AIRES_TZ);
+      const zoned = Temporal.Instant.from(iso).toZonedDateTimeISO(timeZone);
       return zoned.toLocaleString('es-AR', {
         year: 'numeric',
         month: '2-digit',
@@ -74,10 +80,43 @@ export function formatBuenosAiresTimestamp(iso: string): string {
     if (Number.isNaN(epochMs)) {
       return iso;
     }
-    return baFormatter.format(epochMs);
+    return new Intl.DateTimeFormat('es-AR', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).format(epochMs);
   } catch {
     return iso;
   }
+}
+
+/** Formats an ISO-8601 UTC timestamp as `HH:mm:ss` in `timeZone`. */
+export function formatLocalTimeOnly(iso: string, timeZone = APP_DEFAULT_TIMEZONE): string {
+  try {
+    const epochMs = parseIsoEpochMs(iso);
+    if (epochMs === null) {
+      return iso;
+    }
+    return new Intl.DateTimeFormat('es-AR', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).format(epochMs);
+  } catch {
+    return iso;
+  }
+}
+
+/** Formats a remaining-seconds countdown into `Xh YYm ZZs`, `Xm YYs`, or `Xs`. */
+export function formatCountdownSeconds(totalSeconds: number): string {
+  return formatCountdownDuration(totalSeconds, { padMinutesSeconds: true });
 }
 
 export interface PathSegments {
@@ -254,7 +293,8 @@ const H23_CLOCK_FORMATTER = new Intl.DateTimeFormat('en-GB', {
   hourCycle: 'h23'
 });
 
-function getCurrentEpochMs(): number {
+/** Returns the current epoch timestamp in milliseconds using Temporal when available. */
+export function getCurrentEpochMs(): number {
   return typeof Temporal !== 'undefined'
     ? Temporal.Now.instant().epochMilliseconds
     : Math.trunc(performance.timeOrigin + performance.now());

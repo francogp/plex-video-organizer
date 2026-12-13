@@ -123,7 +123,7 @@ function createStubStore(items: ScannedItem[] = [makeItem('m1')]): {
     applyTracksToItems: vi.fn(async () => undefined),
     applyTracksToSeries: vi.fn(async () => undefined),
     searchMetadata: vi.fn(async () => []),
-    searchItemSubtitles: vi.fn(async () => []),
+    searchItemSubtitles: vi.fn(async () => ({ candidates: [], providerSummaries: [] })),
     downloadItemSubtitle: vi.fn(async () => undefined),
     runPreflight: vi.fn(async () => !state.hasUnresolvedConflicts),
     refreshPreflightSafely: vi.fn(async () => undefined),
@@ -174,10 +174,14 @@ describe('useOrganizerWorkflow', () => {
       hashMatch: true,
       downloadCount: 100
     };
-    vi.mocked(store.searchItemSubtitles).mockResolvedValueOnce([sub]);
+    vi.mocked(store.searchItemSubtitles).mockResolvedValueOnce({
+      candidates: [sub],
+      providerSummaries: [{ provider: 'opensubtitles-rest', count: 1, outcome: 'ok' }]
+    });
 
     await wf.handleSearchSubtitles(item);
     expect(wf.subtitlePicker.value?.candidates).toEqual([sub]);
+    expect(wf.subtitlePicker.value?.providerSummaries).toHaveLength(1);
     expect(wf.subtitlePickerItem.value?.id).toBe(item.id);
 
     vi.mocked(store.downloadItemSubtitle).mockRejectedValueOnce(new Error('download failed'));
