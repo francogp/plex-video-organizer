@@ -28,9 +28,11 @@ export interface TableWorkerHandle {
   readonly runQuery: (params: TableQueryParams) => void;
 }
 
+const WORKER_ROW_THRESHOLD = 200;
+
 /**
  * Offloads table filtering, sorting, and facet counting to a dedicated Web Worker
- * with automatic synchronous fallback in environments without Worker support (e.g., Happy-DOM).
+ * with automatic synchronous fallback for small tables (< 200 rows) or environments without Worker support.
  */
 export function useTableWorker(): TableWorkerHandle {
   const filteredIndices = shallowRef<Uint32Array>(new Uint32Array(0));
@@ -40,6 +42,7 @@ export function useTableWorker(): TableWorkerHandle {
   const isQuerying = ref(false);
 
   let fallbackRows: readonly TableWorkerRowInput[] = [];
+  let workerRowsDirty = false;
   let latestRequestId = 0;
   let worker: Worker | null = null;
 
@@ -80,10 +83,7 @@ export function useTableWorker(): TableWorkerHandle {
 
   function setRows(rows: readonly TableWorkerRowInput[]): void {
     fallbackRows = rows;
-    const activeWorker = ensureWorker();
-    if (activeWorker) {
-      activeWorker.postMessage({ type: 'SET_ROWS', rows });
-    }
+    workerRowsDirty = true;
   }
 
   function runQuery(params: TableQueryParams): void {
@@ -96,15 +96,23 @@ export function useTableWorker(): TableWorkerHandle {
       sortDir: params.sortDir
     };
 
-    const activeWorker = ensureWorker();
-    if (activeWorker) {
-      isQuerying.value = true;
-      activeWorker.postMessage({ type: 'QUERY', ...request });
+    if (fallbackRows.length < WORKER_ROW_THRESHOLD) {
+      applyResult(executeTableQuery(fallbackRows, request));
       return;
     }
 
-    const syncResult = executeTableQuery(fallbackRows, request);
-    applyResult(syncResult);
+    const activeWorker = ensureWorker();
+    if (!activeWorker) {
+      applyResult(executeTableQuery(fallbackRows, request));
+      return;
+    }
+
+    isQuerying.value = true;
+    if (workerRowsDirty) {
+      activeWorker.postMessage({ type: 'SET_ROWS', rows: fallbackRows });
+      workerRowsDirty = false;
+    }
+    activeWorker.postMessage({ type: 'QUERY', ...request });
   }
 
   onBeforeUnmount((): void => {

@@ -22,7 +22,7 @@ Frontend Maintainers.
 - [TableResetCount.vue](TableResetCount.vue): Shared `Reset Columns` button and `Showing X of Y` table count control.
 - [useTableVirtualizer.ts](useTableVirtualizer.ts): `FenwickHeightTree` prefix-sum virtualizer.
 - [useTableColumns.ts](useTableColumns.ts): Drag-and-drop column reordering, pointer resizing, and `Reset Columns`.
-- [useTableWorker.ts](useTableWorker.ts): Stale-safe Web Worker bridge for table queries.
+- [useTableWorker.ts](useTableWorker.ts): Stale-safe Web Worker bridge for table queries with synchronous fast path under `WORKER_ROW_THRESHOLD = 200` and lazy `SET_ROWS` synchronization.
 
 ## Work Guidance
 

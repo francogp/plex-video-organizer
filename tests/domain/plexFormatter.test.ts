@@ -561,4 +561,37 @@ describe('plexFormatter', () => {
       differentYear
     ]);
   });
+
+  it('mergeDeduplicatedCandidates collapses same-title compatible ID subsets into one entry while keeping distinct titles', () => {
+    const bothIds = {
+      source: 'tvdb' as const,
+      title: 'Even the Student Council Has Its Holes!',
+      year: 2026,
+      imdbId: asImdbId('tt43650242'),
+      tvdbId: asTvdbId('463051')
+    };
+    const tvdbOnly = {
+      source: 'tvdb' as const,
+      title: 'Even the Student Council Has Its Holes!',
+      year: 2026,
+      tvdbId: asTvdbId('463051')
+    };
+    const imdbOnly = {
+      source: 'imdb' as const,
+      title: 'Even the Student Council Has Its Holes!',
+      year: 2026,
+      imdbId: asImdbId('tt43650242')
+    };
+    const altTitle = {
+      source: 'tvmaze' as const,
+      title: 'There Is Also a Hole in the Student Organization!',
+      year: 2026,
+      imdbId: asImdbId('tt43650242'),
+      tvdbId: asTvdbId('463051')
+    };
+    expect(mergeDeduplicatedCandidates([bothIds, tvdbOnly], [imdbOnly, altTitle])).toEqual([
+      bothIds,
+      altTitle
+    ]);
+  });
 });

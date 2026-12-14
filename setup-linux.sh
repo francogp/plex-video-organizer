@@ -33,7 +33,6 @@ PROJECT_NAME=$(grep -o '"name": *"[^"]*"' "$PKG_PATH" | head -n 1 | cut -d'"' -f
 # --update-version / -u / update / update-linux.sh: updates to latest stable version (Node.js Current + npm@latest)
 UPDATE_TO_LATEST=false
 PRUNE_VERSIONS=false
-SET_DEFAULT=false
 
 for arg in "$@"; do
     case "$arg" in
@@ -45,9 +44,6 @@ for arg in "$@"; do
             ;;
         --prune-other-versions)
             PRUNE_VERSIONS=true
-            ;;
-        --set-default)
-            SET_DEFAULT=true
             ;;
     esac
 done
@@ -127,15 +123,8 @@ nvm install "$TARGET_NODE_VER" || echo "  [WARN] Warning while installing Node v
 echo -e "\n[NODE] Activating Node.js v$TARGET_NODE_VER..."
 nvm use "$TARGET_NODE_VER" || echo "  [WARN] Warning while activating Node v$TARGET_NODE_VER."
 
-# Preserve existing default alias for multi-project coexistence
-DEFAULT_ALIAS_INFO=$(nvm alias default 2>/dev/null || true)
-CURRENT_DEFAULT=$(echo "$DEFAULT_ALIAS_INFO" | awk '{print $3}' || true)
-if [ -n "$CURRENT_DEFAULT" ] && [ "$CURRENT_DEFAULT" != "N/A" ] && ! echo "$DEFAULT_ALIAS_INFO" | grep -q -e "-> N/A" && [ "$SET_DEFAULT" = false ]; then
-    echo "[INFO] Preserving existing default alias ($CURRENT_DEFAULT). $PROJECT_NAME is activated locally via .node-version ('vp env use')."
-else
-    echo "[NVM] Configuring NVM default alias to v$TARGET_NODE_VER..."
-    nvm alias default "$TARGET_NODE_VER" 2>/dev/null || true
-fi
+echo "[NVM] Setting NVM default alias to 'node' (latest installed Node.js)..."
+nvm alias default node 2>/dev/null || true
 
 # 3. Obsolete versions cleanup (STRICTLY OPT-IN with --prune-other-versions)
 if [ "$PRUNE_VERSIONS" = true ]; then
@@ -369,7 +358,27 @@ echo " [SUCCESS] ENVIRONMENT AND DEPENDENCIES PREPARED SUCCESSFULLY!"
 echo " Project: $PROJECT_NAME"
 echo "======================================================"
 echo "Active versions:"
-node -v
-npm -v
+read_pkg_version() {
+    node -e "try{console.log(require(process.argv[1]).version||'')}catch{}" "$1" 2>/dev/null || true
+}
+PROJECT_FULL_VER=$(read_pkg_version "$PKG_PATH")
+if [ -n "$PROJECT_FULL_VER" ]; then
+    echo "  Project: $PROJECT_NAME@$PROJECT_FULL_VER"
+fi
+AUDITOR_PKG_PATH="$SCRIPT_DIR/node_modules/@francogp/auditor/package.json"
+if [ -f "$AUDITOR_PKG_PATH" ]; then
+    AUDITOR_FULL_VER=$(read_pkg_version "$AUDITOR_PKG_PATH")
+    if [ -n "$AUDITOR_FULL_VER" ]; then
+        echo "  @francogp/auditor: $AUDITOR_FULL_VER"
+    fi
+fi
+echo "  Node.js: $(node -v)"
+echo "  npm: $(npm -v)"
+if command -v docker >/dev/null 2>&1; then
+    DOCKER_VER=$(docker --version 2>/dev/null || true)
+    if [ -n "$DOCKER_VER" ]; then
+        echo "  Docker: $DOCKER_VER"
+    fi
+fi
 echo -e "\n[NOTE] If you have open IDE terminal sessions, reload them to inherit the updated PATH."
 echo -e "Ready to work.\n"

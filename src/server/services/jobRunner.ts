@@ -112,6 +112,7 @@ import {
   searchSpanishSubtitlesForItem
 } from './subtitles/subtitleService.ts';
 import {
+  SubtitleSyncValidationError,
   deleteItemSubtitleShadow as deleteSubtitleShadowFile,
   findBestSubtitleCandidateForItem,
   purgeExpiredBackups,
@@ -161,6 +162,10 @@ function parseUniqueLanguageList<
 
 export interface SseSubscriber {
   send(event: string, data: unknown): void;
+}
+
+function createMissingSpanishSubtitleError(): SubtitleSyncValidationError {
+  return new SubtitleSyncValidationError('No active non-forced Spanish subtitle found for item.');
 }
 
 export class JobRunner {
@@ -1624,7 +1629,7 @@ export class JobRunner {
         })
       );
       if (!res.report) {
-        throw new Error('No active non-forced Spanish subtitle found for item.');
+        throw createMissingSpanishSubtitleError();
       }
       const sign = res.report.offsetSec >= 0 ? '+' : '';
       return {
@@ -1711,7 +1716,7 @@ export class JobRunner {
       const shadowPrefix = formatConfigSubtitlesPrefix(this.#config.configDir);
       const activeSub = selectActiveSpanishSubtitle(item.externalSubtitles, shadowPrefix);
       if (!activeSub) {
-        throw new Error('No active non-forced Spanish subtitle found for item.');
+        throw createMissingSpanishSubtitleError();
       }
       const stat = await fs.stat(activeSub.path);
       const scope = resolveSubtitleStorageScope(activeSub.path, this.#config.configDir);

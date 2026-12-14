@@ -17,8 +17,9 @@ QA Engineering Agents.
 - [tableColumns.test.ts](tableColumns.test.ts): Table column definitions and visibility preference tests.
 - [tableQueryCore.test.ts](tableQueryCore.test.ts): Table filtering, sorting, and query core tests.
 - [tableVirtualizer.test.ts](tableVirtualizer.test.ts): Virtualized table row measurement and windowing tests.
+- [useTableWorker.test.ts](useTableWorker.test.ts): `useTableWorker` synchronous fast path (`< 200`), lazy Worker dispatch (`>= 200`), and stale response rejection tests.
 - [organizerStore.test.ts](organizerStore.test.ts): Pinia store action and SSE event tests.
-- [StatusPanels.test.ts](StatusPanels.test.ts): AppHeader, OrganizerStatusBar, ParallelTasksList, and ServerLogsPanel tests.
+- [StatusPanels.test.ts](StatusPanels.test.ts): AppHeader, OrganizerStatusBar, OrganizerWorkspace, ParallelTasksList, and ServerLogsPanel tests.
 - [Modals.test.ts](Modals.test.ts): Modal components, `App.vue`, and `useGsapMotion` tests.
 - [useOrganizerWorkflow.test.ts](useOrganizerWorkflow.test.ts): Unit tests for `useOrganizerWorkflow` modal, bulk-action, subtitle picker, and verifier conflict workflows.
 

@@ -97,7 +97,7 @@ const controlsDisabled = computed<boolean>(
   () => props.disabled || props.state.scanning || props.state.fixing
 );
 
-const { filteredIndices, setRows, runQuery } = useTableWorker();
+const { filteredIndices, isQuerying, setRows, runQuery } = useTableWorker();
 
 function buildWorkerRows(entries: readonly VerifierEntry[]): TableWorkerRowInput[] {
   const rows: TableWorkerRowInput[] = [];
@@ -273,7 +273,9 @@ function categoryLabel(category: OutputCategory): string {
         :get-row-key="getEntryKey"
         :get-row-class="getVerifierRowClass"
         :estimated-row-height="112"
-        empty-message="No matching issues for the current filter."
+        :empty-message="
+          isQuerying ? 'Filtering library...' : 'No matching issues for the current filter.'
+        "
       >
         <template #header-select>
           <input

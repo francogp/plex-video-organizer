@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.22.4-build.20261211-132017',
+  auditorVersion: '10.23.4-build.20261214-122603',
   paths: {
     enabled: true,
     srcRoots: ['src'],
@@ -11,7 +11,7 @@ export default defineAuditConfig({
     codeRoots: ['src', 'scripts'],
     toolingFiles: ['vite.plugins.ts'],
     includeTestsInCodeAudit: false,
-    e2eRoots: [],
+    e2eRoots: ['tests/e2e'],
     integrationRoots: [],
     cliRoots: [],
     dataRoots: [],

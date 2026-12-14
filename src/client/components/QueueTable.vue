@@ -254,7 +254,7 @@ function selectByFolderPrefix(prefix: string): void {
 }
 
 const vTableRef = ref<InstanceType<typeof VirtualDataTable> | null>(null);
-const { filteredIndices, setRows, runQuery } = useTableWorker();
+const { filteredIndices, isQuerying, setRows, runQuery } = useTableWorker();
 
 function buildQueueWorkerRows(items: readonly ScannedItem[]): TableWorkerRowInput[] {
   const rows: TableWorkerRowInput[] = [];
@@ -570,6 +570,7 @@ function getSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
     missingSpanishSubs: needsSpanishSubtitles(item),
     skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles),
     hasAnyExternalSub: item.externalSubtitles.length > 0,
+    hasActiveSpaSub: Boolean(activeSpa),
     canFindSubtitles: Boolean(item.selectedMetadata),
     isSearchingSubtitles,
     activeSpaOrigin: activeSpa?.downloadOrigin,
@@ -633,9 +634,11 @@ function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
       :get-aria-sort="getQueueAriaSort"
       :estimated-row-height="136"
       :empty-message="
-        props.items.length === 0
-          ? 'Queue is empty. Click Scan Input to discover media files.'
-          : 'No media items match the current filters.'
+        isQuerying
+          ? 'Filtering queue...'
+          : props.items.length === 0
+            ? 'Queue is empty. Click Scan Input to discover media files.'
+            : 'No media items match the current filters.'
       "
     >
       <template #header-select>

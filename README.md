@@ -326,6 +326,7 @@ npm run dev
 - `npm run start` — Start the production Node.js server (`src/server/index.ts`).
 - `npm run test` — Run the Vitest suite.
 - `npm run test:coverage` — Run tests with V8 coverage thresholds.
+- `npm run test:e2e` — Run Playwright E2E tab-switch performance and SSE simulation tests.
 - `npm run build` — Run full pre-build audit, Vite production build, and post-build checks.
 - `npm run fmt` — Format source files.
 - `npm run auditor:lint` — Run repository static analysis and governance checks.

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import type {
   ActiveJobProgress,
@@ -24,7 +24,7 @@ import {
   animatePanelEnter,
   animatePanelLeave,
   animateTabViewEnter,
-  animateTabViewLeave,
+  resetTabViewMotion,
   smoothScrollToElement
 } from '../composables/useGsapMotion.ts';
 import {
@@ -94,34 +94,40 @@ const props = defineProps<{
 const activeTab = ref<WorkspaceTab>(getInitialActiveTab());
 const tabDirection = ref<-1 | 1>(1);
 const logsContainerRef = ref<HTMLElement | null>(null);
+const organizerPanelRef = ref<HTMLElement | null>(null);
+const verifierPanelRef = ref<HTMLElement | null>(null);
+const subtitlesPanelRef = ref<HTMLElement | null>(null);
 const wf = useOrganizerWorkflow(props.store);
 
-watch(activeTab, (next, prev) => {
-  saveActiveTab(next);
-  if (next === prev) {
-    return;
+function getTabPanelEl(tab: WorkspaceTab): HTMLElement | null {
+  if (tab === 'organizer') {
+    return organizerPanelRef.value;
   }
-  tabDirection.value = WORKSPACE_TAB_INDEX[next] > WORKSPACE_TAB_INDEX[prev] ? 1 : -1;
-});
+  if (tab === 'verifier') {
+    return verifierPanelRef.value;
+  }
+  return subtitlesPanelRef.value;
+}
+
+watch(
+  activeTab,
+  (next, prev) => {
+    saveActiveTab(next);
+    if (!prev || next === prev || activeTab.value !== next) {
+      return;
+    }
+    tabDirection.value = WORKSPACE_TAB_INDEX[next] > WORKSPACE_TAB_INDEX[prev] ? 1 : -1;
+    resetTabViewMotion(getTabPanelEl(prev));
+    const incomingEl = getTabPanelEl(next);
+    if (incomingEl) {
+      animateTabViewEnter(incomingEl, undefined, tabDirection.value);
+    }
+  },
+  { flush: 'post' }
+);
 
 function scrollToLogs(): void {
   smoothScrollToElement(logsContainerRef.value);
-}
-
-function noop(): void {}
-
-function onTabEnter(el: Element, done: () => void): void {
-  animateTabViewEnter(el, done, tabDirection.value);
-  if (logsContainerRef.value) {
-    animateTabViewEnter(logsContainerRef.value, noop, tabDirection.value);
-  }
-}
-
-function onTabLeave(el: Element, done: () => void): void {
-  animateTabViewLeave(el, done, tabDirection.value);
-  if (logsContainerRef.value) {
-    animateTabViewLeave(logsContainerRef.value, noop, tabDirection.value);
-  }
 }
 
 const initBannerText = computed((): string =>
@@ -267,92 +273,103 @@ const activeJobSummaryText = computed<string>(() => {
     </section>
   </Transition>
 
-  <Transition :css="false" mode="out-in" @enter="onTabEnter" @leave="onTabLeave">
+  <div class="vo-workspace-tabs-stage">
     <div
-      :id="`${activeTab}-panel`"
-      :key="activeTab"
+      id="organizer-panel"
+      ref="organizerPanelRef"
       class="vo-workspace-tab"
+      :class="{ 'vo-tabpanel--inactive': activeTab !== 'organizer' }"
       role="tabpanel"
-      :aria-labelledby="`${activeTab}-tab`"
+      aria-labelledby="organizer-tab"
+      :inert="activeTab !== 'organizer'"
+      :aria-hidden="activeTab !== 'organizer' || undefined"
     >
-      <template v-if="activeTab === 'organizer'">
-        <OrganizerStatusBar
-          :is-busy="store.isBusy"
-          :active-job="store.activeJob"
-          :error-message="store.errorMessage"
-          :is-locked-by-other="store.isLockedByOther"
-          :is-cancelling-job="wf.isCancellingJob.value"
-          :is-cancelling-audio="store.isCancellingAudio"
-          :is-cancelling-subtitles="store.isCancellingSubtitles"
-          :is-draining-job="wf.isDrainingJob.value"
-          :can-skip-tasks="store.activeJob?.jobId === 'scan' && !store.isLockedByOther"
-          :can-inspect-eta="wf.includedQueueCount.value > 0"
-          :item-count="store.items.length"
-          :summary-text="activeJobSummaryText"
-          :phase="store.phase"
-          @cancel="wf.handleCancelJob"
-          @cancel-audio="() => void store.cancelAudioAnalysis().catch(() => undefined)"
-          @cancel-subtitles="() => void store.cancelSubtitlesDownload().catch(() => undefined)"
-          @drain="wf.handleDrainJob"
-          @dismiss-error="store.clearError()"
-          @open-eta-simulation="() => wf.openEtaSimulation()"
-          @skip-task="void store.skipScanTask($event).catch(() => undefined)"
+      <OrganizerStatusBar
+        :is-busy="store.isBusy"
+        :active-job="store.activeJob"
+        :error-message="store.errorMessage"
+        :is-locked-by-other="store.isLockedByOther"
+        :is-cancelling-job="wf.isCancellingJob.value"
+        :is-cancelling-audio="store.isCancellingAudio"
+        :is-cancelling-subtitles="store.isCancellingSubtitles"
+        :is-draining-job="wf.isDrainingJob.value"
+        :can-skip-tasks="store.activeJob?.jobId === 'scan' && !store.isLockedByOther"
+        :can-inspect-eta="wf.includedQueueCount.value > 0"
+        :item-count="store.items.length"
+        :summary-text="activeJobSummaryText"
+        :phase="store.phase"
+        @cancel="wf.handleCancelJob"
+        @cancel-audio="() => void store.cancelAudioAnalysis().catch(() => undefined)"
+        @cancel-subtitles="() => void store.cancelSubtitlesDownload().catch(() => undefined)"
+        @drain="wf.handleDrainJob"
+        @dismiss-error="store.clearError()"
+        @open-eta-simulation="() => wf.openEtaSimulation()"
+        @skip-task="void store.skipScanTask($event).catch(() => undefined)"
+      />
+
+      <section class="vo-panel">
+        <QueueTable
+          id="organizer-queue-table"
+          :items="store.items"
+          :disabled="tablesDisabled"
+          :conflicts="store.preflightConflicts"
+          :conflict-resolutions="store.savedConflictResolutions"
+          :job-errors="store.lastJobErrors"
+          :subtitle-picker="wf.subtitlePicker.value"
+          :subtitle-sync-busy-by-id="store.subtitleSyncBusyById"
+          @recheck-subtitle-sync="
+            (item) => void store.recheckItemSubtitleSync(item.id).catch(() => undefined)
+          "
+          @bulk-recheck-subtitle-sync="
+            (ids) => void store.bulkRecheckSubtitleSync(ids).catch(() => undefined)
+          "
+          @bulk-repair-subtitle-sync="
+            (ids) => void store.bulkRepairSubtitleSync(ids).catch(() => undefined)
+          "
+          @search-subtitles="wf.handleSearchSubtitles"
+          @preview-subtitle="wf.handleTestSubtitleInPlayer"
+          @toggle-include="(item, inc) => wf.patchItemAndRefresh(item.id, { include: inc })"
+          @change-media-kind="
+            (item, kind: MediaKind) => wf.patchItemAndRefresh(item.id, { mediaKind: kind })
+          "
+          @change-category="
+            (item, cat: OutputCategory) => wf.patchItemAndRefresh(item.id, { category: cat })
+          "
+          @change-edition="(item, ed: string) => wf.patchItemAndRefresh(item.id, { edition: ed })"
+          @change-candidate="
+            (item, idx) =>
+              item.candidates[idx] &&
+              wf.patchItemAndRefresh(item.id, { selectedMetadata: item.candidates[idx] })
+          "
+          @search-metadata="wf.openSingleMetadataSearch"
+          @search-metadata-bulk="wf.handleOpenBulkMetadata"
+          @edit-tracks-bulk="wf.handleOpenBulkTracks"
+          @bulk-include="wf.handleBulkInclude"
+          @bulk-media-kind="wf.handleBulkMediaKind"
+          @bulk-category="wf.handleBulkCategory"
+          @change-audio-normalization="
+            (item, audioNormalization: AudioNormalizationConfig) =>
+              store.patchItem(item.id, { audioNormalization })
+          "
+          @bulk-audio-normalization="wf.handleBulkAudioNormalization"
+          @inspect-tracks="(item, mode) => wf.openSingleTrackInspector(item, mode)"
+          @open-conflict-modal="wf.handleOpenOrganizerConflictModal"
+          @resolve-all-conflicts="wf.handleResolveAllConflicts"
         />
+      </section>
+    </div>
 
-        <section class="vo-panel">
-          <QueueTable
-            id="organizer-queue-table"
-            :items="store.items"
-            :disabled="tablesDisabled"
-            :conflicts="store.preflightConflicts"
-            :conflict-resolutions="store.savedConflictResolutions"
-            :job-errors="store.lastJobErrors"
-            :subtitle-picker="wf.subtitlePicker.value"
-            :subtitle-sync-busy-by-id="store.subtitleSyncBusyById"
-            @recheck-subtitle-sync="
-              (item) => void store.recheckItemSubtitleSync(item.id).catch(() => undefined)
-            "
-            @bulk-recheck-subtitle-sync="
-              (ids) => void store.bulkRecheckSubtitleSync(ids).catch(() => undefined)
-            "
-            @bulk-repair-subtitle-sync="
-              (ids) => void store.bulkRepairSubtitleSync(ids).catch(() => undefined)
-            "
-            @search-subtitles="wf.handleSearchSubtitles"
-            @preview-subtitle="wf.handleTestSubtitleInPlayer"
-            @toggle-include="(item, inc) => wf.patchItemAndRefresh(item.id, { include: inc })"
-            @change-media-kind="
-              (item, kind: MediaKind) => wf.patchItemAndRefresh(item.id, { mediaKind: kind })
-            "
-            @change-category="
-              (item, cat: OutputCategory) => wf.patchItemAndRefresh(item.id, { category: cat })
-            "
-            @change-edition="(item, ed: string) => wf.patchItemAndRefresh(item.id, { edition: ed })"
-            @change-candidate="
-              (item, idx) =>
-                item.candidates[idx] &&
-                wf.patchItemAndRefresh(item.id, { selectedMetadata: item.candidates[idx] })
-            "
-            @search-metadata="wf.openSingleMetadataSearch"
-            @search-metadata-bulk="wf.handleOpenBulkMetadata"
-            @edit-tracks-bulk="wf.handleOpenBulkTracks"
-            @bulk-include="wf.handleBulkInclude"
-            @bulk-media-kind="wf.handleBulkMediaKind"
-            @bulk-category="wf.handleBulkCategory"
-            @change-audio-normalization="
-              (item, audioNormalization: AudioNormalizationConfig) =>
-                store.patchItem(item.id, { audioNormalization })
-            "
-            @bulk-audio-normalization="wf.handleBulkAudioNormalization"
-            @inspect-tracks="(item, mode) => wf.openSingleTrackInspector(item, mode)"
-            @open-conflict-modal="wf.handleOpenOrganizerConflictModal"
-            @resolve-all-conflicts="wf.handleResolveAllConflicts"
-          />
-        </section>
-      </template>
-
+    <div
+      id="verifier-panel"
+      ref="verifierPanelRef"
+      class="vo-workspace-tab"
+      :class="{ 'vo-tabpanel--inactive': activeTab !== 'verifier' }"
+      role="tabpanel"
+      aria-labelledby="verifier-tab"
+      :inert="activeTab !== 'verifier'"
+      :aria-hidden="activeTab !== 'verifier' || undefined"
+    >
       <VerifierView
-        v-else-if="activeTab === 'verifier'"
         :state="store.verifierState"
         :disabled="tablesDisabled"
         :conflict-resolutions="wf.verifierConflictResolutions.value"
@@ -363,9 +380,19 @@ const activeJobSummaryText = computed<string>(() => {
         @resolve-conflict="wf.handleResolveVerifierConflict"
         @open-eta-simulation="() => wf.openEtaSimulation(selectedExecutableVerifierIds)"
       />
+    </div>
 
+    <div
+      id="subtitles-panel"
+      ref="subtitlesPanelRef"
+      class="vo-workspace-tab"
+      :class="{ 'vo-tabpanel--inactive': activeTab !== 'subtitles' }"
+      role="tabpanel"
+      aria-labelledby="subtitles-tab"
+      :inert="activeTab !== 'subtitles'"
+      :aria-hidden="activeTab !== 'subtitles' || undefined"
+    >
       <SubtitlesPanel
-        v-else
         :providers="store.subtitleProviders"
         :app-time-zone="store.appTimeZone"
         :disabled="store.isInitializing || store.isLockedByOther"
@@ -378,7 +405,7 @@ const activeJobSummaryText = computed<string>(() => {
         "
       />
     </div>
-  </Transition>
+  </div>
 
   <div ref="logsContainerRef">
     <ServerLogsPanel
@@ -398,10 +425,23 @@ const activeJobSummaryText = computed<string>(() => {
 </template>
 
 <style scoped lang="scss">
+.vo-workspace-tabs-stage {
+  display: grid;
+  min-inline-size: 0;
+}
+
 .vo-workspace-tab {
   display: grid;
+  align-content: start;
   gap: var(--vo-space-3);
-  min-width: 0;
+  grid-area: 1 / 1;
+  min-inline-size: 0;
+}
+
+.vo-tabpanel--inactive {
+  visibility: hidden;
+  pointer-events: none;
+  content-visibility: hidden;
 }
 
 .vo-panel {

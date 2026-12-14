@@ -219,23 +219,54 @@ export function parseProviderReference(raw: string): ParsedProviderReference {
   return {};
 }
 
-/** Deduplicates metadata candidates across providers while preserving priority order. */
+function areCandidateIdsCompatible(a: MetadataCandidate, b: MetadataCandidate): boolean {
+  if (a.imdbId && b.imdbId && a.imdbId.toLowerCase() !== b.imdbId.toLowerCase()) {
+    return false;
+  }
+  if (a.tvdbId && b.tvdbId && a.tvdbId !== b.tvdbId) {
+    return false;
+  }
+  if (a.tmdbId && b.tmdbId && a.tmdbId !== b.tmdbId) {
+    return false;
+  }
+  return true;
+}
+
+/** Deduplicates metadata candidates across providers while preserving priority order and merging compatible IDs. */
 export function mergeDeduplicatedCandidates(
   ...lists: readonly (readonly MetadataCandidate[])[]
 ): MetadataCandidate[] {
-  const seen = new Set<string>();
+  const byTitleYear = new Map<string, number[]>();
   const merged: MetadataCandidate[] = [];
   for (const list of lists) {
     for (const cand of list) {
       const normalizedTitle = cand.title.trim().toLowerCase();
       const yearPart = cand.year !== undefined ? String(cand.year) : '';
-      const imdbPart = cand.imdbId?.toLowerCase() ?? '';
-      const tvdbPart = cand.tvdbId ?? '';
-      const tmdbPart = cand.tmdbId ?? '';
-      const key = `${normalizedTitle}|${yearPart}|${imdbPart}|${tvdbPart}|${tmdbPart}`;
-      if (!seen.has(key)) {
-        seen.add(key);
+      const groupKey = `${normalizedTitle}|${yearPart}`;
+      const existingIndices = byTitleYear.get(groupKey) ?? [];
+      let mergedIntoExisting = false;
+
+      for (const idx of existingIndices) {
+        const existing = merged[idx]!;
+        if (areCandidateIdsCompatible(existing, cand)) {
+          merged[idx] = {
+            ...existing,
+            imdbId: existing.imdbId ?? cand.imdbId,
+            tvdbId: existing.tvdbId ?? cand.tvdbId,
+            tmdbId: existing.tmdbId ?? cand.tmdbId,
+            isAnimated: existing.isAnimated ?? cand.isAnimated,
+            presentInLibrary: existing.presentInLibrary ?? cand.presentInLibrary,
+            overview: existing.overview ?? cand.overview
+          };
+          mergedIntoExisting = true;
+          break;
+        }
+      }
+
+      if (!mergedIntoExisting) {
+        const newIdx = merged.length;
         merged.push(cand);
+        byTitleYear.set(groupKey, [...existingIndices, newIdx]);
       }
     }
   }

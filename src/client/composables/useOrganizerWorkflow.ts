@@ -138,6 +138,7 @@ export interface OrganizerWorkflow {
     episodeOrder: EpisodeOrderMode,
     candidates?: readonly MetadataCandidate[]
   ): Promise<void>;
+  handleCacheMetadataCandidates(candidates: readonly MetadataCandidate[]): Promise<void>;
   handleCancelJob(): Promise<void>;
   handleDrainJob(): Promise<void>;
   handleForceUnlock(): Promise<void>;
@@ -440,6 +441,15 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     });
   }
 
+  async function handleCacheMetadataCandidates(
+    candidates: readonly MetadataCandidate[]
+  ): Promise<void> {
+    if (bulkSearchingItems.value || !searchingItem.value || candidates.length === 0) {
+      return;
+    }
+    await store.patchItem(searchingItem.value.id, { candidates });
+  }
+
   async function handleApplyMetadata(
     candidate: MetadataCandidate,
     episodeOrder: EpisodeOrderMode,
@@ -633,6 +643,7 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     handleBulkCategory,
     handleBulkAudioNormalization,
     handleApplyMetadata,
+    handleCacheMetadataCandidates,
     handleCancelJob,
     handleDrainJob,
     handleForceUnlock,

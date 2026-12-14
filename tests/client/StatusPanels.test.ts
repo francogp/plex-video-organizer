@@ -5,6 +5,7 @@ import { defineComponent, h, nextTick, ref } from 'vue';
 
 import AppHeader from '../../src/client/components/AppHeader.vue';
 import OrganizerStatusBar from '../../src/client/components/OrganizerStatusBar.vue';
+import OrganizerWorkspace from '../../src/client/components/OrganizerWorkspace.vue';
 import OverallProgressBar from '../../src/client/components/OverallProgressBar.vue';
 import ParallelTasksList from '../../src/client/components/ParallelTasksList.vue';
 import ServerLogsPanel from '../../src/client/components/ServerLogsPanel.vue';
@@ -13,7 +14,13 @@ import {
   getPhaseFallbackStage,
   parseTaskDisplay
 } from '../../src/client/utils/progressDisplay.ts';
-import { asItemId, asJobId, type ActiveParallelTask } from '../../src/domain/types.ts';
+import {
+  asClientId,
+  asItemId,
+  asJobId,
+  type ActiveParallelTask,
+  type ScannedItem
+} from '../../src/domain/types.ts';
 
 describe('StatusPanels', () => {
   it('ParallelTasksList renders nothing when empty and renders task rows with percentages', () => {
@@ -853,5 +860,181 @@ describe('StatusPanels', () => {
     await cancelAudioBtn.trigger('click');
     expect(wrapper.emitted('cancel-audio')).toHaveLength(1);
     wrapper.unmount();
+  });
+
+  it('OrganizerWorkspace keeps tabpanels persistent with inert and preserves Showing 1 of 1 across tab switches', async () => {
+    const item: ScannedItem = {
+      id: asItemId('item-1'),
+      sourcePath: '/input/Movie.2024.mkv',
+      relativePath: 'Movie.2024.mkv',
+      fileName: 'Movie.2024.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      parsedTitle: 'Movie',
+      parsedYear: 2024,
+      episodeOrder: 'aired',
+      include: true,
+      tags: [],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 120,
+        sizeBytes: 1024,
+        bitrateBps: 500000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      candidates: [],
+      warnings: []
+    };
+
+    const store = {
+      phase: 'PROCESSING',
+      clientId: asClientId('c1'),
+      theme: 'dark',
+      lockOwnerClientId: asClientId('c1'),
+      mountPaths: {
+        moviesDir: '/movies',
+        documentariesDir: '/docs',
+        animatedMoviesDir: '/anim-movies',
+        tvShowsDir: '/tv',
+        animatedSeriesDir: '/anim-tv'
+      },
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      canProcessQueue: true,
+      connectionStatus: 'connected',
+      activeJob: {
+        jobId: asJobId('job-1'),
+        totalItems: 1,
+        completedItems: 0,
+        currentPercent: 50,
+        stageLabel: 'Processing',
+        activeTasks: []
+      },
+      errorMessage: null,
+      lastJobErrors: [],
+      errorToast: { visible: false, message: '' },
+      isInitializing: false,
+      isLockedByOther: false,
+      isBusy: true,
+      isCancellingAudio: false,
+      isCancellingSubtitles: false,
+      appTimeZone: 'UTC',
+      subtitleProviders: [],
+      refreshingSubtitleProviders: false,
+      logs: [],
+      items: [item],
+      verifierState: {
+        scanning: false,
+        fixing: false,
+        scannedAt: null,
+        entries: [],
+        summary: { total: 0, issues: 0, compliant: 0, fixable: 0, skipped: 0 },
+        lastError: null
+      },
+      toggleTheme: vi.fn(),
+      startScan: vi.fn(async () => {}),
+      scanVerifier: vi.fn(async () => {}),
+      setPreferredLanguages: vi.fn(async () => {}),
+      setAudioPreferredLanguages: vi.fn(async () => {}),
+      clearError: vi.fn(),
+      dismissErrorToast: vi.fn(),
+      skipScanTask: vi.fn(async () => {}),
+      cancelAudioAnalysis: vi.fn(async () => {}),
+      cancelSubtitlesDownload: vi.fn(async () => {}),
+      refreshSubtitleProviders: vi.fn(async () => {}),
+      setSubtitleProviderEnabled: vi.fn(async () => {}),
+      setSubtitleProviderOrder: vi.fn(async () => {}),
+      clearVerifierErrors: vi.fn(),
+      clearLogs: vi.fn(async () => {}),
+      patchItem: vi.fn(async () => {}),
+      bulkPatchItems: vi.fn(async () => {}),
+      cancelJob: vi.fn(async () => {}),
+      drainJob: vi.fn(async () => {}),
+      resolveConflicts: vi.fn(async () => {}),
+      searchMetadata: vi.fn(async () => []),
+      searchSubtitles: vi.fn(async () => []),
+      downloadSubtitle: vi.fn(async () => ({}) as never),
+      deleteSubtitle: vi.fn(async () => {}),
+      recheckItemSubtitleSync: vi.fn(async () => {}),
+      repairItemSubtitleSync: vi.fn(async () => {}),
+      bulkRecheckSubtitleSync: vi.fn(async () => {}),
+      bulkRepairSubtitleSync: vi.fn(async () => {}),
+      ignoreItemSubtitleSync: vi.fn(async () => {}),
+      resolveVerifierConflicts: vi.fn(async () => {}),
+      fixVerifier: vi.fn(async () => {}),
+      refreshQueue: vi.fn(async () => {}),
+      fetchEtaSimulation: vi.fn(async () => ({}) as never)
+    };
+
+    const wrapper = mount(OrganizerWorkspace, {
+      props: { appSemver: '1.12.1', store },
+      global: {
+        stubs: {
+          AppHeader: true,
+          OrganizerModals: true,
+          ServerLogsPanel: true,
+          ErrorToast: true,
+          SubtitlesPanel: true,
+          VerifierView: true
+        }
+      }
+    });
+
+    await nextTick();
+    const orgPanel = wrapper.find('#organizer-panel');
+    const subPanel = wrapper.find('#subtitles-panel');
+    expect(orgPanel.exists()).toBe(true);
+    expect(subPanel.exists()).toBe(true);
+    expect(orgPanel.attributes('inert')).toBeUndefined();
+    expect(subPanel.attributes('inert')).toBeDefined();
+    expect(wrapper.text()).toContain('Showing 1 of 1');
+    expect(wrapper.find('.vo-progress__overall-row').exists()).toBe(true);
+
+    const scroller = wrapper.find('.vo-vtable-scroll').element as HTMLElement;
+    scroller.scrollTop = 240;
+
+    const matchMediaSpy = vi
+      .spyOn(globalThis, 'matchMedia')
+      .mockImplementation((query: string) => ({
+        matches: query.includes('prefers-reduced-motion'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }));
+
+    try {
+      const vm = wrapper.vm as unknown as { activeTab: 'organizer' | 'verifier' | 'subtitles' };
+      vm.activeTab = 'subtitles';
+      await nextTick();
+      expect(orgPanel.classes()).toContain('vo-tabpanel--inactive');
+      expect(orgPanel.attributes('inert')).toBeDefined();
+      expect(subPanel.classes()).not.toContain('vo-tabpanel--inactive');
+
+      vm.activeTab = 'organizer';
+      await nextTick();
+      expect(orgPanel.classes()).not.toContain('vo-tabpanel--inactive');
+      expect(scroller.scrollTop).toBe(240);
+      expect((orgPanel.element as HTMLElement).style.transform).toBe('');
+      expect((orgPanel.element as HTMLElement).style.opacity).toBe('');
+      expect(wrapper.text()).toContain('Showing 1 of 1');
+      expect(wrapper.find('.vo-progress__overall-row').exists()).toBe(true);
+      wrapper.unmount();
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 });

@@ -1117,5 +1117,20 @@ describe('QueueTable', () => {
     expect(rows[1]?.find('.vo-sync-bars--compact').exists()).toBe(true);
     expect(rows[1]?.findAll('.vo-sync-bar__fill--none')).toHaveLength(5);
     expect(rows[1]?.text()).toContain('Unverified');
+
+    const checkWithSpa = rows[0]?.find('#subs-check-synced-bars-1');
+    expect((checkWithSpa?.element as HTMLButtonElement | undefined)?.disabled).toBe(false);
+
+    const noSpaWrapper = mount(QueueTable, {
+      props: {
+        items: [SAMPLE_ITEM],
+        disabled: false
+      }
+    });
+    const checkWithoutSpa = noSpaWrapper.find('#subs-check-item-1');
+    expect((checkWithoutSpa.element as HTMLButtonElement).disabled).toBe(true);
+    expect(checkWithoutSpa.attributes('title')).toBe(
+      'No external Spanish subtitle available to verify sync'
+    );
   });
 });

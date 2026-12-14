@@ -22,6 +22,7 @@ export interface SubtitlesCellSummary {
   readonly missingSpanishSubs: boolean;
   readonly skipAutoSubtitles?: boolean;
   readonly hasAnyExternalSub: boolean;
+  readonly hasActiveSpaSub: boolean;
   readonly canFindSubtitles: boolean;
   readonly isSearchingSubtitles: boolean;
   readonly activeSpaOrigin?: 'auto' | 'manual';
@@ -276,8 +277,12 @@ const provenanceBadge = computed<string | null>(() => {
           :id="`subs-check-${props.item.id}`"
           type="button"
           class="vo-btn vo-btn--secondary vo-sub-tile"
-          :disabled="props.disabled || Boolean(props.syncState)"
-          :title="`Verify subtitle sync for ${props.item.fileName}`"
+          :disabled="props.disabled || Boolean(props.syncState) || !props.summary.hasActiveSpaSub"
+          :title="
+            props.summary.hasActiveSpaSub
+              ? `Verify subtitle sync for ${props.item.fileName}`
+              : 'No external Spanish subtitle available to verify sync'
+          "
           @click="emit('recheck-subtitle-sync', props.item)"
         >
           <span v-if="props.syncState === 'queued'" class="vo-sub-tile__icon" aria-hidden="true"

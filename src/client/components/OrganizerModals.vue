@@ -20,6 +20,7 @@ defineProps<{
     :search-fn="store.searchMetadata"
     @close="workflow.closeSearchModal"
     @apply="workflow.handleApplyMetadata"
+    @cache-candidates="workflow.handleCacheMetadataCandidates"
   />
 
   <TrackInspectorModal

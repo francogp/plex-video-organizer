@@ -224,7 +224,8 @@ describe('JobRunner execution pipeline', () => {
     expect(
       progressEvents.some(
         (evt) =>
-          evt.stageLabel?.startsWith('Analyzing audio') &&
+          (evt.stageLabel?.startsWith('Analyzing audio') ||
+            evt.secondaryProgress?.label.startsWith('Analyzing audio')) &&
           evt.activeTasks.length > 0 &&
           evt.activeTasks.every((task) => typeof task.slot === 'number' && task.fileName.length > 0)
       )
@@ -2607,14 +2608,11 @@ describe('JobRunner execution pipeline', () => {
       });
       expect(searched[0]?.title).toBe('Even the Student Council Has Its Holes!');
       expect(searched[0]?.source).toBe('tvdb');
+      expect(searched[0]?.imdbId).toBe('tt43650242');
+      expect(searched[0]?.tvdbId).toBe('463051');
       expect(searched[0]?.presentInLibrary).toBe('animated-series');
-      expect(searched[1]?.title).toBe('Even the Student Council Has Its Holes!');
-      expect(searched[1]?.source).toBe('tvmaze');
-      expect(searched[1]?.presentInLibrary).toBe('animated-series');
-      const altResult = searched.find(
-        (c) => c.title === 'There Is Also a Hole in the Student Organization!'
-      );
-      expect(altResult?.presentInLibrary).toBeUndefined();
+      expect(searched[1]?.title).toBe('There Is Also a Hole in the Student Organization!');
+      expect(searched[1]?.presentInLibrary).toBeUndefined();
     } finally {
       if (prevSearchTvShows) {
         vi.mocked(tvdbMod.searchTvShows).mockImplementation(prevSearchTvShows);
@@ -2799,6 +2797,49 @@ describe('JobRunner execution pipeline', () => {
         vi.mocked(tvdbMod.searchTvShows).mockImplementation(prevSearchTvShows);
       }
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('throws SubtitleSyncValidationError (HTTP 422) on recheckItemSubtitleSync when item has no active Spanish subtitle', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-recheck-nosub-'));
+    try {
+      const inputDir = path.join(tmpDir, 'input');
+      const outputDir = path.join(tmpDir, 'output');
+      const configDir = path.join(tmpDir, 'config');
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(outputDir, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+      await fs.writeFile(path.join(inputDir, 'Anime.S01E09.mkv'), 'video');
+
+      const ffmpegMod = await import('../../src/server/services/media/ffmpegRunner.ts');
+      vi.mocked(ffmpegMod.probeMedia).mockResolvedValue(MOCK_PROBE);
+      const { JobRunner } = await import('../../src/server/services/jobRunner.ts');
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: outputDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: outputDir,
+        OUTPUT_TV_SHOWS_DIR: outputDir,
+        OUTPUT_ANIMATED_SERIES_DIR: outputDir
+      });
+      const runner = new JobRunner(cfg);
+      await runner.init();
+
+      const clientId = asClientId('c1:recheck-nosub');
+      runner.startScan(clientId);
+      await vi.waitFor(() => {
+        expect(runner.getState().phase).toBe('READY');
+      });
+
+      const item = runner.getState().items[0];
+      expect(item).toBeDefined();
+      const { SubtitleSyncValidationError } =
+        await import('../../src/server/services/subtitles/subtitleSyncService.ts');
+      await expect(
+        runner.recheckItemSubtitleSync(clientId, runner.getState().revision, item!.id)
+      ).rejects.toBeInstanceOf(SubtitleSyncValidationError);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

@@ -28,6 +28,10 @@ Project Maintainers and AI Engineering Agents.
 
 - Run `npm run test:coverage` and `npm run auditor:lint` after changes.
 
+## Key Files
+
+- [playwright.config.ts](playwright.config.ts): Playwright E2E configuration for tab-switch performance and SSE simulation tests.
+
 ## Child DOX Index
 
 - [deploy/AGENTS.md](deploy/AGENTS.md): Docker production deployment helpers (`deploy-install.sh`, `deploy-update.sh`).

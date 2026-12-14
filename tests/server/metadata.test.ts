@@ -954,4 +954,49 @@ describe('metadata clients', () => {
       /retry-after: 2m \(reset at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)/
     );
   });
+
+  it('prefers non-alias canonical TVDB translation over an earlier isAlias entry', async () => {
+    const aliasFetch = (async (input: string | URL | Request) => {
+      const url = getFetchUrl(input);
+      if (url.endsWith('/login')) {
+        return new Response(JSON.stringify({ data: { token: 'tok-alias' } }), { status: 200 });
+      }
+      if (url.includes('/series/463051/extended')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 463051,
+              name: '生徒会にも穴はある！',
+              year: '2026',
+              remoteIds: [{ sourceName: 'IMDB', id: 'tt43650242' }],
+              translations: {
+                nameTranslations: [
+                  {
+                    language: 'eng',
+                    name: 'There Is Also a Hole in the Student Organization!',
+                    isAlias: true
+                  },
+                  {
+                    language: 'eng',
+                    name: 'Even the Student Council Has Its Holes!',
+                    isAlias: false,
+                    isPrimary: true
+                  }
+                ]
+              }
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const found = await lookupSeriesByTvdbId(asTvdbId('463051'), 'tvdb-key', aliasFetch, {
+      preferredLanguages: ['eng', 'spa', 'native']
+    });
+    expect(found?.title).toBe('Even the Student Council Has Its Holes!');
+    expect(found?.imdbId).toBe('tt43650242');
+    expect(found?.tvdbId).toBe('463051');
+  });
 });

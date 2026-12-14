@@ -258,7 +258,8 @@ class TvdbProvider extends BaseMetadataProvider {
       if (lang === 'native') {
         return nativeTitle;
       }
-      let fallbackForLang: string | undefined;
+      let fallbackCanonical: string | undefined;
+      let fallbackAlias: string | undefined;
       for (const entry of list) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           continue;
@@ -266,14 +267,21 @@ class TvdbProvider extends BaseMetadataProvider {
         const entryLang = Reflect.get(entry, 'language');
         const entryName = Reflect.get(entry, 'name');
         if (entryLang === lang && typeof entryName === 'string' && entryName.trim()) {
-          if (Reflect.get(entry, 'isPrimary') === true) {
-            return entryName.trim();
+          const cleanName = entryName.trim();
+          const isAlias = Reflect.get(entry, 'isAlias') === true;
+          if (!isAlias && Reflect.get(entry, 'isPrimary') === true) {
+            return cleanName;
           }
-          fallbackForLang ??= entryName.trim();
+          if (!isAlias) {
+            fallbackCanonical ??= cleanName;
+          } else {
+            fallbackAlias ??= cleanName;
+          }
         }
       }
-      if (fallbackForLang) {
-        return fallbackForLang;
+      const resolved = fallbackCanonical ?? fallbackAlias;
+      if (resolved) {
+        return resolved;
       }
     }
     return nativeTitle;
@@ -640,7 +648,7 @@ export async function lookupSeriesByTvdbId(
   options?: MetadataLookupOptions
 ): Promise<MetadataCandidate | undefined> {
   const langs = resolvePreferredLanguages(options?.preferredLanguages);
-  const cacheKey = `${tvdbId}:${tvdbApiKey ? `tvdb:${langs.join(',')}` : 'tvmaze'}`;
+  const cacheKey = `${tvdbId}:${tvdbApiKey ? `tvdb2:${langs.join(',')}` : 'tvmaze'}`;
   try {
     return await tvCache.cacheSeriesById(cacheKey, fetchImpl, async () => {
       const found = await runProviderChain<MetadataCandidate | undefined>(

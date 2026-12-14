@@ -488,10 +488,14 @@ describe('Client Modals & App', () => {
       }
     });
 
+    await flushPromises();
+    expect(searchFn).not.toHaveBeenCalled();
+
     await wrapper.find('.vo-btn--primary').trigger('click');
     await flushPromises();
-    expect(searchFn).toHaveBeenCalled();
+    expect(searchFn).toHaveBeenCalledTimes(1);
     expect(wrapper.text()).toContain('Andor');
+    expect(wrapper.emitted('cache-candidates')?.[0]?.[0]).toHaveLength(1);
     expect(wrapper.find('a.vo-provider-link--tvdb').attributes('href')).toContain('416744');
     expect(wrapper.find('.vo-result-item__title-row').text()).not.toContain('· tvdb');
     const resultBtn = wrapper.find('.vo-result-item button');
@@ -1480,8 +1484,7 @@ describe('Client Modals & App', () => {
     const enterTabEl = document.createElement('div');
     const leavePanelEl = document.createElement('div');
     const leaveToastEl = document.createElement('div');
-    const leaveTabEl = document.createElement('div');
-    root.append(enterPanelEl, enterToastEl, enterTabEl, leavePanelEl, leaveToastEl, leaveTabEl);
+    root.append(enterPanelEl, enterToastEl, enterTabEl, leavePanelEl, leaveToastEl);
     let doneCount = 0;
     const onDone = (): void => {
       doneCount += 1;
@@ -1493,7 +1496,8 @@ describe('Client Modals & App', () => {
     motionMod.animateToastEnter(enterToastEl, onDone);
     motionMod.animateToastLeave(leaveToastEl, onDone);
     motionMod.animateTabViewEnter(enterTabEl, onDone, 1);
-    motionMod.animateTabViewLeave(leaveTabEl, onDone, -1);
+    motionMod.resetTabViewMotion(enterTabEl);
+    motionMod.animateTabViewEnter(enterTabEl, onDone, 1);
     motionMod.animateStaggerList(modalBody, 'div');
     motionMod.animateGanttSegments(ganttWrap);
     const { default: gsap } = await import('gsap');
@@ -1501,7 +1505,7 @@ describe('Client Modals & App', () => {
     await vi.waitFor(
       () => {
         gsap.globalTimeline.progress(1);
-        expect(doneCount).toBe(8);
+        expect(doneCount).toBe(7);
         expect(header.style.opacity).toBe('');
         expect(panel.style.opacity).toBe('');
       },

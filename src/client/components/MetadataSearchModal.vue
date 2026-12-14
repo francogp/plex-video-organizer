@@ -36,6 +36,7 @@ const emit = defineEmits<{
     episodeOrder: EpisodeOrderMode,
     candidates: readonly MetadataCandidate[]
   ): void;
+  (e: 'cache-candidates', candidates: readonly MetadataCandidate[]): void;
 }>();
 
 const query = ref('');
@@ -46,11 +47,14 @@ const episodeOrder = ref<EpisodeOrderMode>('aired');
 const results = ref<readonly MetadataCandidate[]>([]);
 const searching = ref(false);
 const errorText = ref<string | null>(null);
+let searchSeq = 0;
 
 watch(
   () => props.item,
   (next): void => {
     if (!next) {
+      searchSeq += 1;
+      searching.value = false;
       return;
     }
     query.value = next.selectedMetadata?.title ?? next.parsedTitle;
@@ -84,6 +88,8 @@ async function handleSearch(): Promise<void> {
   if (!props.item) {
     return;
   }
+  const targetItemId = props.item.id;
+  const seq = ++searchSeq;
   searching.value = true;
   errorText.value = null;
   try {
@@ -96,11 +102,22 @@ async function handleSearch(): Promise<void> {
       tvdbId: tvdbInput.value.trim() || undefined,
       episodeOrder: episodeOrder.value
     });
-    results.value = mergeDeduplicatedCandidates(fetched, results.value);
+    if (seq !== searchSeq || props.item?.id !== targetItemId) {
+      return;
+    }
+    const safeFetched = Array.isArray(fetched) ? fetched : [];
+    results.value = mergeDeduplicatedCandidates(safeFetched, results.value);
+    if (results.value.length > 0) {
+      emit('cache-candidates', results.value);
+    }
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err);
+    if (seq === searchSeq && props.item?.id === targetItemId) {
+      errorText.value = err instanceof Error ? err.message : String(err);
+    }
   } finally {
-    searching.value = false;
+    if (seq === searchSeq) {
+      searching.value = false;
+    }
   }
 }
 

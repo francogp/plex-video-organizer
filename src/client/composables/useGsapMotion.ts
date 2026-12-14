@@ -301,8 +301,20 @@ export function animateToastLeave(el: Element, done: () => void): void {
   );
 }
 
-/** Vue `<Transition>` directional enter hook for workspace tab switches. */
-export function animateTabViewEnter(el: Element, done: () => void, direction: -1 | 1): void {
+/** Resets any active GSAP tween or residual inline motion styles on a tab panel. */
+export function resetTabViewMotion(el: Element | null): void {
+  const target = el ? resolveHtmlElement(el) : null;
+  if (target) {
+    clearTargetMotion(target);
+  }
+}
+
+/** Directional enter tween for workspace tab switches. */
+export function animateTabViewEnter(
+  el: Element,
+  done: () => void = () => {},
+  direction: -1 | 1 = 1
+): void {
   runEnterTween(
     el,
     { opacity: 0, x: direction * TAB_SLIDE_X_PX },
@@ -312,20 +324,6 @@ export function animateTabViewEnter(el: Element, done: () => void, direction: -1
       duration: TAB_DURATION_SEC,
       ease: 'power2.out',
       clearProps: 'transform,opacity,visibility,willChange'
-    },
-    done
-  );
-}
-
-/** Vue `<Transition>` directional leave hook for workspace tab switches. */
-export function animateTabViewLeave(el: Element, done: () => void, direction: -1 | 1): void {
-  runLeaveTween(
-    el,
-    {
-      autoAlpha: 0,
-      x: -direction * TAB_SLIDE_X_PX,
-      duration: PANEL_DURATION_OUT_SEC,
-      ease: 'power2.in'
     },
     done
   );

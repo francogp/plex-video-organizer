@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { animatePanelEnter, animatePanelLeave } from '../composables/useGsapMotion.ts';
-
 const props = withDefaults(
   defineProps<{
     readonly label: string;
@@ -15,19 +13,17 @@ const props = withDefaults(
 </script>
 
 <template>
-  <Transition appear :css="false" @enter="animatePanelEnter" @leave="animatePanelLeave">
-    <div class="vo-progress__overall-row">
-      <span class="vo-progress__bar-tag vo-mono">{{ props.label }}</span>
-      <progress
-        v-if="!props.indeterminate && props.percent !== undefined"
-        class="vo-progress__bar"
-        :value="props.percent"
-        max="100"
-        :aria-label="props.label"
-      />
-      <progress v-else class="vo-progress__bar" :aria-label="props.label" />
-    </div>
-  </Transition>
+  <div class="vo-progress__overall-row">
+    <span class="vo-progress__bar-tag vo-mono">{{ props.label }}</span>
+    <progress
+      v-if="!props.indeterminate && props.percent !== undefined"
+      class="vo-progress__bar"
+      :value="props.percent"
+      max="100"
+      :aria-label="props.label"
+    />
+    <progress v-else class="vo-progress__bar" :aria-label="props.label" />
+  </div>
 </template>
 
 <style scoped lang="scss">

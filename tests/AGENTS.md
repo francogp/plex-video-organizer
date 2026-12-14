@@ -33,6 +33,8 @@ Project Maintainers and QA Engineering Agents.
 - [client/tableColumns.test.ts](client/tableColumns.test.ts): Table column definitions and visibility preference tests.
 - [client/tableQueryCore.test.ts](client/tableQueryCore.test.ts): Table filtering, sorting, and query core tests.
 - [client/tableVirtualizer.test.ts](client/tableVirtualizer.test.ts): Virtualized table row measurement and windowing tests.
+- [client/useTableWorker.test.ts](client/useTableWorker.test.ts): `useTableWorker` synchronous fast path (`< 200`) and lazy Worker dispatch tests.
+- [e2e/tabSwitchPerformance.e2e.ts](e2e/tabSwitchPerformance.e2e.ts): Playwright SSE simulation & tab-switch performance/GSAP tests.
 - [client/organizerStore.test.ts](client/organizerStore.test.ts): Pinia store state, API requests, and SSE handler tests.
 - [client/Modals.test.ts](client/Modals.test.ts): `ConflictResolutionModal.vue`, `TrackInspectorModal.vue`, `App.vue`, and `useGsapMotion` tests.
 
@@ -48,5 +50,6 @@ Project Maintainers and QA Engineering Agents.
 
 - [client/AGENTS.md](client/AGENTS.md): Frontend component, store, and modal tests.
 - [domain/AGENTS.md](domain/AGENTS.md): Pure Plex domain formatter and verifier tests.
+- [e2e/AGENTS.md](e2e/AGENTS.md): Playwright E2E performance and simulation tests.
 - [fixtures/AGENTS.md](fixtures/AGENTS.md): Shared verifier test fixtures.
 - [server/AGENTS.md](server/AGENTS.md): Backend service and HTTP/SSE route tests.
