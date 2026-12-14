@@ -198,7 +198,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(2);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(3);
     }
   );
 
@@ -470,6 +470,92 @@ describe('subtitleSyncService', () => {
     const res = await verifyItemSubtitleSync(animeItem, config, db, { bypassCache: true });
     expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(1);
     expect(mockExtractEmbeddedTextSubtitle.mock.calls[0]?.[1]).toBe(3);
+    expect(res.report?.referenceSource).toBe('embedded_text');
+    expect(res.report?.classification).toBe('OK');
+  });
+
+  it('rejects sparse genuine forced track in Stage 2 and falls back to Tier 3 direct_audio_fc', async () => {
+    await fs.writeFile(spaPath, buildDialogueSrt(220, 0));
+    mockExtractEmbeddedTextSubtitle.mockResolvedValue(buildDialogueSrt(8, 0));
+
+    const timeline = new Float32Array(3600 * 10);
+    let cursor = 20;
+    for (let i = 0; i < 220; i++) {
+      const gap = 4 + ((i * 7 + (i % 5) * 3) % 19);
+      const dur = 1.4 + ((i * 3) % 5) * 0.4;
+      const startBin = Math.floor(cursor * 10);
+      const endBin = Math.floor((cursor + dur) * 10);
+      for (let b = startBin; b <= endBin && b < timeline.length; b++) {
+        timeline[b] = 0.8;
+      }
+      cursor += dur + gap;
+    }
+    mockExtractVocalEnergyEnvelope.mockResolvedValue(timeline);
+
+    const forcedOnlyItem = makeItem({
+      probe: {
+        ...makeItem().probe,
+        subtitleStreams: [
+          {
+            index: 2,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            title: 'English (Forced)',
+            isForced: true,
+            isHearingImpaired: false
+          }
+        ]
+      }
+    });
+
+    const res = await verifyItemSubtitleSync(forcedOnlyItem, config, db, { bypassCache: true });
+    expect(res.report?.referenceSource).toBe('direct_audio_fc');
+    expect(res.report?.classification).toBe('OK');
+  });
+
+  it('rejects sparse untitled non-forced track in Stage 2 and continues to forced full-dialogue track', async () => {
+    await fs.writeFile(spaPath, buildDialogueSrt(220, 0));
+    mockExtractEmbeddedTextSubtitle.mockImplementation(async (_filePath, streamIdx) => {
+      if (streamIdx === 4) {
+        return buildDialogueSrt(8, 0);
+      }
+      if (streamIdx === 3) {
+        return buildDialogueSrt(220, 0);
+      }
+      return '';
+    });
+
+    const untitledSparseItem = makeItem({
+      probe: {
+        ...makeItem().probe,
+        subtitleStreams: [
+          {
+            index: 3,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            title: 'English Subs',
+            isForced: true,
+            isHearingImpaired: false
+          },
+          {
+            index: 4,
+            streamOrder: 1,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            isForced: false,
+            isHearingImpaired: false
+          }
+        ]
+      }
+    });
+
+    const res = await verifyItemSubtitleSync(untitledSparseItem, config, db, {
+      bypassCache: true
+    });
+    expect(mockExtractEmbeddedTextSubtitle.mock.calls.map((c) => c[1])).toContain(4);
+    expect(mockExtractEmbeddedTextSubtitle.mock.calls.map((c) => c[1])).toContain(3);
     expect(res.report?.referenceSource).toBe('embedded_text');
     expect(res.report?.classification).toBe('OK');
   });

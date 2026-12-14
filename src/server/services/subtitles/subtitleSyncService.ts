@@ -154,7 +154,8 @@ function buildPrimaryRefLanguages(item: ScannedItem): readonly string[] {
   return result;
 }
 
-const NON_DIALOGUE_SUBTITLE_TITLE_RE = /\b(signs?|songs?|karaoke|lyrics?|commentary)\b/i;
+const NON_DIALOGUE_SUBTITLE_TITLE_RE =
+  /\b(signs?|songs?|karaoke|lyrics?|commentary|carteles?|letreros?|canciones?|comentarios?|chansons?|pancartes?)\b/i;
 
 function isNonDialogueSubtitleTitle(title?: string): boolean {
   return typeof title === 'string' && NON_DIALOGUE_SUBTITLE_TITLE_RE.test(title);
@@ -284,6 +285,9 @@ async function evaluateWindowedCueTier(
   const rawFull = await runWithStage2Slot(options, extractFull);
   const cuesFull = parseCues(rawFull);
   if (cuesFull.length < 2) {
+    return null;
+  }
+  if (hasSparseWindows(cuesFull, windows) && !hasSparseWindows(spaCues, windows)) {
     return null;
   }
   return {

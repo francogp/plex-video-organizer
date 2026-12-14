@@ -37,7 +37,7 @@ ssh -o BatchMode=yes nas-host "/usr/bin/ffmpeg -muxers 2>/dev/null | grep -i srt
 ```
 
 - If `E srt` is listed and the source subtitles are `subrip`, `-c:s copy -f srt` works at full native disk speed without needing any subtitle encoder or decoder.
-- If the source subtitles are non-SubRip text formats (`ass`, `ssa`, `webvtt`, `mov_text`) on a stripped NAS build, check for fuller binaries in `/opt/bin/ffmpeg` (Entware), MultimediaConsole, or a Docker container (`docker`), or fall back to local extraction with `CODEC_MODE=srt`.
+- If the source subtitles are non-SubRip text formats (`ass`, `ssa`, `webvtt`, `mov_text`) on a stripped NAS build (where `ffmpeg -c:s srt` fails with `Unknown encoder 'srt'`), **extract the raw tracks natively on the NAS with `-c:s copy`** into `/tmp`, compress to `.tar.gz`, download via `scp`, and convert to `.srt` locally in Node.js/Python (avoiding slow SMB video reads).
 
 ## 3. FFmpeg 8+ Stream Mapping Syntax
 
@@ -54,12 +54,14 @@ Always double-quote `"$f"`, `"$out"`, and `"$tmp"` because media filenames routi
 
 ## 5. Piping Scripts Safely from Windows to Linux SSH
 
-Do **not** pipe a PowerShell heredoc (`@' ... '@ | ssh nas-host bash -s`) directly: PowerShell prepends a UTF-8 BOM (`\ufeff`) and sends CRLF (`\r\n`) line endings, which causes `bash: line 1: \ufeffset: command not found` and syntax errors on BusyBox/Linux.
+Do **not** pipe a PowerShell heredoc (`@' ... '@ | ssh nas-host bash -s`), do **not** send inline `base64 -d` payloads to QNAP BusyBox (`base64: invalid input`), and do **not** pipe binary `tar -cf -` streams through a PowerShell pipeline (`ssh ... | tar -xf -` corrupts binary data as text lines).
 
-Instead, pipe the BOM-free LF `.sh` file through `cmd /c`:
+Instead, either pipe a BOM-free LF `.sh` file through `cmd /c` or upload `.sh` scripts and `.tar.gz` archives directly via `scp`:
 
 ```powershell
-cmd /c "type .agents\skills\subtitle-extractor\scripts\nas-extract-subtitles.sh | ssh -o BatchMode=yes nas-host \"ROOT='/share/Media/TV Shows/Show Name (Year)' CONCURRENCY=2 SUFFIX='.spa.srt' bash -s\""
+scp local_script.sh nas-host:/tmp/run.sh
+ssh nas-host "sed -i 's/\r$//' /tmp/run.sh && sh /tmp/run.sh && rm -f /tmp/run.sh"
+scp nas-host:/tmp/out.tar.gz .\out.tar.gz
 ```
 
 ## 6. Bundled NAS Script Parameters
@@ -87,3 +89,5 @@ cmd /c "type .agents\skills\subtitle-extractor\scripts\nas-extract-subtitles.sh 
 | `sh: -c: syntax error near unexpected token '('` | Unquoted spaces/parentheses in inline `ssh` command | Pass script via `bash -s` and quote `"$f"` everywhere |
 | Very slow SMB throughput (~20 MB/s) | Reading full MKVs over SMB from client PC | Run directly on NAS via SSH; use `CONCURRENCY=2` on HDDs |
 | Fake `.mkv` files under `.@__thumb` on QNAP | QNAP Multimedia Console creates thumbnail caches with `.mkv` names | Always prune `.@__thumb` in `find`: `-path '*/.@__thumb*' -prune -o` |
+| `tar.exe: Unrecognized archive format` / `base64: invalid input` | PowerShell pipeline mangles binary `tar` stdout; QNAP BusyBox `base64 -d` rejects PowerShell strings | Upload `.sh` scripts (`sed -i 's/\r$//'`) and transfer `.tar.gz` archives via `scp` |
+| `Unknown encoder 'srt'` on QNAP `/usr/bin/ffmpeg` | Stripped NAS build lacks SubRip encoder | Extract raw `.ass`/`.vtt` on NAS with `-c:s copy`, download `.tar.gz` via `scp`, convert to `.srt` locally |

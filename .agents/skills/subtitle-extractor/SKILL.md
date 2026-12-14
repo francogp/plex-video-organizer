@@ -35,7 +35,7 @@ Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='M:'" |
 df -T "/path/to/library"
 ```
 
-If the path is an SMB/CIFS/NFS network mount, **read [references/nas-ssh-extraction.md](references/nas-ssh-extraction.md)** and check for SSH access to the NAS before extracting over the network. For standard single-language extraction (or extracting reference tracks to `OUT_DIR`), invoke [scripts/nas-extract-subtitles.sh](scripts/nas-extract-subtitles.sh) directly over SSH. For `.forced.srt` or multi-track per-file extraction, map individual stream indices from `ffprobe`.
+If the path is an SMB/CIFS/NFS network mount, **read [references/nas-ssh-extraction.md](references/nas-ssh-extraction.md)** and check for SSH access to the NAS **before running even single-file sampling or probing** — never pull `.mkv` files over SMB when `ssh` is available. For standard single-language extraction (or extracting reference tracks to `OUT_DIR`), invoke [scripts/nas-extract-subtitles.sh](scripts/nas-extract-subtitles.sh) directly over SSH. For `.forced.srt` or multi-track per-file extraction, map individual stream indices from `ffprobe`.
 
 ## Step 2: Probe Subtitle Streams and Choose Naming
 
@@ -104,3 +104,12 @@ When copying extracted `.srt` files to another release folder with different fil
 - Never rely on simple PAL->NTSC scaling or pre-existing destination `.srt` files alone; measure **real audio** alignment across 5 vocal-band windows (`start`, `25%`, `50%`, `75%`, `end`) using [scripts/analyze-audio-sync.ts](scripts/analyze-audio-sync.ts) (read-only report first).
 - Apply linear or piecewise-linear resynchronization atomically from the untouched source `.srt` files using [scripts/apply-audio-sync.ts](scripts/apply-audio-sync.ts).
 - For **single-release** desynced external `.srt` files (e.g., Blu-rays with opening recaps), align dialogue cadence against an already-synced embedded subtitle track (any language) and validate first/last voice on the 5.1 Center Channel (`FC`) using [scripts/sync-against-embedded-sub.ts](scripts/sync-against-embedded-sub.ts). When the MKV only embeds bitmap PGS (`hdmv_pgs_subtitle`), extract exact packet timestamps without OCR via `-c:s copy -f framecrc` using the **2-stage hybrid fast-seek** (`-copyts -ss -t`) and `.@__thumb` pruning documented in [references/audio-resync-guide.md](references/audio-resync-guide.md).
+
+## Foreign Subtitle Extraction & Parallel Translation (`.ass` / `.srt` -> `.spa.srt`)
+
+When no Spanish track exists and an embedded foreign text track (e.g. `ASS` French/English) must be translated:
+
+1. **Probe stream titles and extract raw dialogue tracks on the NAS via SSH**: When multiple tracks share a language (e.g. `English Subs` vs `Signs & Songs`), inspect stream `title` metadata first and map only the dialogue stream (`-c:s copy` into `/tmp`), pack into `.tar.gz`, and download via `scp` (transferring ~1 MB instead of gigabytes of video).
+2. **Separate timestamps from text**: Parse `.ass` or `.srt` dialogue lines locally (converting `{\i1}`/`{\i}` to `<i>`/`</i>`, `\N` to `\n`, stripping remaining `{\...}` tags, sorting chronologically) into `{ baseName, cues: [{ id, start, end, text }] }` plus a compact `{ "1": "text", ... }` cue map, and verify cue counts match full dialogue (not sparse signs/songs).
+3. **Translate in parallel batches with a fixed glossary**: Split episodes across parallel workers (e.g., 5 episodes per worker) with an explicit series glossary so names and domain terms stay consistent.
+4. **Reconstruct, validate 1:1, and deploy only `.spa.srt`**: Merge translated text back with the untouched original `(id, start, end)` timestamps, assert exact cue count parity, zero empty strings, and zero leftover `{\...}` / `\N` tags, then upload **only** the `.spa.srt` files via `tar.gz` + `scp` (keeping extracted source-language `.srt` files in scratch to avoid external-vs-embedded subtitle collisions) without touching source `.mkv` files.
