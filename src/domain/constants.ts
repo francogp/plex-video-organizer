@@ -914,7 +914,7 @@ export const TRACK_INSPECTOR_MODES = ['audio', 'subtitles', 'all'] as const;
 /** Queue UI per-item subtitle-sync mutation states. */
 export const SUBTITLE_SYNC_BUSY_STATES = ['queued', 'running'] as const;
 
-export const SUBTITLE_SYNC_ALGO_VERSION = 1;
+export const SUBTITLE_SYNC_ALGO_VERSION = 2;
 export const SUBTITLE_SYNC_WINDOW_SEC = 180;
 export const SUBTITLE_SYNC_PREROLL_SEC = 10;
 export const SUBTITLE_SYNC_MIN_LAG_SEC = -180;

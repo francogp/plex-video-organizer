@@ -154,22 +154,36 @@ function buildPrimaryRefLanguages(item: ScannedItem): readonly string[] {
   return result;
 }
 
-function selectReferenceSubtitleStream(
+const NON_DIALOGUE_SUBTITLE_TITLE_RE = /\b(signs?|songs?|karaoke|lyrics?|commentary)\b/i;
+
+function isNonDialogueSubtitleTitle(title?: string): boolean {
+  return typeof title === 'string' && NON_DIALOGUE_SUBTITLE_TITLE_RE.test(title);
+}
+
+function rankReferenceSubtitleStreams(
   streams: readonly SubtitleStreamInfo[],
   primaryLangs: readonly string[],
-  allowFallback: boolean
-): SubtitleStreamInfo | undefined {
-  const nonForced = streams.filter((s) => !s.isForced);
-  if (nonForced.length === 0) {
-    return undefined;
+  mode: 'primary' | 'fallback'
+): readonly SubtitleStreamInfo[] {
+  const dialogueCandidates = streams.filter((s) => !isNonDialogueSubtitleTitle(s.title));
+  if (dialogueCandidates.length === 0) {
+    return [];
   }
-  for (const lang of primaryLangs) {
-    const match = nonForced.find((s) => s.language.trim().toLowerCase() === lang);
-    if (match) {
-      return match;
+  const primaryRank = new Map(primaryLangs.map((lang, idx) => [lang, idx]));
+  const matched = dialogueCandidates.filter((s) => {
+    const lang = s.language.trim().toLowerCase();
+    return mode === 'fallback' ? !primaryRank.has(lang) : primaryRank.has(lang);
+  });
+  return matched.toSorted((a, b) => {
+    const forcedDiff = Number(a.isForced) - Number(b.isForced);
+    if (forcedDiff !== 0) {
+      return forcedDiff;
     }
-  }
-  return allowFallback ? nonForced[0] : undefined;
+    const langDiff =
+      (primaryRank.get(a.language.trim().toLowerCase()) ?? primaryRank.size) -
+      (primaryRank.get(b.language.trim().toLowerCase()) ?? primaryRank.size);
+    return langDiff;
+  });
 }
 
 function selectReferenceAudioStream(
@@ -426,19 +440,26 @@ async function runCascadeForCues(
     }
   };
 
-  const primaryText = selectReferenceSubtitleStream(textStreams, primaryLangs, false);
-  const primaryPgs = selectReferenceSubtitleStream(pgsStreams, primaryLangs, false);
-  const fallbackText = selectReferenceSubtitleStream(textStreams, primaryLangs, true);
-  const fallbackPgs = selectReferenceSubtitleStream(pgsStreams, primaryLangs, true);
-
-  const orderedEmbedded: {
+  const orderedEmbedded: readonly {
     readonly kind: 'text' | 'pgs';
-    readonly stream: SubtitleStreamInfo | undefined;
+    readonly stream: SubtitleStreamInfo;
   }[] = [
-    { kind: 'text', stream: primaryText },
-    { kind: 'pgs', stream: primaryPgs },
-    { kind: 'text', stream: fallbackText?.index !== primaryText?.index ? fallbackText : undefined },
-    { kind: 'pgs', stream: fallbackPgs?.index !== primaryPgs?.index ? fallbackPgs : undefined }
+    ...rankReferenceSubtitleStreams(textStreams, primaryLangs, 'primary').map((stream) => ({
+      kind: 'text' as const,
+      stream
+    })),
+    ...rankReferenceSubtitleStreams(pgsStreams, primaryLangs, 'primary').map((stream) => ({
+      kind: 'pgs' as const,
+      stream
+    })),
+    ...rankReferenceSubtitleStreams(textStreams, primaryLangs, 'fallback').map((stream) => ({
+      kind: 'text' as const,
+      stream
+    })),
+    ...rankReferenceSubtitleStreams(pgsStreams, primaryLangs, 'fallback').map((stream) => ({
+      kind: 'pgs' as const,
+      stream
+    }))
   ];
 
   for (const candidate of orderedEmbedded) {

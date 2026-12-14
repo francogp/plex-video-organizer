@@ -198,7 +198,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(1);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(2);
     }
   );
 
@@ -430,5 +430,47 @@ describe('subtitleSyncService', () => {
     const audioRes = await verifyItemSubtitleSync(audioItem, config, db, { bypassCache: true });
     expect(audioRes.report?.referenceSource).toBe('direct_audio_fc');
     expect(audioRes.report?.classification).toBe('OK');
+  });
+
+  it('excludes Signs & Songs tracks and selects forced full-dialogue track on inverted anime MKVs', async () => {
+    await fs.writeFile(spaPath, buildDialogueSrt(220, 0));
+    mockExtractEmbeddedTextSubtitle.mockImplementation(async (_filePath, streamIdx) => {
+      if (streamIdx === 3) {
+        return buildDialogueSrt(220, 0);
+      }
+      return '';
+    });
+
+    const animeItem = makeItem({
+      probe: {
+        ...makeItem().probe,
+        subtitleStreams: [
+          {
+            index: 3,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            title: 'English Subs',
+            isForced: true,
+            isHearingImpaired: false
+          },
+          {
+            index: 4,
+            streamOrder: 1,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            title: 'Signs & Songs',
+            isForced: false,
+            isHearingImpaired: false
+          }
+        ]
+      }
+    });
+
+    const res = await verifyItemSubtitleSync(animeItem, config, db, { bypassCache: true });
+    expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(1);
+    expect(mockExtractEmbeddedTextSubtitle.mock.calls[0]?.[1]).toBe(3);
+    expect(res.report?.referenceSource).toBe('embedded_text');
+    expect(res.report?.classification).toBe('OK');
   });
 });
