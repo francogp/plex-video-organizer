@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, toRaw, watch } from 'vue';
 
-import { ensureValidAudioTrackSelection } from '../../domain/trackSelection.ts';
+import {
+  ensureValidAudioTrackSelection,
+  hasUnresolvedUndeterminedAudio,
+  resolveIncludedInternalSubtitleOrders
+} from '../../domain/trackSelection.ts';
 import {
   asIso639_2Code,
   type ScannedItem,
@@ -28,6 +32,9 @@ const isBulkMode = computed<boolean>(() => (props.bulkCount ?? 0) > 1);
 const includedAudioCount = computed(
   (): number => draft.value?.audioTracks.filter((t) => t.include).length ?? 0
 );
+const draftHasUndeterminedAudio = computed<boolean>(() =>
+  Boolean(draft.value && hasUnresolvedUndeterminedAudio({ trackSelection: draft.value }))
+);
 
 watch(
   () => props.item,
@@ -43,7 +50,7 @@ function updateAudioLang(idx: number, raw: string): void {
     return;
   }
   const clean = raw.trim().toLowerCase();
-  if (!/^[a-z]{3}$/.test(clean)) {
+  if (!/^[a-z]{3}$/.test(clean) || clean === 'und') {
     return;
   }
   const nextTracks = draft.value.audioTracks.map((t, i) =>
@@ -107,6 +114,29 @@ function toggleInternalSubtitle(streamOrder: number, checked: boolean): void {
   };
 }
 
+function deselectUndInternalSubtitles(): void {
+  if (!draft.value || !props.item) {
+    return;
+  }
+  const currentlyIncluded = new Set(
+    resolveIncludedInternalSubtitleOrders(
+      props.item.probe.subtitleStreams,
+      draft.value.subtitleMergeMode,
+      draft.value.includedInternalSubtitles
+    )
+  );
+  const nextIncluded = props.item.probe.subtitleStreams
+    .filter((sub) => currentlyIncluded.has(sub.streamOrder) && sub.language !== 'und')
+    .map((sub) => sub.streamOrder)
+    .toSorted((a, b): number => a - b);
+  draft.value = {
+    ...draft.value,
+    subtitleMergeMode: 'selected-only',
+    includedInternalSubtitles: nextIncluded,
+    needsUserPrompt: false
+  };
+}
+
 function moveExternalSubtitle(idx: number, delta: -1 | 1): void {
   if (!draft.value) {
     return;
@@ -136,15 +166,30 @@ function toggleExternalSubtitle(extPath: string, checked: boolean): void {
 }
 
 function handleSave(): void {
-  if (!draft.value) {
+  if (!draft.value || !props.item) {
     return;
   }
+  const origAudio = props.item.trackSelection.audioTracks;
+  const nextAudio = draft.value.audioTracks;
+  const hasAudioChanges =
+    origAudio.length !== nextAudio.length ||
+    nextAudio.some((track, idx) => {
+      const prev = origAudio[idx];
+      return (
+        !prev ||
+        prev.include !== track.include ||
+        prev.language !== track.language ||
+        prev.isDefault !== track.isDefault
+      );
+    });
   emit(
     'save',
     {
       ...draft.value,
       needsUserPrompt: false,
-      audioFilterCustomized: true,
+      audioFilterCustomized: Boolean(
+        props.item.trackSelection.audioFilterCustomized || hasAudioChanges
+      ),
       skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
     },
     applyToSeries.value
@@ -173,6 +218,10 @@ function handleSave(): void {
     </template>
 
     <template v-if="item && draft">
+      <div v-if="draftHasUndeterminedAudio" class="vo-alert">
+        Audio language is undetermined (und). Select a valid language from the list to allow
+        processing.
+      </div>
       <div v-if="draft.promptReason" class="vo-alert vo-alert--warn">
         {{ draft.promptReason }}
       </div>
@@ -198,6 +247,7 @@ function handleSave(): void {
         :is-bulk-mode="isBulkMode"
         @set-merge-mode="setMergeMode"
         @toggle-internal="toggleInternalSubtitle"
+        @deselect-und-internal="deselectUndInternalSubtitles"
         @move-external="moveExternalSubtitle"
         @toggle-external="toggleExternalSubtitle"
         @toggle-skip-auto-subtitles="setSkipAutoSubtitles"

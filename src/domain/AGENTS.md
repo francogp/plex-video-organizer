@@ -32,7 +32,7 @@ Domain Layer Maintainers.
 - [spanishAudioDetector.ts](spanishAudioDetector.ts): Spanish audio detection helper (`hasEffectiveSpanishAudio`).
 - [spanishSubtitlePolicy.ts](spanishSubtitlePolicy.ts): Spanish subtitle auto-download need predicate (`needsSpanishSubtitles`).
 - [plexTagExtractor.ts](plexTagExtractor.ts): Deterministic Plex movie bracket tag extraction from filename, FFprobe, and track selection.
-- [trackSelection.ts](trackSelection.ts): Pure audio track selection helpers (`ensureValidAudioTrackSelection`, `buildFilteredAudioTracks`, `reapplyAudioFilterToItem`).
+- [trackSelection.ts](trackSelection.ts): Pure audio/subtitle track selection helpers (`ensureValidAudioTrackSelection`, `buildFilteredAudioTracks`, `reapplyAudioFilterToItem`, `buildMergedTrackSelection`, `hasUnresolvedUndeterminedAudio`, `resolveIncludedInternalSubtitleOrders`).
 - [libraryVerifier.ts](libraryVerifier.ts): Pure Plex library compliance verifier and bottom-up rename step planner.
 
 ## Work Guidance

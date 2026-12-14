@@ -26,6 +26,14 @@ const editionExpanded = ref(false);
 const showEditionInput = computed<boolean>(
   () => editionExpanded.value || Boolean(props.item.edition?.trim())
 );
+const nonMkvBadgeLabel = computed<string | null>(() => {
+  const dotIdx = props.item.fileName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? props.item.fileName.slice(dotIdx).trim().toLowerCase() : '';
+  if (ext === '.mkv') {
+    return null;
+  }
+  return ext.length > 1 ? `${ext.slice(1).toUpperCase()} → MKV` : 'NON-MKV → MKV';
+});
 const pathRails = computed<readonly PathRail[]>(() => {
   const srcSegments = splitRelativePathSegments(props.item.relativePath);
   const outSegments = formatPlexOutputSegments(props.item);
@@ -51,6 +59,13 @@ const pathRails = computed<readonly PathRail[]>(() => {
       </span>
       <span v-if="props.item.extraType" class="vo-badge vo-badge--warn">
         Extra: {{ props.item.extraType }}
+      </span>
+      <span
+        v-if="nonMkvBadgeLabel"
+        class="vo-badge vo-badge--warn vo-mono"
+        title="Non-MKV container will be converted/remuxed to MKV"
+      >
+        {{ nonMkvBadgeLabel }}
       </span>
       <span v-for="tag in props.item.tags" :key="tag" class="vo-badge vo-mono">
         {{ tag }}

@@ -507,11 +507,11 @@ defineExpose({
   }
 }
 
-.vo-vtable tr:is(.vo-row--has-conflict, .vo-row--has-error) > td.vo-vtable-sticky {
-  background-color: color-mix(in oklch, var(--vo-danger) 10%, var(--vo-surface));
-}
-
 .vo-vtable tr:is(.vo-row--has-conflict-resolved, .vo-row--has-warning) > td.vo-vtable-sticky {
   background-color: color-mix(in oklch, var(--vo-warning) 10%, var(--vo-surface));
+}
+
+.vo-vtable tr:is(.vo-row--has-conflict, .vo-row--has-error) > td.vo-vtable-sticky {
+  background-color: color-mix(in oklch, var(--vo-danger) 10%, var(--vo-surface));
 }
 </style>

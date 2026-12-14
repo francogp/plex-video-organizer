@@ -13,7 +13,10 @@ import {
   MAX_SERVER_LOG_ENTRIES
 } from '../../domain/constants.ts';
 import { hasEffectiveSpanishAudio } from '../../domain/spanishAudioDetector.ts';
-import { reapplyAudioFilterToItem } from '../../domain/trackSelection.ts';
+import {
+  hasUnresolvedUndeterminedAudio,
+  reapplyAudioFilterToItem
+} from '../../domain/trackSelection.ts';
 import {
   AudioLanguageCodeSchema,
   MetadataLanguageCodeSchema,
@@ -1382,6 +1385,14 @@ export class JobRunner {
         return;
       }
 
+      if (eligible.some(hasUnresolvedUndeterminedAudio)) {
+        this.#blockInterruptedResume(
+          'Auto-resume blocked: resolve undetermined (und) audio language in Track Inspector.',
+          `Server restarted while job${jobTag} was in progress, but auto-resume was blocked by unresolved undetermined (und) audio language.`
+        );
+        return;
+      }
+
       const mountPaths = buildMountPathsMap(this.#config);
       const report = await runPreflightCheck(this.#items, mountPaths, probeMedia);
       const { existingCollisionByItemId, unresolvedItemId } = this.#collectResolvedCollisions(
@@ -1653,6 +1664,9 @@ export class JobRunner {
     this.#assertIdleRevision(revision);
 
     for (const item of this.#items) {
+      if (item.include && hasUnresolvedUndeterminedAudio(item)) {
+        throw new Error(`Unresolved undetermined (und) audio language for ${item.fileName}`);
+      }
       if (
         item.include &&
         (!item.selectedMetadata?.title.trim() || item.trackSelection.needsUserPrompt)

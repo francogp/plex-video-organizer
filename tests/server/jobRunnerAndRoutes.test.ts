@@ -1,14 +1,23 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { asClientId, asItemId, asJobId, asVerifierEntryId } from '../../src/domain/types.ts';
+import {
+  asClientId,
+  asIso639_2Code,
+  asItemId,
+  asJobId,
+  asVerifierEntryId,
+  type ScannedItem
+} from '../../src/domain/types.ts';
 import { loadConfig } from '../../src/server/config.ts';
 import { createRequestHandler } from '../../src/server/routes.ts';
 import { JobRunner, LockConflictError } from '../../src/server/services/jobRunner.ts';
+import { openScanCacheDb } from '../../src/server/services/scanCacheDb.ts';
 
 describe('JobRunner & HTTP routes', () => {
   it('enforces single-user LAN lock, 409 conflict, and forced unlock over HTTP', async () => {
@@ -1460,6 +1469,135 @@ describe('JobRunner & HTTP routes', () => {
       expect(idleCancelSubRes.status).toBe(409);
     } finally {
       await runner.unlock(asClientId('client-1:tab1'), true);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('blocks startJob (HTTP 400) and auto-resume when an included item has und audio until resolved', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-und-audio-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    const outDir = path.join(tmpDir, 'out');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.mkdir(outDir, { recursive: true });
+    await fs.writeFile(path.join(inputDir, 'Identity.2003.mkv'), 'video');
+
+    const undItem: ScannedItem = {
+      id: asItemId('und-item-1'),
+      sourcePath: path.join(inputDir, 'Identity.2003.mkv'),
+      relativePath: 'Identity.2003.mkv',
+      fileName: 'Identity.2003.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'Identity',
+      parsedYear: 2003,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 1200,
+        sizeBytes: 1_000_000,
+        bitrateBps: 1_000_000,
+        videoStreams: [{ index: 0, codecName: 'h264', width: 1920, height: 1080 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('und'),
+            channels: 6,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      selectedMetadata: { title: 'Identity', year: 2003, source: 'imdb' },
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const db = await openScanCacheDb(configDir);
+    try {
+      db.saveQueueState(1, [undItem]);
+      db.saveActiveRun({
+        kind: 'job',
+        jobId: asJobId('job-und'),
+        totalItems: 1,
+        startedAt: '2026-12-13T18:00:00Z',
+        itemAttempts: {}
+      });
+    } finally {
+      db.close();
+    }
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outDir,
+      OUTPUT_DOCUMENTARIES_DIR: outDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: outDir,
+      OUTPUT_TV_SHOWS_DIR: outDir,
+      OUTPUT_ANIMATED_SERIES_DIR: outDir
+    });
+    const runner = new JobRunner(cfg);
+    await runner.init();
+
+    const server = http.createServer(createRequestHandler(runner, tmpDir));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${String(address.port)}`;
+
+    try {
+      expect(runner.getState().phase).toBe('PREFLIGHT_BLOCKED');
+      expect(runner.getState().logs?.some((l) => l.message.includes('undetermined (und)'))).toBe(
+        true
+      );
+
+      const cid = 'client-und:tab1';
+      await runner.unlock(asClientId(cid), true);
+      const startRes = await fetch(`${baseUrl}/api/jobs/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Client-Id': cid },
+        body: JSON.stringify({
+          revision: runner.getState().revision,
+          conflictResolutions: {}
+        })
+      });
+      expect(startRes.status).toBe(400);
+      const errBody = (await startRes.json()) as { readonly error: string };
+      expect(errBody.error).toContain('Unresolved undetermined (und) audio language');
+
+      const patched = await runner.patchItem(
+        asClientId(cid),
+        runner.getState().revision,
+        asItemId('und-item-1'),
+        {
+          trackSelection: {
+            ...undItem.trackSelection,
+            audioTracks: [
+              { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+            ]
+          }
+        }
+      );
+      await expect(runner.startJob(asClientId(cid), patched.revision, {})).resolves.toMatchObject({
+        revision: expect.any(Number)
+      });
+    } finally {
+      await runner.unlock(asClientId('client-und:tab1'), true);
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

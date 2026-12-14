@@ -9,6 +9,7 @@ export interface TracksSummary {
   readonly isReplace: boolean;
   readonly hasConflict: boolean;
   readonly conflictText: string;
+  readonly hasUndeterminedAudio: boolean;
   readonly missingSpanishSubs: boolean;
   readonly skipAutoSubtitles?: boolean;
 }
@@ -23,9 +24,12 @@ defineProps<{
     <div class="vo-tracks-overview">
       <div class="vo-tracks-row">
         <span class="vo-tracks-key">Audio</span>
-        <span class="vo-tracks-val" :title="summary.audioSummaryText">{{
-          summary.audioSummaryText
-        }}</span>
+        <span
+          class="vo-tracks-val"
+          :class="{ 'vo-tracks-val--danger': summary.hasUndeterminedAudio }"
+          :title="summary.audioSummaryText"
+          >{{ summary.audioSummaryText }}</span
+        >
       </div>
       <div class="vo-tracks-row">
         <span class="vo-tracks-key">Subs</span>
@@ -42,6 +46,7 @@ defineProps<{
     </div>
     <div
       v-if="
+        summary.hasUndeterminedAudio ||
         summary.hasConflict ||
         summary.addedCount > 0 ||
         summary.missingSpanishSubs ||
@@ -49,15 +54,21 @@ defineProps<{
       "
       class="vo-tracks-inline-status"
       :title="
-        summary.hasConflict
-          ? summary.conflictText
-          : summary.skipAutoSubtitles
-            ? 'Automatic Spanish subtitle downloads disabled'
-            : summary.missingSpanishSubs
-              ? 'No Spanish (spa) subtitles in external files or embedded streams'
-              : `Adding external subtitles: ${summary.addedText}`
+        summary.hasUndeterminedAudio
+          ? 'Select a valid audio language in Track Inspector before processing'
+          : summary.hasConflict
+            ? summary.conflictText
+            : summary.skipAutoSubtitles
+              ? 'Automatic Spanish subtitle downloads disabled'
+              : summary.missingSpanishSubs
+                ? 'No Spanish (spa) subtitles in external files or embedded streams'
+                : `Adding external subtitles: ${summary.addedText}`
       "
     >
+      <span v-if="summary.hasUndeterminedAudio" class="vo-audio-option vo-audio-option--bad">
+        <span aria-hidden="true">✗</span>
+        <span>Set audio language (und)</span>
+      </span>
       <span v-if="summary.hasConflict" class="vo-audio-option vo-audio-option--bad">
         <span aria-hidden="true">✗</span>
         <span>{{ summary.conflictText }}</span>
@@ -126,6 +137,11 @@ defineProps<{
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.vo-tracks-val--danger {
+  color: var(--vo-danger);
+  font-weight: var(--vo-weight-semibold);
 }
 
 .vo-tracks-badge {

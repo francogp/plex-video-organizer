@@ -19,7 +19,8 @@ import {
   asItemId,
   asTvdbId,
   type ConflictComparison,
-  type ScannedItem
+  type ScannedItem,
+  type TrackSelection
 } from '../../src/domain/types.ts';
 
 describe('Client Modals & App', () => {
@@ -1550,6 +1551,105 @@ describe('Client Modals & App', () => {
     expect(
       (secondSave?.[0] as { skipAutoSubtitles?: boolean } | undefined)?.skipAutoSubtitles
     ).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('disables und option, rejects custom und input, preserves audioFilterCustomized on partial save, and removes und internal subs in one click', async () => {
+    const item: ScannedItem = {
+      id: asItemId('ti-und-subs-1'),
+      sourcePath: '/in/Identity.2003.mkv',
+      relativePath: 'Identity.2003.mkv',
+      fileName: 'Identity.2003.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'Identity',
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 5400,
+        sizeBytes: 1000,
+        bitrateBps: 1000,
+        videoStreams: [{ index: 0, codecName: 'hevc', width: 3840, height: 2160 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('und'),
+            channels: 6,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: [
+          {
+            index: 2,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            isForced: false,
+            isHearingImpaired: false
+          },
+          {
+            index: 3,
+            streamOrder: 1,
+            codecName: 'hdmv_pgs_subtitle',
+            language: asIso639_2Code('und'),
+            isForced: false,
+            isHearingImpaired: false
+          },
+          {
+            index: 4,
+            streamOrder: 2,
+            codecName: 'hdmv_pgs_subtitle',
+            language: asIso639_2Code('und'),
+            isForced: false,
+            isHearingImpaired: false
+          }
+        ]
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        audioFilterCustomized: false
+      },
+      warnings: []
+    };
+
+    const wrapper = mount(TrackInspectorModal, { props: { item } });
+    expect(wrapper.find('.vo-alert').text()).toContain('undetermined (und)');
+    expect(wrapper.find('.vo-track-card--error').exists()).toBe(true);
+    expect(wrapper.find('#aud-lang-0 option[value="und"]').attributes('disabled')).toBeDefined();
+
+    // Remove und button works in keep-and-add mode and switches to selected-only keeping eng
+    const removeUndBtn = wrapper.find('#sub-deselect-und-btn');
+    expect(removeUndBtn.text()).toContain('Remove und (2)');
+    await removeUndBtn.trigger('click');
+    expect(wrapper.find('#sub-deselect-und-btn').exists()).toBe(false);
+
+    // Partial save without touching audio preserves audioFilterCustomized: false
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    const firstSave = wrapper.emitted('save')?.[0]?.[0] as TrackSelection | undefined;
+    expect(firstSave?.subtitleMergeMode).toBe('selected-only');
+    expect(firstSave?.includedInternalSubtitles).toEqual([0]);
+    expect(firstSave?.audioFilterCustomized).toBe(false);
+
+    // Custom text input rejects 'und' and keeps valid 'eng' once set
+    const customInput = wrapper.find('#aud-code-0');
+    await customInput.setValue('eng');
+    await customInput.setValue('und');
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    const secondSave = wrapper.emitted('save')?.[1]?.[0] as TrackSelection | undefined;
+    expect(secondSave?.audioTracks[0]?.language).toBe('eng');
+    expect(secondSave?.audioFilterCustomized).toBe(true);
     wrapper.unmount();
   });
 });

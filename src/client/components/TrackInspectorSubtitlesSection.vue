@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 
 import { SUBTITLE_MERGE_MODES } from '../../domain/constants.ts';
+import { resolveIncludedInternalSubtitleOrders } from '../../domain/trackSelection.ts';
 import type {
   ExternalSubtitleFile,
   MediaProbeSummary,
@@ -29,6 +30,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'set-merge-mode': [mode: SubtitleMergeMode];
   'toggle-internal': [streamOrder: number, checked: boolean];
+  'deselect-und-internal': [];
   'move-external': [idx: number, delta: -1 | 1];
   'toggle-external': [extPath: string, checked: boolean];
   'toggle-skip-auto-subtitles': [skip: boolean];
@@ -58,6 +60,19 @@ const canCollapseInternalStreams = computed<boolean>(
 const showInternalSubtitles = computed<boolean>(
   () => !canCollapseInternalStreams.value || internalStreamsExpanded.value
 );
+
+const includedUndInternalCount = computed<number>(() => {
+  const includedSet = new Set(
+    resolveIncludedInternalSubtitleOrders(
+      props.subtitleStreams,
+      props.subtitleMergeMode,
+      props.includedInternalSubtitles
+    )
+  );
+  return props.subtitleStreams.filter(
+    (sub) => includedSet.has(sub.streamOrder) && sub.language === 'und'
+  ).length;
+});
 
 const externalSubByPath = computed(() => {
   const map = new Map<string, ExternalSubtitleFile>();
@@ -232,10 +247,14 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
         class="vo-operator-row vo-sub-rail-body"
       >
         <div
-          v-if="props.subtitleStreams.length > 0 && canCollapseInternalStreams"
+          v-if="
+            (props.subtitleStreams.length > 0 && canCollapseInternalStreams) ||
+            (!props.isBulkMode && includedUndInternalCount > 0)
+          "
           class="vo-sub-streams-bar"
         >
           <button
+            v-if="props.subtitleStreams.length > 0 && canCollapseInternalStreams"
             id="sub-streams-toggle-btn"
             type="button"
             class="vo-btn vo-sub-toggle"
@@ -244,6 +263,16 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           >
             Streams ({{ props.subtitleStreams.length }})
             <span aria-hidden="true">{{ showInternalSubtitles ? '▴' : '▾' }}</span>
+          </button>
+          <button
+            v-if="!props.isBulkMode && includedUndInternalCount > 0"
+            id="sub-deselect-und-btn"
+            type="button"
+            class="vo-btn vo-btn--xs"
+            title="Switch to selected-only and deselect all undetermined (und) embedded subtitles"
+            @click="emit('deselect-und-internal')"
+          >
+            Remove und ({{ includedUndInternalCount }})
           </button>
         </div>
 
@@ -410,7 +439,9 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
 
 .vo-sub-streams-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: var(--vo-space-2);
 }
 
 .vo-sub-toggle {

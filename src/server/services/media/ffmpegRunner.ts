@@ -20,6 +20,7 @@ import {
   type LegacyTranscodeVideoCodec,
   type MatroskaIncompatibleAudioCodec
 } from '../../../domain/constants.ts';
+import { resolveIncludedInternalSubtitleOrders } from '../../../domain/trackSelection.ts';
 import {
   asIso639_2Code,
   type AudioNormalizationConfig,
@@ -956,12 +957,16 @@ export function buildFfmpegRemuxArgs(
 
   let outSubIdx = 0;
   if (item.trackSelection.subtitleMergeMode !== 'replace') {
-    const includedInternal =
-      item.trackSelection.subtitleMergeMode === 'keep-and-add'
-        ? item.probe.subtitleStreams
-        : item.probe.subtitleStreams.filter((s): boolean =>
-            item.trackSelection.includedInternalSubtitles.includes(s.streamOrder)
-          );
+    const includedSet = new Set(
+      resolveIncludedInternalSubtitleOrders(
+        item.probe.subtitleStreams,
+        item.trackSelection.subtitleMergeMode,
+        item.trackSelection.includedInternalSubtitles
+      )
+    );
+    const includedInternal = item.probe.subtitleStreams.filter((s): boolean =>
+      includedSet.has(s.streamOrder)
+    );
 
     for (const internalSub of includedInternal) {
       args.push('-map', `0:s:${String(internalSub.streamOrder)}`);

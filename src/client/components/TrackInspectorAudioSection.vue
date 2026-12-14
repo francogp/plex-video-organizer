@@ -55,6 +55,19 @@ function getAudioDispositions(
   ];
   return flags.filter((entry) => Boolean(entry.flag)).map(({ label, title }) => ({ label, title }));
 }
+function isTrackUndetermined(track: AudioTrackDecision): boolean {
+  return track.include && track.language.trim().toLowerCase() === 'und';
+}
+
+function onCustomCodeChange(idx: number, track: AudioTrackDecision, event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const clean = input.value.trim().toLowerCase();
+  if (!/^[a-z]{3}$/.test(clean) || clean === 'und') {
+    input.value = track.language;
+    return;
+  }
+  emit('update-lang', idx, clean);
+}
 </script>
 
 <template>
@@ -73,7 +86,8 @@ function getAudioDispositions(
         class="vo-operator-row vo-track-card"
         :class="{
           'vo-track-card--skipped': !track.include,
-          'vo-operator-row--active': track.isDefault && track.include
+          'vo-track-card--error': isTrackUndetermined(track),
+          'vo-operator-row--active': track.isDefault && track.include && !isTrackUndetermined(track)
         }"
       >
         <div class="vo-track-main">
@@ -91,6 +105,9 @@ function getAudioDispositions(
               {{ flag.label }}
             </span>
             <span v-if="!track.include" class="vo-badge vo-badge--danger">Skipped</span>
+            <span v-else-if="isTrackUndetermined(track)" class="vo-badge vo-badge--danger">
+              ⚠ Language required
+            </span>
             <span v-if="props.audioStreams[idx]?.title" class="vo-hint">
               {{ props.audioStreams[idx]?.title }}
             </span>
@@ -110,7 +127,12 @@ function getAudioDispositions(
               @change="emit('update-lang', idx, ($event.target as HTMLSelectElement).value)"
             >
               <option value="" disabled>Custom</option>
-              <option v-for="code in ISO_639_2_PRESETS" :key="code" :value="code">
+              <option
+                v-for="code in ISO_639_2_PRESETS"
+                :key="code"
+                :value="code"
+                :disabled="code === 'und'"
+              >
                 {{ code }} — {{ ISO_639_2_LABELS[code] }}
               </option>
             </select>
@@ -122,7 +144,7 @@ function getAudioDispositions(
               :disabled="!track.include"
               :value="track.language"
               :aria-label="`Custom ISO 639-2 code for stream ${String(track.streamOrder)}`"
-              @change="emit('update-lang', idx, ($event.target as HTMLInputElement).value)"
+              @change="onCustomCodeChange(idx, track, $event)"
             />
           </div>
         </div>
@@ -186,6 +208,11 @@ function getAudioDispositions(
 .vo-track-card--skipped {
   background-color: color-mix(in oklch, var(--vo-danger) 10%, var(--vo-surface));
   opacity: 0.85;
+}
+
+.vo-track-card--error {
+  background-color: color-mix(in oklch, var(--vo-danger) 12%, var(--vo-surface));
+  border-color: var(--vo-danger);
 }
 
 .vo-track-actions {

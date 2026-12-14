@@ -168,6 +168,7 @@ describe('SubtitleProviderRegistry', () => {
     });
     const reg = new SubtitleProviderRegistry({
       config: { openSubtitlesApiKey: 'os-key', subdlApiKey: 'sd-key' },
+      nowMs: () => Temporal.Instant.from('2026-12-13T18:00:00Z').epochMilliseconds,
       fetchFn: fetchMock
     });
 

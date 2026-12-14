@@ -10,6 +10,8 @@ import {
   type AudioStreamInfo,
   type Iso639_2Code,
   type ScannedItem,
+  type SubtitleMergeMode,
+  type SubtitleStreamInfo,
   type TrackSelection
 } from './types.ts';
 
@@ -201,10 +203,38 @@ export function buildMergedTrackSelection(
         return {
           ...t,
           include: src?.include ?? t.include,
-          language: src?.language ?? t.language,
+          language:
+            src && normalizeAudioLanguageCode(src.language) !== 'und' ? src.language : t.language,
           isDefault: src?.isDefault ?? t.isDefault
         };
       })
     )
   };
+}
+
+/** Returns true when at least one included audio track still has undetermined (`und`) language. */
+export function hasUnresolvedUndeterminedAudio(item: Pick<ScannedItem, 'trackSelection'>): boolean {
+  return item.trackSelection.audioTracks.some(
+    (track) => track.include && normalizeAudioLanguageCode(track.language) === 'und'
+  );
+}
+
+/** Resolves which embedded subtitle stream orders are included for the active merge mode. */
+export function resolveIncludedInternalSubtitleOrders<
+  T extends Pick<SubtitleStreamInfo, 'streamOrder'>
+>(
+  streams: readonly T[],
+  mergeMode: SubtitleMergeMode,
+  includedInternalSubtitles: readonly number[]
+): number[] {
+  if (mergeMode === 'replace') {
+    return [];
+  }
+  if (mergeMode === 'keep-and-add') {
+    return streams.map((stream) => stream.streamOrder);
+  }
+  const includedSet = new Set(includedInternalSubtitles);
+  return streams
+    .filter((stream) => includedSet.has(stream.streamOrder))
+    .map((stream) => stream.streamOrder);
 }

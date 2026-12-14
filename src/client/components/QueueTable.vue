@@ -7,6 +7,10 @@ import {
   type AudioNormalizationMode
 } from '../../domain/constants.ts';
 import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
+import {
+  hasUnresolvedUndeterminedAudio,
+  resolveIncludedInternalSubtitleOrders
+} from '../../domain/trackSelection.ts';
 import type {
   AudioNormalizationConfig,
   AudioTrackAnalysis,
@@ -368,7 +372,7 @@ function getQueueRowClass(item: ScannedItem): readonly string[] {
   if (selectedIds.value.has(item.id)) {
     classes.push('vo-row--selected');
   }
-  if (errorItemIds.value.has(item.id)) {
+  if (errorItemIds.value.has(item.id) || getRowTracksSummary(item).hasUndeterminedAudio) {
     classes.push('vo-row--has-error');
   }
   if (item.warnings.length > 0 || item.trackSelection.needsUserPrompt) {
@@ -473,14 +477,37 @@ function formatSubTag(sub: {
   return flags.length > 0 ? `${sub.language} (${flags.join('/')})` : sub.language;
 }
 
+function formatCompactSubTags(
+  subs: readonly {
+    readonly language: string;
+    readonly isForced: boolean;
+    readonly isHearingImpaired: boolean;
+  }[]
+): string {
+  const counts = new Map<string, number>();
+  for (const sub of subs) {
+    const label = formatSubTag(sub);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([label, count]) => (count > 1 ? `${String(count)}× ${label}` : label))
+    .join(', ');
+}
+
 function getTracksSummary(item: ScannedItem): TracksSummary {
   const includedPaths = new Set(item.trackSelection.externalSubtitleOrder);
   const addedSubs = item.externalSubtitles.filter((s): boolean => includedPaths.has(s.path));
   const isReplace = item.trackSelection.subtitleMergeMode === 'replace';
-  const keptInternalIds = new Set(item.trackSelection.includedInternalSubtitles);
-  const keptInternal = isReplace
-    ? []
-    : item.probe.subtitleStreams.filter((s): boolean => keptInternalIds.has(s.streamOrder));
+  const keptInternalIds = new Set(
+    resolveIncludedInternalSubtitleOrders(
+      item.probe.subtitleStreams,
+      item.trackSelection.subtitleMergeMode,
+      item.trackSelection.includedInternalSubtitles
+    )
+  );
+  const keptInternal = item.probe.subtitleStreams.filter((s): boolean =>
+    keptInternalIds.has(s.streamOrder)
+  );
 
   const totalAudio = item.trackSelection.audioTracks.length;
   const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
@@ -502,12 +529,13 @@ function getTracksSummary(item: ScannedItem): TracksSummary {
     audioSummaryText,
     subsSummaryText,
     addedCount: addedSubs.length,
-    addedText: addedSubs.map(formatSubTag).join(', '),
+    addedText: formatCompactSubTags(addedSubs),
     keptCount: keptInternal.length,
-    keptText: keptInternal.map(formatSubTag).join(', '),
+    keptText: formatCompactSubTags(keptInternal),
     isReplace,
     hasConflict: item.trackSelection.needsUserPrompt,
     conflictText: item.trackSelection.promptReason ?? 'Resolve subtitle conflict',
+    hasUndeterminedAudio: item.include && hasUnresolvedUndeterminedAudio(item),
     missingSpanishSubs: needsSpanishSubtitles(item),
     skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles)
   };

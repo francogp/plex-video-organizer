@@ -3,6 +3,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
 import { APP_DEFAULT_TIMEZONE, MAX_SERVER_LOG_ENTRIES } from '../../domain/constants.ts';
+import { hasUnresolvedUndeterminedAudio } from '../../domain/trackSelection.ts';
 import type {
   ActiveJobProgress,
   AudioLanguageCode,
@@ -153,7 +154,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
       included.length > 0 &&
       included.every(
         (item): boolean =>
-          Boolean(item.selectedMetadata?.title.trim()) && !item.trackSelection.needsUserPrompt
+          Boolean(item.selectedMetadata?.title.trim()) &&
+          !item.trackSelection.needsUserPrompt &&
+          !hasUnresolvedUndeterminedAudio(item)
       )
     );
   });

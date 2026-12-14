@@ -402,7 +402,9 @@ function handleRouteError(
   }
   const message = err instanceof Error ? err.message : String(err);
   const status =
-    message.includes('X-Client-Id') || message.includes('Unresolved conflict')
+    message.includes('X-Client-Id') ||
+    message.includes('Unresolved conflict') ||
+    message.includes('Unresolved undetermined (und) audio language')
       ? HTTP_BAD_REQUEST
       : HTTP_INTERNAL_ERROR;
   if (status === HTTP_INTERNAL_ERROR) {

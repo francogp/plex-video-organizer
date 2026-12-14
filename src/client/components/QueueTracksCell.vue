@@ -38,21 +38,38 @@ const isPickerLoading = computed<boolean>(
         :id="`tracks-inspect-${props.item.id}`"
         type="button"
         class="vo-btn"
-        :class="{ 'vo-btn--danger': props.item.trackSelection.needsUserPrompt }"
+        :class="{
+          'vo-btn--danger':
+            props.item.trackSelection.needsUserPrompt || props.summary.hasUndeterminedAudio
+        }"
         :disabled="props.disabled"
         :title="
-          props.item.trackSelection.needsUserPrompt
-            ? 'Resolve subtitle conflicts'
-            : 'Inspect audio & subtitle tracks'
+          props.summary.hasUndeterminedAudio
+            ? 'Set audio language (und) in Track Inspector'
+            : props.item.trackSelection.needsUserPrompt
+              ? 'Resolve subtitle conflicts'
+              : 'Inspect audio & subtitle tracks'
         "
-        :aria-label="props.item.trackSelection.needsUserPrompt ? 'Resolve Subs' : 'Tracks'"
+        :aria-label="
+          props.summary.hasUndeterminedAudio
+            ? 'Set Audio'
+            : props.item.trackSelection.needsUserPrompt
+              ? 'Resolve Subs'
+              : 'Tracks'
+        "
         @click="emit('inspect-tracks')"
       >
         <span aria-hidden="true">{{
-          props.item.trackSelection.needsUserPrompt ? '⚠️' : '🎛️'
+          props.item.trackSelection.needsUserPrompt || props.summary.hasUndeterminedAudio
+            ? '⚠️'
+            : '🎛️'
         }}</span>
         <span class="vo-btn-label">{{
-          props.item.trackSelection.needsUserPrompt ? 'Resolve Subs' : 'Tracks'
+          props.summary.hasUndeterminedAudio
+            ? 'Set Audio'
+            : props.item.trackSelection.needsUserPrompt
+              ? 'Resolve Subs'
+              : 'Tracks'
         }}</span>
       </button>
       <button

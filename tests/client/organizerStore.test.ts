@@ -1441,4 +1441,79 @@ describe('organizerStore', () => {
     store.disconnectSse();
     vi.unstubAllGlobals();
   });
+
+  it('blocks canProcessQueue when an included item has und audio and enables it once resolved', async () => {
+    setActivePinia(createPinia());
+    const store = useOrganizerStore();
+    const undItem: ScannedItem = {
+      id: asItemId('und-audio-1'),
+      sourcePath: '/in/Identity (2003).mkv',
+      relativePath: 'Identity (2003).mkv',
+      fileName: 'Identity (2003).mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'Identity',
+      tags: [],
+      episodeOrder: 'aired',
+      selectedMetadata: { title: 'Identity', year: 2003, source: 'imdb' },
+      externalSubtitles: [],
+      candidates: [],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 100,
+        bitrateBps: 100,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+    const resolvedItem: ScannedItem = {
+      ...undItem,
+      trackSelection: {
+        ...undItem.trackSelection,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ]
+      }
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify(makeBaseState({ phase: 'READY', revision: 2, items: [undItem] })),
+            { status: 200 }
+          )
+      )
+    );
+    await store.fetchState();
+    expect(store.canProcessQueue).toBe(false);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify(makeBaseState({ phase: 'READY', revision: 3, items: [resolvedItem] })),
+            { status: 200 }
+          )
+      )
+    );
+    await store.fetchState();
+    expect(store.canProcessQueue).toBe(true);
+    vi.unstubAllGlobals();
+  });
 });

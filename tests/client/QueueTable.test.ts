@@ -902,4 +902,112 @@ describe('QueueTable', () => {
     expect(wrapper.text()).toContain('Subs off');
     expect(wrapper.text()).not.toContain('No spa');
   });
+
+  it('marks included und audio rows as errors, hides error when excluded, and compacts repeated subtitle tags', () => {
+    const undSubs = Array.from({ length: 48 }, (_, idx) => ({
+      index: idx + 3,
+      streamOrder: idx + 2,
+      codecName: 'hdmv_pgs_subtitle',
+      language: asIso639_2Code('und'),
+      isDefault: false,
+      isForced: false,
+      isHearingImpaired: false
+    }));
+    const includedUndItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('identity-und'),
+      include: true,
+      externalSubtitles: [
+        {
+          path: '/in/Identity.2003.spa.srt',
+          relativePath: 'Identity.2003.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
+      probe: {
+        ...SAMPLE_ITEM.probe,
+        subtitleStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            isDefault: false,
+            isForced: false,
+            isHearingImpaired: false
+          },
+          {
+            index: 2,
+            streamOrder: 1,
+            codecName: 'subrip',
+            language: asIso639_2Code('rus'),
+            isDefault: false,
+            isForced: false,
+            isHearingImpaired: true
+          },
+          ...undSubs
+        ]
+      },
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: ['/in/Identity.2003.spa.srt'],
+        needsUserPrompt: false
+      }
+    };
+    const excludedUndItem: ScannedItem = {
+      ...includedUndItem,
+      id: asItemId('identity-excluded'),
+      include: false
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [includedUndItem, excludedUndItem],
+        disabled: false
+      }
+    });
+
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.classes()).toContain('vo-row--has-error');
+    expect(rows[0]?.text()).toContain('Set audio language (und)');
+    expect(rows[0]?.text()).toContain('Keep: eng, rus (sdh), 48× und');
+    expect(rows[0]?.find('.vo-tracks-val--danger').exists()).toBe(true);
+    expect(rows[0]?.find(`#tracks-inspect-${includedUndItem.id}`).classes()).toContain(
+      'vo-btn--danger'
+    );
+
+    expect(rows[1]?.classes()).not.toContain('vo-row--has-error');
+    expect(rows[1]?.text()).not.toContain('Set audio language (und)');
+  });
+
+  it('renders dynamic <EXT> → MKV badge for any non-MKV source container and hides it for MKV', () => {
+    const mkvItem: ScannedItem = { ...SAMPLE_ITEM, id: asItemId('mkv-1'), fileName: 'Movie.mkv' };
+    const mp4Item: ScannedItem = { ...SAMPLE_ITEM, id: asItemId('mp4-1'), fileName: 'Movie.mp4' };
+    const aviItem: ScannedItem = { ...SAMPLE_ITEM, id: asItemId('avi-1'), fileName: 'Movie.AVI' };
+    const m2tsItem: ScannedItem = { ...SAMPLE_ITEM, id: asItemId('ts-1'), fileName: 'Movie.m2ts' };
+    const webmItem: ScannedItem = { ...SAMPLE_ITEM, id: asItemId('wb-1'), fileName: 'Movie.webm' };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [mkvItem, mp4Item, aviItem, m2tsItem, webmItem],
+        disabled: false
+      }
+    });
+
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.text()).not.toContain('→ MKV');
+    expect(rows[1]?.text()).toContain('MP4 → MKV');
+    expect(rows[2]?.text()).toContain('AVI → MKV');
+    expect(rows[3]?.text()).toContain('M2TS → MKV');
+    expect(rows[4]?.text()).toContain('WEBM → MKV');
+  });
 });
