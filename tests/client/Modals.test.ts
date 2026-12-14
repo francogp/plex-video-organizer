@@ -1057,6 +1057,61 @@ describe('Client Modals & App', () => {
     expect(wrapper.find('#apply-series').exists()).toBe(false);
   });
 
+  it('TrackInspectorModal isolates audio-only and subtitles-only modes', () => {
+    const baseItem = {
+      id: asItemId('t-mode-1'),
+      sourcePath: '/in/Movie.mkv',
+      relativePath: 'Movie.mkv',
+      fileName: 'Movie.mkv',
+      mediaKind: 'movie' as const,
+      category: 'movies' as const,
+      include: true,
+      parsedTitle: 'Movie',
+      tags: [],
+      episodeOrder: 'aired' as const,
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 3600,
+        sizeBytes: 1_000_000,
+        bitrateBps: 1_000_000,
+        videoStreams: [],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('jpn'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('jpn'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add' as const,
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const audioOnly = mount(TrackInspectorModal, { props: { item: baseItem, mode: 'audio' } });
+    expect(audioOnly.text()).toContain('Audio Tracks');
+    expect(audioOnly.text()).toContain('Save Audio');
+    expect(audioOnly.text()).not.toContain('Subtitle Merge Strategy');
+
+    const subsOnly = mount(TrackInspectorModal, { props: { item: baseItem, mode: 'subtitles' } });
+    expect(subsOnly.text()).toContain('Subtitles & Sync Inspector');
+    expect(subsOnly.text()).toContain('Save Subtitles');
+    expect(subsOnly.text()).not.toContain('Audio Tracks');
+  });
+
   it('BaseModalShell focuses native dialog on open, emits close on Escape, and enforces safe light-dismiss', async () => {
     const wrapper = mount(BaseModalShell, {
       attachTo: document.body,
@@ -1650,6 +1705,98 @@ describe('Client Modals & App', () => {
     const secondSave = wrapper.emitted('save')?.[1]?.[0] as TrackSelection | undefined;
     expect(secondSave?.audioTracks[0]?.language).toBe('eng');
     expect(secondSave?.audioFilterCustomized).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('renders detailed 5-window sync bars and high-contrast action buttons in TrackInspectorModal', () => {
+    const item: ScannedItem = {
+      id: asItemId('ti-sync-bars-1'),
+      sourcePath: '/in/Spartacus.S01E01.mkv',
+      relativePath: 'Spartacus.S01E01.mkv',
+      fileName: 'Spartacus.S01E01.mkv',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      include: true,
+      parsedTitle: 'Spartacus',
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 3200,
+        sizeBytes: 1000,
+        bitrateBps: 1000,
+        videoStreams: [{ index: 0, codecName: 'hevc', width: 1920, height: 1080 }],
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('eng'),
+            channels: 6,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: '/in/Spartacus.S01E01.spa.srt',
+          relativePath: 'Spartacus.S01E01.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            referenceSource: 'embedded_text',
+            classification: 'PIECEWISE_SYNC',
+            confidencePercent: 76,
+            offsetSec: 13.3,
+            scaleFactor: 1,
+            maxMidResSec: 1.54,
+            meanCorr: 0.76,
+            firstVoiceRefSec: 7.0,
+            firstVoiceSubSec: 0.0,
+            lastVoiceRefSec: 3052.1,
+            lastVoiceSubSec: 3032.1,
+            windows: [
+              { slot: 'w0_start', srcStartSec: 7, lagSec: 13.3, corr: 0.41 },
+              { slot: 'w1_25', srcStartSec: 717, lagSec: 9.8, corr: 0.65 },
+              { slot: 'w2_50', srcStartSec: 1473, lagSec: 1.54, corr: 0.93 },
+              { slot: 'w3_75', srcStartSec: 2229, lagSec: 0.0, corr: 0.97 },
+              { slot: 'w4_end', srcStartSec: 2939, lagSec: 0.02, corr: 0.82 }
+            ],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-14T00:00:00.000Z'
+          }
+        }
+      ],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: ['/in/Spartacus.S01E01.spa.srt'],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const wrapper = mount(TrackInspectorModal, {
+      props: { item, mode: 'subtitles' }
+    });
+
+    expect(wrapper.find('.vo-sync-bars--detailed').exists()).toBe(true);
+    expect(wrapper.findAll('.vo-sync-win-card')).toHaveLength(5);
+    expect(wrapper.findAll('.vo-sync-win-card--warn')).toHaveLength(3);
+    expect(wrapper.findAll('.vo-sync-win-card--ok')).toHaveLength(2);
+    expect(wrapper.find('#sub-sync-recheck-btn').classes()).toContain('vo-sync-btn--check');
+    expect(wrapper.find('#sub-sync-repair-btn').classes()).toContain('vo-sync-btn--repair');
+    expect(wrapper.find('#sub-sync-delete-btn').classes()).toContain('vo-sync-btn--delete');
+    expect(wrapper.find('#sub-ext-up-0').classes()).toContain('vo-sub-ctrl-btn');
     wrapper.unmount();
   });
 });

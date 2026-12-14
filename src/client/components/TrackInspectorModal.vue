@@ -10,6 +10,7 @@ import {
   asIso639_2Code,
   type ScannedItem,
   type SubtitleMergeMode,
+  type TrackInspectorMode,
   type TrackSelection
 } from '../../domain/types.ts';
 import BaseModalShell from './BaseModalShell.vue';
@@ -19,16 +20,44 @@ import TrackInspectorSubtitlesSection from './TrackInspectorSubtitlesSection.vue
 const props = defineProps<{
   readonly item: ScannedItem | null;
   readonly bulkCount?: number;
+  readonly mode?: TrackInspectorMode;
+  readonly syncBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'save', selection: TrackSelection, applySeries: boolean): void;
+  (e: 'save', selection: TrackSelection): void;
+  (e: 'recheck-subtitle-sync', item: ScannedItem): void;
+  (e: 'repair-subtitle-sync', item: ScannedItem): void;
+  (e: 'ignore-subtitle-sync', item: ScannedItem, ignored: boolean): void;
+  (e: 'delete-subtitle-shadow', item: ScannedItem): void;
 }>();
 
 const draft = ref<TrackSelection | null>(null);
-const applyToSeries = ref(false);
 const isBulkMode = computed<boolean>(() => (props.bulkCount ?? 0) > 1);
+const effectiveMode = computed<TrackInspectorMode>(() =>
+  isBulkMode.value ? 'all' : (props.mode ?? 'all')
+);
+const showAudioSection = computed<boolean>(() => effectiveMode.value !== 'subtitles');
+const showSubtitlesSection = computed<boolean>(() => effectiveMode.value !== 'audio');
+const modalTitle = computed<string>(() => {
+  if (effectiveMode.value === 'audio') {
+    return 'Audio Tracks';
+  }
+  if (effectiveMode.value === 'subtitles') {
+    return 'Subtitles & Sync Inspector';
+  }
+  return 'Track Inspector';
+});
+const saveButtonLabel = computed<string>(() => {
+  if (effectiveMode.value === 'audio') {
+    return 'Save Audio';
+  }
+  if (effectiveMode.value === 'subtitles') {
+    return 'Save Subtitles';
+  }
+  return 'Save Tracks';
+});
 const includedAudioCount = computed(
   (): number => draft.value?.audioTracks.filter((t) => t.include).length ?? 0
 );
@@ -37,10 +66,11 @@ const draftHasUndeterminedAudio = computed<boolean>(() =>
 );
 
 watch(
-  () => props.item,
-  (next): void => {
-    draft.value = next ? structuredClone(toRaw(next.trackSelection)) : null;
-    applyToSeries.value = false;
+  () => props.item?.id,
+  (nextId, prevId): void => {
+    if (nextId !== prevId || !draft.value) {
+      draft.value = props.item ? structuredClone(toRaw(props.item.trackSelection)) : null;
+    }
   },
   { immediate: true }
 );
@@ -182,25 +212,21 @@ function handleSave(): void {
         prev.isDefault !== track.isDefault
       );
     });
-  emit(
-    'save',
-    {
-      ...draft.value,
-      needsUserPrompt: false,
-      audioFilterCustomized: Boolean(
-        props.item.trackSelection.audioFilterCustomized || hasAudioChanges
-      ),
-      skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
-    },
-    applyToSeries.value
-  );
+  emit('save', {
+    ...draft.value,
+    needsUserPrompt: false,
+    audioFilterCustomized: Boolean(
+      props.item.trackSelection.audioFilterCustomized || hasAudioChanges
+    ),
+    skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
+  });
 }
 </script>
 
 <template>
   <BaseModalShell
     :open="Boolean(item && draft)"
-    title="Track Inspector"
+    :title="modalTitle"
     :badge="item?.mediaKind === 'tv' ? 'Series' : 'Movie'"
     :subtitle="
       item
@@ -218,15 +244,16 @@ function handleSave(): void {
     </template>
 
     <template v-if="item && draft">
-      <div v-if="draftHasUndeterminedAudio" class="vo-alert">
+      <div v-if="showAudioSection && draftHasUndeterminedAudio" class="vo-alert">
         Audio language is undetermined (und). Select a valid language from the list to allow
         processing.
       </div>
-      <div v-if="draft.promptReason" class="vo-alert vo-alert--warn">
+      <div v-if="showSubtitlesSection && draft.promptReason" class="vo-alert vo-alert--warn">
         {{ draft.promptReason }}
       </div>
 
       <TrackInspectorAudioSection
+        v-if="showAudioSection"
         :audio-streams="item.probe.audioStreams"
         :audio-tracks="draft.audioTracks"
         :included-audio-count="includedAudioCount"
@@ -236,6 +263,7 @@ function handleSave(): void {
       />
 
       <TrackInspectorSubtitlesSection
+        v-if="showSubtitlesSection"
         :subtitle-streams="item.probe.subtitleStreams"
         :external-subtitles="item.externalSubtitles"
         :needs-user-prompt="item.trackSelection.needsUserPrompt"
@@ -245,25 +273,21 @@ function handleSave(): void {
         :external-subtitle-order="draft.externalSubtitleOrder"
         :skip-auto-subtitles="Boolean(draft.skipAutoSubtitles)"
         :is-bulk-mode="isBulkMode"
+        :sync-busy="Boolean(props.syncBusy)"
         @set-merge-mode="setMergeMode"
         @toggle-internal="toggleInternalSubtitle"
         @deselect-und-internal="deselectUndInternalSubtitles"
         @move-external="moveExternalSubtitle"
         @toggle-external="toggleExternalSubtitle"
         @toggle-skip-auto-subtitles="setSkipAutoSubtitles"
+        @recheck-subtitle-sync="item && emit('recheck-subtitle-sync', item)"
+        @repair-subtitle-sync="item && emit('repair-subtitle-sync', item)"
+        @ignore-subtitle-sync="(ignored) => item && emit('ignore-subtitle-sync', item, ignored)"
+        @delete-subtitle-shadow="item && emit('delete-subtitle-shadow', item)"
       />
     </template>
 
     <template v-if="item && draft" #footer>
-      <label v-if="item.mediaKind === 'tv' && !isBulkMode" class="vo-series-check">
-        <input
-          id="apply-series"
-          v-model="applyToSeries"
-          type="checkbox"
-          aria-label="Apply track setup to entire series"
-        />
-        Apply track setup to entire series
-      </label>
       <div class="vo-actions vo-inspector-actions">
         <button id="track-inspector-cancel-btn" type="button" class="vo-btn" @click="emit('close')">
           <span aria-hidden="true">✖️</span> Cancel
@@ -274,7 +298,7 @@ function handleSave(): void {
           class="vo-btn vo-btn--primary"
           @click="handleSave"
         >
-          <span aria-hidden="true">💾</span> Save Tracks
+          <span aria-hidden="true">💾</span> {{ saveButtonLabel }}
         </button>
       </div>
     </template>
@@ -282,14 +306,6 @@ function handleSave(): void {
 </template>
 
 <style scoped lang="scss">
-.vo-series-check {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--vo-space-2);
-  font-size: var(--vo-text-sm);
-  cursor: pointer;
-}
-
 .vo-inspector-actions {
   flex-shrink: 0;
 }

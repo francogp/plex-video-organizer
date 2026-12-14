@@ -1,0 +1,1007 @@
+import type { ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
+  MAX_CANDIDATES_PER_SEARCH,
+  MIN_AUDIO_SRT_CORR,
+  SCAN_CACHE_RETENTION_MS,
+  SUBTITLE_SYNC_ALGO_VERSION,
+  SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR,
+  SUBTITLE_SYNC_COARSE_STEP_MS,
+  SUBTITLE_SYNC_FIND_BEST_MIN_CORR,
+  SUBTITLE_SYNC_MIN_WINDOW_CUES,
+  SUBTITLE_SYNC_WINDOW_SEC
+} from '../../../domain/constants.ts';
+import {
+  binarizeVocalEnvelope,
+  computeDialogueWindowStarts,
+  evaluateSubtitleSyncAgainstReference,
+  formatConfigSubtitlesPrefix,
+  isRepairableClassification,
+  parseFramecrcPgs,
+  parseSrtDialogCues,
+  resolveSubtitleStorageScope,
+  rewriteSrtWithSyncReport,
+  selectActiveSpanishSubtitle
+} from '../../../domain/subtitleSync.ts';
+import {
+  asIso639_2Code,
+  type AudioStreamInfo,
+  type ExternalSubtitleFile,
+  type LogLevel,
+  type ScannedItem,
+  type SubtitleCandidate,
+  type SubtitleCue,
+  type SubtitleStreamInfo,
+  type SubtitleSyncReferenceSource,
+  type SubtitleSyncReport
+} from '../../../domain/types.ts';
+import { type AppConfig, resolvePortableInputPath } from '../../config.ts';
+import { ApiRateLimitError } from '../apiRateLimitGuard.ts';
+import {
+  extractEmbeddedTextSubtitle,
+  extractPgsFramecrcFull,
+  extractPgsFramecrcWindows,
+  extractVocalEnergyEnvelope
+} from '../media/ffmpegRunner.ts';
+import {
+  formatAutoSubtitleCompositeKey,
+  type AutoDownloadedSubtitleScope,
+  type ScanCacheDb,
+  type SubtitleSyncCacheKey
+} from '../scanCacheDb.ts';
+import { getSubtitleProviderAuthMode } from './subtitleProviderRegistry.ts';
+import {
+  downloadSubtitleCandidateForItem,
+  searchSpanishSubtitlesForItem,
+  type SubtitleServiceDeps
+} from './subtitleService.ts';
+
+const VOCAL_ENVELOPE_SAMPLE_RATE_HZ = 10;
+const PGS_CODECS = ['hdmv_pgs_subtitle', 'pgssub'] as const;
+const PGS_CODEC_SET: ReadonlySet<string> = new Set(PGS_CODECS);
+const EMBEDDED_TEXT_CODECS = [
+  'subrip',
+  'srt',
+  'ass',
+  'ssa',
+  'webvtt',
+  ...CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET
+] as const;
+const EMBEDDED_TEXT_SUBTITLE_CODECS: ReadonlySet<string> = new Set(EMBEDDED_TEXT_CODECS);
+
+/** Domain validation error for subtitle-sync endpoints (maps to HTTP 422). */
+export class SubtitleSyncValidationError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = 'SubtitleSyncValidationError';
+  }
+}
+
+export interface VerifySubtitleSyncOptions {
+  readonly bypassCache?: boolean;
+  readonly autoRepair?: boolean;
+  readonly acquireStage2Slot?: () => Promise<() => void>;
+  readonly onLog?: (level: LogLevel, message: string) => void;
+  readonly registerChild?: (child: ChildProcess | null) => void;
+}
+
+export interface VerifySubtitleSyncResult {
+  readonly item: ScannedItem;
+  readonly report: SubtitleSyncReport | null;
+}
+
+interface CachedReference {
+  readonly source: SubtitleSyncReferenceSource;
+  readonly refData: Uint8Array | readonly SubtitleCue[];
+  readonly sampleStepMs?: number;
+}
+
+function getConfigSubtitlesDir(configDir: string): string {
+  return path.join(configDir, 'subtitles');
+}
+
+function getBackupDir(configDir: string): string {
+  return path.join(configDir, 'subtitle-backups');
+}
+
+function getBackupFilePath(
+  configDir: string,
+  storageScope: AutoDownloadedSubtitleScope,
+  relativePath: string
+): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${storageScope}:${relativePath}`)
+    .digest('hex')
+    .slice(0, 16);
+  return path.join(getBackupDir(configDir), `${hash}.bak.srt`);
+}
+
+function buildSubtitleSyncCacheKey(
+  subStorageScope: AutoDownloadedSubtitleScope,
+  subRelativePath: string,
+  subStat: { readonly size: number; readonly mtimeMs: number },
+  videoStat: { readonly size: number; readonly mtimeMs: number }
+): SubtitleSyncCacheKey {
+  return {
+    subStorageScope,
+    subRelativePath,
+    subSizeBytes: subStat.size,
+    subMtimeMs: subStat.mtimeMs,
+    videoSizeBytes: videoStat.size,
+    videoMtimeMs: videoStat.mtimeMs,
+    algoVersion: SUBTITLE_SYNC_ALGO_VERSION
+  };
+}
+
+function buildPrimaryRefLanguages(item: ScannedItem): readonly string[] {
+  const audioStream = selectReferenceAudioStream(item.probe.audioStreams);
+  const candidates = [audioStream?.language ?? '', 'eng', 'spa'];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const lang of candidates) {
+    const clean = lang.trim().toLowerCase();
+    if (clean && clean !== 'und' && !seen.has(clean)) {
+      seen.add(clean);
+      result.push(clean);
+    }
+  }
+  return result;
+}
+
+function selectReferenceSubtitleStream(
+  streams: readonly SubtitleStreamInfo[],
+  primaryLangs: readonly string[],
+  allowFallback: boolean
+): SubtitleStreamInfo | undefined {
+  const nonForced = streams.filter((s) => !s.isForced);
+  if (nonForced.length === 0) {
+    return undefined;
+  }
+  for (const lang of primaryLangs) {
+    const match = nonForced.find((s) => s.language.trim().toLowerCase() === lang);
+    if (match) {
+      return match;
+    }
+  }
+  return allowFallback ? nonForced[0] : undefined;
+}
+
+function selectReferenceAudioStream(
+  streams: readonly AudioStreamInfo[]
+): AudioStreamInfo | undefined {
+  const eligible = streams.filter((s) => !s.isCommentary && !s.isAudioDescription);
+  if (eligible.length === 0) {
+    return undefined;
+  }
+  return [...eligible].sort((a, b) => b.channels - a.channels)[0];
+}
+
+function hasSparseWindows(cues: readonly SubtitleCue[], windows: readonly number[]): boolean {
+  if (windows.length === 0) {
+    return cues.length < SUBTITLE_SYNC_MIN_WINDOW_CUES;
+  }
+  let sparseCount = 0;
+  for (const winStart of windows) {
+    const winEnd = winStart + SUBTITLE_SYNC_WINDOW_SEC;
+    const count = cues.filter((c) => c.startSec >= winStart && c.startSec <= winEnd).length;
+    if (count < SUBTITLE_SYNC_MIN_WINDOW_CUES) {
+      sparseCount += 1;
+    }
+  }
+  return sparseCount >= 2;
+}
+
+function filterCuesToWindows(
+  cues: readonly SubtitleCue[],
+  windows: readonly number[]
+): readonly SubtitleCue[] {
+  return cues.filter((cue) =>
+    windows.some(
+      (winStart) => cue.endSec >= winStart && cue.startSec <= winStart + SUBTITLE_SYNC_WINDOW_SEC
+    )
+  );
+}
+
+async function runWithStage2Slot<T>(
+  options: VerifySubtitleSyncOptions,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (!options.acquireStage2Slot) {
+    return fn();
+  }
+  const release = await options.acquireStage2Slot();
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function resolveReadablePath(
+  config: AppConfig,
+  storedPath: string,
+  relativePath: string
+): Promise<string> {
+  try {
+    return await resolvePortableInputPath(config, storedPath, relativePath);
+  } catch {
+    return storedPath;
+  }
+}
+
+async function resolveReadableVideoPath(item: ScannedItem, config: AppConfig): Promise<string> {
+  return resolveReadablePath(config, item.sourcePath, item.relativePath);
+}
+
+async function evaluateWindowedCueTier(
+  referenceSource: 'embedded_text' | 'embedded_pgs',
+  extractStage1: () => Promise<string>,
+  extractFull: () => Promise<string>,
+  parseCues: (raw: string) => readonly SubtitleCue[],
+  spaCues: readonly SubtitleCue[],
+  durationSeconds: number,
+  windows: readonly number[],
+  options: VerifySubtitleSyncOptions
+): Promise<{
+  readonly report: SubtitleSyncReport;
+  readonly refCues: readonly SubtitleCue[];
+} | null> {
+  const rawStage1 = await extractStage1();
+  const cues1 = filterCuesToWindows(parseCues(rawStage1), windows);
+  if (cues1.length > 0 && !hasSparseWindows(cues1, windows)) {
+    const report1 = evaluateSubtitleSyncAgainstReference(spaCues, cues1, {
+      durationSeconds,
+      referenceSource
+    });
+    if (
+      report1.classification !== 'LOW_CONFIDENCE' &&
+      report1.classification !== 'PIECEWISE_SYNC'
+    ) {
+      return { report: report1, refCues: cues1 };
+    }
+  }
+
+  const rawFull = await runWithStage2Slot(options, extractFull);
+  const cuesFull = parseCues(rawFull);
+  if (cuesFull.length < 2) {
+    return null;
+  }
+  return {
+    report: evaluateSubtitleSyncAgainstReference(spaCues, cuesFull, {
+      durationSeconds,
+      referenceSource
+    }),
+    refCues: cuesFull
+  };
+}
+
+function evaluateTier1Text(
+  videoPath: string,
+  stream: SubtitleStreamInfo,
+  spaCues: readonly SubtitleCue[],
+  durationSeconds: number,
+  windows: readonly number[],
+  options: VerifySubtitleSyncOptions
+): Promise<{
+  readonly report: SubtitleSyncReport;
+  readonly refCues: readonly SubtitleCue[];
+} | null> {
+  return evaluateWindowedCueTier(
+    'embedded_text',
+    () => extractEmbeddedTextSubtitle(videoPath, stream.index, windows, options.registerChild),
+    () => extractEmbeddedTextSubtitle(videoPath, stream.index, undefined, options.registerChild),
+    parseSrtDialogCues,
+    spaCues,
+    durationSeconds,
+    windows,
+    options
+  );
+}
+
+function evaluateTier2Pgs(
+  videoPath: string,
+  stream: SubtitleStreamInfo,
+  spaCues: readonly SubtitleCue[],
+  durationSeconds: number,
+  windows: readonly number[],
+  options: VerifySubtitleSyncOptions
+): Promise<{
+  readonly report: SubtitleSyncReport;
+  readonly refCues: readonly SubtitleCue[];
+} | null> {
+  return evaluateWindowedCueTier(
+    'embedded_pgs',
+    () => extractPgsFramecrcWindows(videoPath, stream.index, windows, options.registerChild),
+    () => extractPgsFramecrcFull(videoPath, stream.index, options.registerChild),
+    parseFramecrcPgs,
+    spaCues,
+    durationSeconds,
+    windows,
+    options
+  );
+}
+
+async function evaluateTier3Audio(
+  videoPath: string,
+  stream: AudioStreamInfo,
+  spaCues: readonly SubtitleCue[],
+  durationSeconds: number,
+  windows: readonly number[],
+  options: VerifySubtitleSyncOptions
+): Promise<{ readonly report: SubtitleSyncReport; readonly refSignal: Uint8Array } | null> {
+  const rms1 = await extractVocalEnergyEnvelope(
+    videoPath,
+    stream.index,
+    stream.channels,
+    windows,
+    options.registerChild
+  );
+  const bin1 = binarizeVocalEnvelope(
+    rms1,
+    VOCAL_ENVELOPE_SAMPLE_RATE_HZ,
+    SUBTITLE_SYNC_COARSE_STEP_MS
+  );
+  if (bin1.length > 0) {
+    const report1 = evaluateSubtitleSyncAgainstReference(spaCues, bin1, {
+      durationSeconds,
+      referenceSource: 'direct_audio_fc',
+      sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+    });
+    if (
+      report1.classification !== 'LOW_CONFIDENCE' &&
+      report1.classification !== 'PIECEWISE_SYNC' &&
+      report1.meanCorr >= MIN_AUDIO_SRT_CORR
+    ) {
+      return { report: report1, refSignal: bin1 };
+    }
+  }
+
+  const rmsFull = await runWithStage2Slot(options, () =>
+    extractVocalEnergyEnvelope(
+      videoPath,
+      stream.index,
+      stream.channels,
+      undefined,
+      options.registerChild
+    )
+  );
+  const binFull = binarizeVocalEnvelope(
+    rmsFull,
+    VOCAL_ENVELOPE_SAMPLE_RATE_HZ,
+    SUBTITLE_SYNC_COARSE_STEP_MS
+  );
+  if (binFull.length === 0) {
+    return null;
+  }
+  const reportFull = evaluateSubtitleSyncAgainstReference(spaCues, binFull, {
+    durationSeconds,
+    referenceSource: 'direct_audio_fc',
+    sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+  });
+  if (reportFull.classification === 'LOW_CONFIDENCE' || reportFull.meanCorr < MIN_AUDIO_SRT_CORR) {
+    return null;
+  }
+  return { report: reportFull, refSignal: binFull };
+}
+
+async function runCascadeForCues(
+  item: ScannedItem,
+  videoPath: string,
+  spaCues: readonly SubtitleCue[],
+  options: VerifySubtitleSyncOptions
+): Promise<{ readonly report: SubtitleSyncReport; readonly cachedRef?: CachedReference }> {
+  const durationSeconds = item.probe.durationSeconds;
+  const windows = computeDialogueWindowStarts(spaCues, durationSeconds);
+  const primaryLangs = buildPrimaryRefLanguages(item);
+  const textStreams = item.probe.subtitleStreams.filter((s) =>
+    EMBEDDED_TEXT_SUBTITLE_CODECS.has(s.codecName)
+  );
+  const pgsStreams = item.probe.subtitleStreams.filter((s) => PGS_CODEC_SET.has(s.codecName));
+
+  const tryEvaluateStream = async (
+    kind: 'text' | 'pgs',
+    stream: SubtitleStreamInfo | undefined
+  ): Promise<{
+    readonly report: SubtitleSyncReport;
+    readonly cachedRef: CachedReference;
+  } | null> => {
+    if (!stream) {
+      return null;
+    }
+    const source = kind === 'text' ? 'embedded_text' : 'embedded_pgs';
+    try {
+      const res =
+        kind === 'text'
+          ? await evaluateTier1Text(videoPath, stream, spaCues, durationSeconds, windows, options)
+          : await evaluateTier2Pgs(videoPath, stream, spaCues, durationSeconds, windows, options);
+      return res ? { report: res.report, cachedRef: { source, refData: res.refCues } } : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const primaryText = selectReferenceSubtitleStream(textStreams, primaryLangs, false);
+  const primaryPgs = selectReferenceSubtitleStream(pgsStreams, primaryLangs, false);
+  const fallbackText = selectReferenceSubtitleStream(textStreams, primaryLangs, true);
+  const fallbackPgs = selectReferenceSubtitleStream(pgsStreams, primaryLangs, true);
+
+  const orderedEmbedded: {
+    readonly kind: 'text' | 'pgs';
+    readonly stream: SubtitleStreamInfo | undefined;
+  }[] = [
+    { kind: 'text', stream: primaryText },
+    { kind: 'pgs', stream: primaryPgs },
+    { kind: 'text', stream: fallbackText?.index !== primaryText?.index ? fallbackText : undefined },
+    { kind: 'pgs', stream: fallbackPgs?.index !== primaryPgs?.index ? fallbackPgs : undefined }
+  ];
+
+  for (const candidate of orderedEmbedded) {
+    const result = await tryEvaluateStream(candidate.kind, candidate.stream);
+    if (result) {
+      return result;
+    }
+  }
+
+  const audioStream = selectReferenceAudioStream(item.probe.audioStreams);
+  if (audioStream) {
+    try {
+      const tier3 = await evaluateTier3Audio(
+        videoPath,
+        audioStream,
+        spaCues,
+        durationSeconds,
+        windows,
+        options
+      );
+      if (tier3) {
+        return {
+          report: tier3.report,
+          cachedRef: {
+            source: 'direct_audio_fc',
+            refData: tier3.refSignal,
+            sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+          }
+        };
+      }
+    } catch {
+      // Fall through to Tier 4.
+    }
+  }
+
+  const engSub = item.externalSubtitles.find((s) => s.language === 'eng' && !s.isForced);
+  if (engSub) {
+    try {
+      const rawEng = await fs.readFile(engSub.path, 'utf8');
+      const engCues = parseSrtDialogCues(rawEng);
+      if (engCues.length >= 2) {
+        return {
+          report: evaluateSubtitleSyncAgainstReference(spaCues, engCues, {
+            durationSeconds,
+            referenceSource: 'external_eng_fallback'
+          }),
+          cachedRef: { source: 'external_eng_fallback', refData: engCues }
+        };
+      }
+    } catch {
+      // Fall through to none.
+    }
+  }
+
+  return {
+    report: evaluateSubtitleSyncAgainstReference(spaCues, [], {
+      durationSeconds,
+      referenceSource: 'none'
+    })
+  };
+}
+
+async function ensurePristineBackup(
+  subPath: string,
+  configDir: string,
+  storageScope: AutoDownloadedSubtitleScope,
+  relativePath: string
+): Promise<string> {
+  const backupPath = getBackupFilePath(configDir, storageScope, relativePath);
+  try {
+    await fs.access(backupPath);
+    return backupPath;
+  } catch {
+    await fs.mkdir(getBackupDir(configDir), { recursive: true });
+    const raw = await fs.readFile(subPath);
+    await fs.writeFile(backupPath, raw);
+    return backupPath;
+  }
+}
+
+async function writeAtomicFileSameDir(targetPath: string, content: string | Buffer): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.${String(Temporal.Now.instant().epochMilliseconds)}.tmp`
+  );
+  await fs.writeFile(tmpPath, content);
+  await fs.rename(tmpPath, targetPath);
+}
+
+async function resolveWritableRepairTarget(
+  item: ScannedItem,
+  sub: ExternalSubtitleFile,
+  config: AppConfig
+): Promise<{
+  readonly targetPath: string;
+  readonly relativePath: string;
+  readonly scope: AutoDownloadedSubtitleScope;
+}> {
+  const dir = path.dirname(sub.path);
+  try {
+    await fs.access(dir, fs.constants.W_OK);
+    return {
+      targetPath: sub.path,
+      relativePath: sub.relativePath,
+      scope: resolveSubtitleStorageScope(sub.path, config.configDir)
+    };
+  } catch {
+    const shadowDir = getConfigSubtitlesDir(config.configDir);
+    const shadowName = `${item.id}.spa${sub.extension || '.srt'}`;
+    return {
+      targetPath: path.join(shadowDir, shadowName),
+      relativePath: shadowName,
+      scope: 'config'
+    };
+  }
+}
+
+function updateItemExternalSubSync(
+  item: ScannedItem,
+  subPath: string,
+  updatedSub: ExternalSubtitleFile
+): ScannedItem {
+  const exists = item.externalSubtitles.some((s) => s.path === updatedSub.path);
+  const nextSubs = exists
+    ? item.externalSubtitles.map((s) => (s.path === updatedSub.path ? updatedSub : s))
+    : [...item.externalSubtitles.filter((s) => s.path !== subPath), updatedSub];
+  return { ...item, externalSubtitles: nextSubs };
+}
+
+function canAutoRepairInScan(report: SubtitleSyncReport): boolean {
+  if (!isRepairableClassification(report.classification)) {
+    return false;
+  }
+  if (report.referenceSource === 'embedded_text' || report.referenceSource === 'embedded_pgs') {
+    return true;
+  }
+  return (
+    report.referenceSource === 'direct_audio_fc' &&
+    report.meanCorr >= SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR
+  );
+}
+
+const REPAIR_CORR_REGRESSION_TOLERANCE = 0.03;
+
+function verifyRepairedSrtInMemory(
+  repairedContent: string,
+  durationSeconds: number,
+  preReport: SubtitleSyncReport,
+  cachedRef?: CachedReference
+): { readonly postReport: SubtitleSyncReport; readonly degraded: boolean } {
+  if (!cachedRef) {
+    return { postReport: { ...preReport, repaired: true }, degraded: false };
+  }
+  const repairedCues = parseSrtDialogCues(repairedContent);
+  const postReport = evaluateSubtitleSyncAgainstReference(repairedCues, cachedRef.refData, {
+    durationSeconds,
+    referenceSource: cachedRef.source,
+    sampleStepMs: cachedRef.sampleStepMs
+  });
+  const degraded =
+    postReport.classification === 'LOW_CONFIDENCE' ||
+    (postReport.classification !== 'OK' &&
+      postReport.meanCorr < preReport.meanCorr - REPAIR_CORR_REGRESSION_TOLERANCE);
+  return {
+    postReport: { ...postReport, repaired: !degraded && postReport.classification === 'OK' },
+    degraded
+  };
+}
+
+/** Verifies (and optionally auto-repairs) an item's active non-forced `.spa.srt` subtitle. */
+export async function verifyItemSubtitleSync(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null,
+  options: VerifySubtitleSyncOptions = {}
+): Promise<VerifySubtitleSyncResult> {
+  const activeSub = selectActiveSpanishSubtitle(
+    item.externalSubtitles,
+    formatConfigSubtitlesPrefix(config.configDir)
+  );
+  if (!activeSub) {
+    return { item, report: null };
+  }
+
+  const storageScope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
+  const [readableSubPath, videoPath] = await Promise.all([
+    resolveReadablePath(config, activeSub.path, activeSub.relativePath),
+    resolveReadableVideoPath(item, config)
+  ]);
+  const [subStat, videoStat] = await Promise.all([fs.stat(readableSubPath), fs.stat(videoPath)]);
+
+  const ignoredByUser = db
+    ? db.getSubtitleSyncOverride(storageScope, activeSub.relativePath, subStat.size)
+    : false;
+
+  if (!options.bypassCache && db) {
+    const cached = db.getSubtitleSyncCache(
+      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, subStat, videoStat)
+    );
+    if (cached) {
+      const merged: SubtitleSyncReport = { ...cached, ignoredByUser };
+      return {
+        item: updateItemExternalSubSync(item, activeSub.path, {
+          ...activeSub,
+          syncReport: merged
+        }),
+        report: merged
+      };
+    }
+  }
+
+  const rawSrt = await fs.readFile(readableSubPath, 'utf8');
+  const spaCues = parseSrtDialogCues(rawSrt);
+  options.onLog?.(
+    'info',
+    `Analyzing subtitle sync for ${item.fileName} (${String(spaCues.length)} cues)...`
+  );
+  const { report: baseReport, cachedRef } = await runCascadeForCues(
+    item,
+    videoPath,
+    spaCues,
+    options
+  );
+
+  const autoKey = formatAutoSubtitleCompositeKey(storageScope, activeSub.relativePath);
+  const isAuto =
+    activeSub.downloadOrigin === 'auto' ||
+    Boolean(db?.getAllAutoDownloadedSubtitles().has(autoKey));
+
+  let finalReport: SubtitleSyncReport = { ...baseReport, ignoredByUser };
+  let updatedSub: ExternalSubtitleFile = { ...activeSub, syncReport: finalReport };
+
+  const candidateAutoSrt =
+    options.autoRepair && isAuto && canAutoRepairInScan(finalReport)
+      ? rewriteSrtWithSyncReport(rawSrt, finalReport)
+      : null;
+  const autoVerify =
+    candidateAutoSrt !== null
+      ? verifyRepairedSrtInMemory(
+          candidateAutoSrt,
+          item.probe.durationSeconds,
+          finalReport,
+          cachedRef
+        )
+      : null;
+
+  if (candidateAutoSrt !== null && autoVerify && !autoVerify.degraded) {
+    await ensurePristineBackup(
+      readableSubPath,
+      config.configDir,
+      storageScope,
+      activeSub.relativePath
+    );
+    await writeAtomicFileSameDir(readableSubPath, candidateAutoSrt);
+    const postStat = await fs.stat(readableSubPath);
+    finalReport = { ...autoVerify.postReport, ignoredByUser };
+    updatedSub = { ...updatedSub, syncReport: finalReport };
+    db?.setSubtitleSyncCache(
+      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, postStat, videoStat),
+      finalReport
+    );
+  } else {
+    db?.setSubtitleSyncCache(
+      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, subStat, videoStat),
+      finalReport
+    );
+  }
+
+  return {
+    item: updateItemExternalSubSync(item, activeSub.path, updatedSub),
+    report: finalReport
+  };
+}
+
+/** Manually repairs an item's active `.spa.srt`, writing a shadow file if `INPUT_DIR` is `:ro`. */
+export async function repairItemSubtitleSync(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null
+): Promise<VerifySubtitleSyncResult> {
+  const activeSub = selectActiveSpanishSubtitle(
+    item.externalSubtitles,
+    formatConfigSubtitlesPrefix(config.configDir)
+  );
+  if (!activeSub) {
+    throw new SubtitleSyncValidationError('No active non-forced Spanish subtitle found for item.');
+  }
+
+  const readableSubPath = await resolveReadablePath(config, activeSub.path, activeSub.relativePath);
+  const videoPath = await resolveReadableVideoPath(item, config);
+  const origScope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
+  const backupPath = getBackupFilePath(config.configDir, origScope, activeSub.relativePath);
+  let sourceRaw: string;
+  try {
+    sourceRaw = await fs.readFile(backupPath, 'utf8');
+  } catch {
+    sourceRaw = await fs.readFile(readableSubPath, 'utf8');
+  }
+  const sourceCues = parseSrtDialogCues(sourceRaw);
+  const { report, cachedRef } = await runCascadeForCues(item, videoPath, sourceCues, {});
+  if (!isRepairableClassification(report.classification)) {
+    throw new SubtitleSyncValidationError('Subtitle sync report is not repairable.');
+  }
+
+  const repairedContent = rewriteSrtWithSyncReport(sourceRaw, report);
+  const { postReport, degraded } = verifyRepairedSrtInMemory(
+    repairedContent,
+    item.probe.durationSeconds,
+    report,
+    cachedRef
+  );
+  if (degraded) {
+    throw new Error(
+      'Automatic repair did not improve subtitle alignment. Try searching for another subtitle.'
+    );
+  }
+
+  await ensurePristineBackup(readableSubPath, config.configDir, origScope, activeSub.relativePath);
+  const target = await resolveWritableRepairTarget(item, activeSub, config);
+  await writeAtomicFileSameDir(target.targetPath, repairedContent);
+
+  const [postStat, videoStat] = await Promise.all([fs.stat(target.targetPath), fs.stat(videoPath)]);
+
+  const repairedReport: SubtitleSyncReport = {
+    ...postReport,
+    checkedAt: Temporal.Now.instant().toString()
+  };
+
+  db?.setSubtitleSyncCache(
+    buildSubtitleSyncCacheKey(target.scope, target.relativePath, postStat, videoStat),
+    repairedReport
+  );
+
+  const nextSub: ExternalSubtitleFile = {
+    ...activeSub,
+    path: target.targetPath,
+    relativePath: target.relativePath,
+    syncReport: repairedReport
+  };
+
+  return {
+    item: updateItemExternalSubSync(item, activeSub.path, nextSub),
+    report: repairedReport
+  };
+}
+
+function sortCandidatesKeylessFirst(
+  candidates: readonly SubtitleCandidate[]
+): readonly SubtitleCandidate[] {
+  return [...candidates].sort((a, b) => {
+    const aKeyed = getSubtitleProviderAuthMode(a.provider) === 'keyed' ? 1 : 0;
+    const bKeyed = getSubtitleProviderAuthMode(b.provider) === 'keyed' ? 1 : 0;
+    if (aKeyed !== bKeyed) {
+      return aKeyed - bKeyed;
+    }
+    return b.score - a.score;
+  });
+}
+
+/** Searches and evaluates up to `MAX_CANDIDATES_PER_SEARCH` (8) candidates, stopping on first passing match. */
+export async function findBestSubtitleCandidateForItem(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null,
+  deps: SubtitleServiceDeps = {},
+  onLog?: (level: LogLevel, message: string) => void
+): Promise<VerifySubtitleSyncResult> {
+  const candidates = await searchSpanishSubtitlesForItem(item, config, deps, onLog);
+  const ordered = sortCandidatesKeylessFirst(candidates).slice(0, MAX_CANDIDATES_PER_SEARCH);
+  if (ordered.length === 0) {
+    return {
+      item,
+      report: selectActiveSpanishSubtitle(item.externalSubtitles)?.syncReport ?? null
+    };
+  }
+
+  const videoPath = await resolveReadableVideoPath(item, config);
+  const videoStat = await fs.stat(videoPath);
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-sub-search-'));
+  let cachedRef: CachedReference | null = null;
+
+  try {
+    for (const candidate of ordered) {
+      let downloaded: ExternalSubtitleFile;
+      try {
+        downloaded = await downloadSubtitleCandidateForItem(item, candidate, config, {
+          ...deps,
+          targetDir: tempDir
+        });
+      } catch (err) {
+        if (err instanceof ApiRateLimitError) {
+          onLog?.('warn', `Provider ${candidate.provider} rate-limited during search; continuing.`);
+          continue;
+        }
+        onLog?.(
+          'warn',
+          `Candidate ${candidate.releaseName} failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
+
+      const rawCandidate = await fs.readFile(downloaded.path, 'utf8');
+      const spaCues = parseSrtDialogCues(rawCandidate);
+      let report: SubtitleSyncReport;
+      if (cachedRef) {
+        report = evaluateSubtitleSyncAgainstReference(spaCues, cachedRef.refData, {
+          durationSeconds: item.probe.durationSeconds,
+          referenceSource: cachedRef.source,
+          sampleStepMs: cachedRef.sampleStepMs
+        });
+      } else {
+        const cascade = await runCascadeForCues(item, videoPath, spaCues, {});
+        report = cascade.report;
+        cachedRef = cascade.cachedRef ?? null;
+      }
+
+      const passes =
+        report.classification === 'OK' ||
+        (isRepairableClassification(report.classification) &&
+          report.meanCorr >= SUBTITLE_SYNC_FIND_BEST_MIN_CORR);
+      if (!passes) {
+        continue;
+      }
+
+      const finalSrt = isRepairableClassification(report.classification)
+        ? rewriteSrtWithSyncReport(rawCandidate, report)
+        : rawCandidate;
+      const finalReport: SubtitleSyncReport = isRepairableClassification(report.classification)
+        ? { ...report, repaired: true }
+        : report;
+
+      const existing = selectActiveSpanishSubtitle(
+        item.externalSubtitles,
+        formatConfigSubtitlesPrefix(config.configDir)
+      );
+      const target = existing
+        ? await resolveWritableRepairTarget(item, existing, config)
+        : {
+            targetPath: path.join(getConfigSubtitlesDir(config.configDir), `${item.id}.spa.srt`),
+            relativePath: `${item.id}.spa.srt`,
+            scope: 'config' as AutoDownloadedSubtitleScope
+          };
+
+      await writeAtomicFileSameDir(target.targetPath, finalSrt);
+      if (existing) {
+        const existingScope = resolveSubtitleStorageScope(existing.path, config.configDir);
+        const existingBackupPath = getBackupFilePath(
+          config.configDir,
+          existingScope,
+          existing.relativePath
+        );
+        await fs.rm(existingBackupPath, { force: true });
+      }
+      const postStat = await fs.stat(target.targetPath);
+      db?.setSubtitleSyncCache(
+        buildSubtitleSyncCacheKey(target.scope, target.relativePath, postStat, videoStat),
+        finalReport
+      );
+      db?.upsertAutoDownloadedSubtitle({
+        storageScope: target.scope,
+        relativePath: target.relativePath,
+        itemRelativePath: item.relativePath,
+        provider: candidate.provider
+      });
+
+      const nextSub: ExternalSubtitleFile = {
+        path: target.targetPath,
+        relativePath: target.relativePath,
+        extension: path.extname(target.targetPath) || '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false,
+        downloadedFrom: candidate.provider,
+        downloadOrigin: 'auto',
+        syncReport: finalReport
+      };
+      return {
+        item: updateItemExternalSubSync(item, existing?.path ?? target.targetPath, nextSub),
+        report: finalReport
+      };
+    }
+
+    return {
+      item,
+      report:
+        selectActiveSpanishSubtitle(
+          item.externalSubtitles,
+          formatConfigSubtitlesPrefix(config.configDir)
+        )?.syncReport ?? null
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** Deletes a writable `.spa.srt` (or shadow copy in `CONFIG_DIR/subtitles/`), its backup, and cache. */
+export async function deleteItemSubtitleShadow(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null
+): Promise<ScannedItem> {
+  const activeSub = selectActiveSpanishSubtitle(
+    item.externalSubtitles,
+    formatConfigSubtitlesPrefix(config.configDir)
+  );
+  if (!activeSub) {
+    return item;
+  }
+
+  const scope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
+  try {
+    await fs.access(path.dirname(activeSub.path), fs.constants.W_OK);
+  } catch {
+    throw new SubtitleSyncValidationError(
+      'Subtitle directory is read-only; no writable shadow subtitle exists to delete.'
+    );
+  }
+  await fs.rm(activeSub.path, { force: true });
+  const backupPath = getBackupFilePath(config.configDir, scope, activeSub.relativePath);
+  await fs.rm(backupPath, { force: true });
+  db?.deleteSubtitleSyncCache(scope, activeSub.relativePath);
+  db?.deleteSubtitleSyncOverride(scope, activeSub.relativePath);
+  db?.deleteAutoDownloadedSubtitlesByKeys([
+    {
+      storageScope: scope,
+      relativePath: activeSub.relativePath
+    }
+  ]);
+
+  return {
+    ...item,
+    externalSubtitles: item.externalSubtitles.filter((s) => s.path !== activeSub.path)
+  };
+}
+
+/** Prunes expired subtitle backup files under `CONFIG_DIR/subtitle-backups/`. */
+export async function purgeExpiredBackups(
+  configDir: string,
+  maxAgeMs: number = SCAN_CACHE_RETENTION_MS
+): Promise<number> {
+  const dir = getBackupDir(configDir);
+  let entries: string[];
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    return 0;
+  }
+  const cutoff = Temporal.Now.instant().epochMilliseconds - maxAgeMs;
+  let removed = 0;
+  for (const name of entries) {
+    const fullPath = path.join(dir, name);
+    try {
+      const stat = await fs.stat(fullPath);
+      if (stat.mtimeMs < cutoff) {
+        await fs.rm(fullPath, { force: true });
+        removed += 1;
+      }
+    } catch {
+      // Ignore concurrent deletion.
+    }
+  }
+  return removed;
+}

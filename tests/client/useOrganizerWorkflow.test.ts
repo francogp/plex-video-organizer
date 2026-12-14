@@ -121,10 +121,17 @@ function createStubStore(items: ScannedItem[] = [makeItem('m1')]): {
     patchItem: vi.fn(async () => undefined),
     patchItemsBulk: vi.fn(async () => undefined),
     applyTracksToItems: vi.fn(async () => undefined),
-    applyTracksToSeries: vi.fn(async () => undefined),
     searchMetadata: vi.fn(async () => []),
+    subtitleSyncBusyById: {},
     searchItemSubtitles: vi.fn(async () => ({ candidates: [], providerSummaries: [] })),
     downloadItemSubtitle: vi.fn(async () => undefined),
+    recheckItemSubtitleSync: vi.fn(async () => null),
+    repairItemSubtitleSync: vi.fn(async () => null),
+    findBestItemSubtitle: vi.fn(async () => null),
+    setItemSubtitleSyncIgnored: vi.fn(async () => null),
+    deleteItemSubtitleShadow: vi.fn(async () => undefined),
+    bulkRecheckSubtitleSync: vi.fn(async () => undefined),
+    bulkRepairSubtitleSync: vi.fn(async () => undefined),
     runPreflight: vi.fn(async () => !state.hasUnresolvedConflicts),
     refreshPreflightSafely: vi.fn(async () => undefined),
     setConflictResolutions: vi.fn(async (resolutions) => {
@@ -247,14 +254,13 @@ describe('useOrganizerWorkflow', () => {
     const wf = useOrganizerWorkflow(store);
 
     wf.openSingleTrackInspector(item1);
-    await wf.handleSaveTracks(item1.trackSelection, true);
+    await wf.handleSaveTracks(item1.trackSelection);
     expect(store.patchItem).toHaveBeenCalledWith(item1.id, {
       trackSelection: item1.trackSelection
     });
-    expect(store.applyTracksToSeries).toHaveBeenCalledTimes(1);
 
     wf.handleOpenBulkTracks([item1, item2]);
-    await wf.handleSaveTracks(item1.trackSelection, false);
+    await wf.handleSaveTracks(item1.trackSelection);
     expect(store.applyTracksToItems).toHaveBeenCalledWith(
       [item1.id, item2.id],
       item1.trackSelection

@@ -14,6 +14,12 @@ import {
 } from '../../domain/constants.ts';
 import { hasEffectiveSpanishAudio } from '../../domain/spanishAudioDetector.ts';
 import {
+  formatConfigSubtitlesPrefix,
+  isSubtitleSyncReportBlocking,
+  resolveSubtitleStorageScope,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
+import {
   hasUnresolvedUndeterminedAudio,
   reapplyAudioFilterToItem
 } from '../../domain/trackSelection.ts';
@@ -50,6 +56,7 @@ import {
   type SubtitleProviderQuotaInfo,
   type SubtitleProviderSearchSummary,
   type SubtitleSearchResult,
+  type SubtitleSyncReport,
   type VerifierEntry,
   type VerifierEntryId,
   type VerifierState
@@ -82,7 +89,8 @@ import {
   type AutoDownloadedSubtitleRecord,
   type ItemTrackOverride,
   type PersistedActiveRun,
-  type PersistedSubtitleProviderState
+  type PersistedSubtitleProviderState,
+  type ScanCacheDb
 } from './scanCacheDb.ts';
 import {
   annotateQueueItemsWithMounts,
@@ -103,6 +111,13 @@ import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
 } from './subtitles/subtitleService.ts';
+import {
+  deleteItemSubtitleShadow as deleteSubtitleShadowFile,
+  findBestSubtitleCandidateForItem,
+  purgeExpiredBackups,
+  repairItemSubtitleSync as repairSubtitleSyncFile,
+  verifyItemSubtitleSync
+} from './subtitles/subtitleSyncService.ts';
 import { executeVerifierFix, executeVerifierScan } from './verifierJobService.ts';
 
 export class LockConflictError extends Error {
@@ -1131,6 +1146,9 @@ export class JobRunner {
     }, 'load persisted track and subtitle overrides');
     const session = await this.#createEtaPredictorSession();
     this.#activeEtaPredictor = session.etaPredictor;
+    const syncDb = this.#resolvedDbPath
+      ? await openScanCacheDb(this.#config.configDir, this.#resolvedDbPath, undefined, true)
+      : null;
     try {
       await executeScanWorkflow({
         config: this.#config,
@@ -1141,6 +1159,7 @@ export class JobRunner {
         previousItemsByPath: previousByPath,
         persistedTrackOverrides,
         persistedAutoSubtitles,
+        scanCacheDb: syncDb,
         onTouchTrackOverrides: (relativePaths) => {
           this.#withLogDb((db) => {
             db.touchItemTrackOverrides(relativePaths);
@@ -1196,6 +1215,13 @@ export class JobRunner {
         }
       });
     } finally {
+      syncDb?.close();
+      void purgeExpiredBackups(this.#config.configDir).catch((err: unknown) => {
+        this.#emitLog(
+          'warn',
+          `Subtitle backup cleanup skipped: ${err instanceof Error ? err.message : String(err)}`
+        );
+      });
       if (!this.#shuttingDown) {
         this.#clearActiveRun();
       }
@@ -1476,6 +1502,275 @@ export class JobRunner {
     return { candidates, providerSummaries };
   }
 
+  readonly #subtitleSyncLocks = new Map<ItemId, Promise<void>>();
+
+  async #withItemSubtitleSyncLock<T>(itemId: ItemId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#subtitleSyncLocks.get(itemId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#subtitleSyncLocks.set(
+      itemId,
+      prev.then(() => current)
+    );
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#subtitleSyncLocks.get(itemId) === current) {
+        this.#subtitleSyncLocks.delete(itemId);
+      }
+    }
+  }
+
+  #assertSubtitleSyncIdle(): void {
+    if (this.#phase === 'PROCESSING' || this.#phase === 'SCANNING') {
+      throw new LockConflictError(
+        'JOB_IN_PROGRESS',
+        `Cannot modify subtitle sync while ${this.#phase}.`
+      );
+    }
+  }
+
+  async #withSyncDb<T>(fn: (db: ScanCacheDb | null) => Promise<T>): Promise<T> {
+    const db = this.#resolvedDbPath
+      ? await openScanCacheDb(this.#config.configDir, this.#resolvedDbPath, undefined, true)
+      : null;
+    try {
+      return await fn(db);
+    } finally {
+      db?.close();
+    }
+  }
+
+  async #runSingleItemSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId,
+    operation: (item: ScannedItem) => Promise<{
+      readonly item: ScannedItem;
+      readonly report?: SubtitleSyncReport | null;
+      readonly startLog?: string;
+      readonly finishLog?: string;
+    }>
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    this.#assertSubtitleSyncIdle();
+    return this.#withItemSubtitleSyncLock(itemId, async () => {
+      const idx = this.#requireIdleItemIndex(revision, itemId);
+      const item = this.#items[idx]!;
+      const res = await operation(item);
+      if (res.startLog) {
+        this.#emitLog('info', res.startLog);
+      }
+      const targetIdx = this.#requireIdleItemIndex(revision, itemId);
+      this.#items[targetIdx] = res.item;
+      this.#revision += 1;
+      await this.#persistQueue();
+      if (res.finishLog) {
+        this.#emitLog('info', res.finishLog);
+      }
+      this.#emitState();
+      return { item: res.item, report: res.report ?? null, state: this.getState() };
+    });
+  }
+
+  async #runBulkSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemIds: readonly ItemId[],
+    applyItem: (item: ScannedItem, db: ScanCacheDb | null) => Promise<ScannedItem>
+  ): Promise<OrganizerStatePayload> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    this.#assertSubtitleSyncIdle();
+    this.#assertIdleRevision(revision);
+    for (const id of itemIds) {
+      const idx = this.#items.findIndex((entry) => entry.id === id);
+      if (idx < 0) {
+        continue;
+      }
+      this.#items[idx] = await this.#withSyncDb((db) => applyItem(this.#items[idx]!, db));
+    }
+    this.#revision += 1;
+    await this.#persistQueue();
+    this.#emitState();
+    return this.getState();
+  }
+
+  public async recheckItemSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId,
+    bypassCache = true
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#runSingleItemSubtitleSync(clientId, revision, itemId, async (item) => {
+      this.#emitLog('info', `Checking subtitle sync for ${item.fileName}...`);
+      const res = await this.#withSyncDb((db) =>
+        verifyItemSubtitleSync(item, this.#config, db, {
+          bypassCache,
+          onLog: (level, msg) => this.#emitLog(level, msg)
+        })
+      );
+      if (!res.report) {
+        throw new Error('No active non-forced Spanish subtitle found for item.');
+      }
+      const sign = res.report.offsetSec >= 0 ? '+' : '';
+      return {
+        item: res.item,
+        report: res.report,
+        finishLog: `Subtitle sync for ${item.fileName}: ${res.report.classification} (${String(res.report.confidencePercent)}%, ${sign}${res.report.offsetSec.toFixed(2)}s via ${res.report.referenceSource}).`
+      };
+    });
+  }
+
+  async #runSyncDbAction(
+    action: 'repair' | 'find-best',
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#runSingleItemSubtitleSync(clientId, revision, itemId, async (item) => {
+      const startLog =
+        action === 'repair'
+          ? `Repairing subtitle sync for ${item.fileName}...`
+          : `Searching and analyzing best subtitle for ${item.fileName}...`;
+      this.#emitLog('info', startLog);
+      const res = await this.#withSyncDb((db) =>
+        action === 'repair'
+          ? repairSubtitleSyncFile(item, this.#config, db)
+          : findBestSubtitleCandidateForItem(
+              item,
+              this.#config,
+              db,
+              { providerRegistry: this.#subtitleRegistry },
+              (level, msg) => this.#emitLog(level, msg)
+            )
+      );
+      return {
+        item: res.item,
+        report: res.report,
+        finishLog:
+          action === 'repair'
+            ? `Repaired subtitle sync for ${item.fileName}.`
+            : `Finished best-subtitle search for ${item.fileName}: ${res.report?.classification ?? 'none'}.`
+      };
+    });
+  }
+
+  public repairItemSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#runSyncDbAction('repair', clientId, revision, itemId);
+  }
+
+  public findBestItemSubtitle(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#runSyncDbAction('find-best', clientId, revision, itemId);
+  }
+
+  public async setItemSubtitleSyncIgnored(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId,
+    ignored: boolean
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#runSingleItemSubtitleSync(clientId, revision, itemId, async (item) => {
+      const shadowPrefix = formatConfigSubtitlesPrefix(this.#config.configDir);
+      const activeSub = selectActiveSpanishSubtitle(item.externalSubtitles, shadowPrefix);
+      if (!activeSub) {
+        throw new Error('No active non-forced Spanish subtitle found for item.');
+      }
+      const stat = await fs.stat(activeSub.path);
+      const scope = resolveSubtitleStorageScope(activeSub.path, this.#config.configDir);
+      this.#withLogDb((db) => {
+        db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, ignored);
+      }, 'persist subtitle sync ignore override');
+      const nextReport: SubtitleSyncReport | undefined = activeSub.syncReport
+        ? { ...activeSub.syncReport, ignoredByUser: ignored }
+        : undefined;
+      const updatedItem: ScannedItem = {
+        ...item,
+        externalSubtitles: item.externalSubtitles.map((s) =>
+          s.path === activeSub.path ? { ...s, syncReport: nextReport } : s
+        )
+      };
+      return { item: updatedItem, report: nextReport ?? null };
+    });
+  }
+
+  public async deleteItemSubtitleShadow(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId
+  ): Promise<{ readonly item: ScannedItem; readonly state: OrganizerStatePayload }> {
+    const res = await this.#runSingleItemSubtitleSync(clientId, revision, itemId, async (item) => {
+      const updatedItem = await this.#withSyncDb((db) =>
+        deleteSubtitleShadowFile(item, this.#config, db)
+      );
+      return { item: updatedItem };
+    });
+    return { item: res.item, state: res.state };
+  }
+
+  public async bulkRecheckSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemIds: readonly ItemId[]
+  ): Promise<OrganizerStatePayload> {
+    return this.#runBulkSubtitleSync(clientId, revision, itemIds, async (item, db) => {
+      const res = await verifyItemSubtitleSync(item, this.#config, db, { bypassCache: true });
+      return res.item;
+    });
+  }
+
+  public async bulkRepairSubtitleSync(
+    clientId: ClientId,
+    revision: number,
+    itemIds: readonly ItemId[]
+  ): Promise<OrganizerStatePayload> {
+    return this.#runBulkSubtitleSync(clientId, revision, itemIds, async (item, db) => {
+      try {
+        const res = await repairSubtitleSyncFile(item, this.#config, db);
+        return res.item;
+      } catch {
+        return item;
+      }
+    });
+  }
+
   #requireIdleItemIndex(revision: number, itemId: ItemId): number {
     this.#assertIdleRevision(revision);
     const targetIdx = this.#items.findIndex((entry): boolean => entry.id === itemId);
@@ -1663,6 +1958,7 @@ export class JobRunner {
     this.#assertLockOwner(clientId);
     this.#assertIdleRevision(revision);
 
+    const shadowPrefix = formatConfigSubtitlesPrefix(this.#config.configDir);
     for (const item of this.#items) {
       if (item.include && hasUnresolvedUndeterminedAudio(item)) {
         throw new Error(`Unresolved undetermined (und) audio language for ${item.fileName}`);
@@ -1672,6 +1968,10 @@ export class JobRunner {
         (!item.selectedMetadata?.title.trim() || item.trackSelection.needsUserPrompt)
       ) {
         throw new Error(`Unresolved metadata or track prompt for ${item.fileName}`);
+      }
+      const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles, shadowPrefix);
+      if (item.include && activeSpa && isSubtitleSyncReportBlocking(activeSpa.syncReport)) {
+        throw new Error(`Unresolved subtitle sync issue for ${item.fileName}`);
       }
     }
 
@@ -1695,7 +1995,11 @@ export class JobRunner {
     await this.#persistConflictResolutions();
     this.#revision += 1;
 
-    const toProcess = selectProcessableQueueItems(this.#items, this.#conflictResolutions);
+    const toProcess = selectProcessableQueueItems(
+      this.#items,
+      this.#conflictResolutions,
+      shadowPrefix
+    );
     this.#activeJob = {
       jobId,
       totalItems: toProcess.length,

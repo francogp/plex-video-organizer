@@ -2,11 +2,18 @@
 import { computed, nextTick, ref, watch } from 'vue';
 
 import { SUBTITLE_MERGE_MODES } from '../../domain/constants.ts';
+import {
+  isRepairableClassification,
+  isSubtitleSyncReportBlocking,
+  isUnverifiableNoReference,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
 import { resolveIncludedInternalSubtitleOrders } from '../../domain/trackSelection.ts';
 import type {
   ExternalSubtitleFile,
   MediaProbeSummary,
-  SubtitleMergeMode
+  SubtitleMergeMode,
+  SubtitleSyncReport
 } from '../../domain/types.ts';
 import {
   animatePanelEnter,
@@ -14,6 +21,7 @@ import {
   captureFlipState,
   playFlip
 } from '../composables/useGsapMotion.ts';
+import SubtitleSyncBars from './SubtitleSyncBars.vue';
 
 const props = defineProps<{
   readonly subtitleStreams: MediaProbeSummary['subtitleStreams'];
@@ -25,6 +33,7 @@ const props = defineProps<{
   readonly externalSubtitleOrder: readonly string[];
   readonly skipAutoSubtitles: boolean;
   readonly isBulkMode?: boolean;
+  readonly syncBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -34,7 +43,19 @@ const emit = defineEmits<{
   'move-external': [idx: number, delta: -1 | 1];
   'toggle-external': [extPath: string, checked: boolean];
   'toggle-skip-auto-subtitles': [skip: boolean];
+  'recheck-subtitle-sync': [];
+  'repair-subtitle-sync': [];
+  'ignore-subtitle-sync': [ignored: boolean];
+  'delete-subtitle-shadow': [];
 }>();
+
+const activeSpaReport = computed<SubtitleSyncReport | null>(
+  () => selectActiveSpanishSubtitle(props.externalSubtitles)?.syncReport ?? null
+);
+
+const isSyncRepairable = computed<boolean>(() =>
+  activeSpaReport.value ? isRepairableClassification(activeSpaReport.value.classification) : false
+);
 
 interface DisplayExternalSubtitleRow {
   readonly path: string;
@@ -173,7 +194,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
         <button
           id="sub-conflict-keep-btn"
           type="button"
-          class="vo-btn"
+          class="vo-btn vo-sub-ctrl-btn"
           :class="{ 'vo-sub-conflict-btn--active': props.subtitleMergeMode === 'keep-and-add' }"
           @click="emit('set-merge-mode', 'keep-and-add')"
         >
@@ -182,7 +203,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
         <button
           id="sub-conflict-replace-btn"
           type="button"
-          class="vo-btn"
+          class="vo-btn vo-sub-ctrl-btn"
           :class="{ 'vo-sub-conflict-btn--active': props.subtitleMergeMode === 'replace' }"
           @click="emit('set-merge-mode', 'replace')"
         >
@@ -191,7 +212,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
         <button
           id="sub-conflict-manual-btn"
           type="button"
-          class="vo-btn"
+          class="vo-btn vo-sub-ctrl-btn"
           :class="{ 'vo-sub-conflict-btn--active': props.subtitleMergeMode === 'selected-only' }"
           @click="emit('set-merge-mode', 'selected-only')"
         >
@@ -257,7 +278,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
             v-if="props.subtitleStreams.length > 0 && canCollapseInternalStreams"
             id="sub-streams-toggle-btn"
             type="button"
-            class="vo-btn vo-sub-toggle"
+            class="vo-btn vo-sub-toggle vo-sub-ctrl-btn"
             :aria-expanded="showInternalSubtitles"
             @click="internalStreamsExpanded = !internalStreamsExpanded"
           >
@@ -268,7 +289,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
             v-if="!props.isBulkMode && includedUndInternalCount > 0"
             id="sub-deselect-und-btn"
             type="button"
-            class="vo-btn vo-btn--xs"
+            class="vo-btn vo-btn--xs vo-sub-ctrl-btn"
             title="Switch to selected-only and deselect all undetermined (und) embedded subtitles"
             @click="emit('deselect-und-internal')"
           >
@@ -338,7 +359,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
               <button
                 :id="`sub-ext-up-${String(rowIdx)}`"
                 type="button"
-                class="vo-btn vo-btn--xs"
+                class="vo-btn vo-btn--xs vo-sub-ctrl-btn"
                 :disabled="Boolean(props.isBulkMode) || !row.included || row.includedIndex <= 0"
                 title="Move up"
                 @click="handleMoveExternal(row.includedIndex, -1)"
@@ -348,7 +369,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
               <button
                 :id="`sub-ext-down-${String(rowIdx)}`"
                 type="button"
-                class="vo-btn vo-btn--xs"
+                class="vo-btn vo-btn--xs vo-sub-ctrl-btn"
                 :disabled="
                   Boolean(props.isBulkMode) ||
                   !row.included ||
@@ -368,6 +389,80 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           </div>
         </div>
       </div>
+
+      <div v-if="!props.isBulkMode && activeSpaReport" class="vo-sync-diag vo-mono">
+        <div class="vo-sync-diag-head">
+          <strong>Sync Diagnostics</strong>
+          <span>
+            {{ activeSpaReport.classification }} · r={{ activeSpaReport.meanCorr.toFixed(2) }} ·
+            {{ activeSpaReport.offsetSec >= 0 ? '+' : ''
+            }}{{ activeSpaReport.offsetSec.toFixed(2) }}s (scale
+            {{ activeSpaReport.scaleFactor.toFixed(4) }})
+          </span>
+        </div>
+        <div class="vo-sync-voices">
+          <span>
+            1st voice ref/sub: {{ activeSpaReport.firstVoiceRefSec?.toFixed(1) ?? '—' }}s /
+            {{ activeSpaReport.firstVoiceSubSec?.toFixed(1) ?? '—' }}s
+          </span>
+          <span>
+            Last voice ref/sub: {{ activeSpaReport.lastVoiceRefSec?.toFixed(1) ?? '—' }}s /
+            {{ activeSpaReport.lastVoiceSubSec?.toFixed(1) ?? '—' }}s
+          </span>
+        </div>
+        <p v-if="isUnverifiableNoReference(activeSpaReport)" class="vo-hint">
+          No embedded subtitle, English sidecar, or clean voice track was available to verify sync.
+          Queue is not blocked; preview with Play to confirm manually.
+        </p>
+        <SubtitleSyncBars
+          v-if="activeSpaReport.windows.length > 0"
+          :windows="activeSpaReport.windows"
+          variant="detailed"
+        />
+        <div class="vo-sync-diag-actions">
+          <button
+            id="sub-sync-recheck-btn"
+            type="button"
+            class="vo-btn vo-btn--xs vo-sync-btn--check"
+            :disabled="Boolean(props.syncBusy)"
+            @click="emit('recheck-subtitle-sync')"
+          >
+            <span aria-hidden="true">↻</span>
+            {{ props.syncBusy ? 'Checking...' : 'Re-check' }}
+          </button>
+          <button
+            id="sub-sync-repair-btn"
+            type="button"
+            class="vo-btn vo-btn--xs vo-sync-btn--repair"
+            :disabled="Boolean(props.syncBusy) || !isSyncRepairable"
+            @click="emit('repair-subtitle-sync')"
+          >
+            <span aria-hidden="true">⚡</span>
+            Repair
+          </button>
+          <button
+            v-if="isSubtitleSyncReportBlocking(activeSpaReport) || activeSpaReport.ignoredByUser"
+            id="sub-sync-ignore-btn"
+            type="button"
+            class="vo-btn vo-btn--xs vo-sync-btn--warn"
+            :disabled="Boolean(props.syncBusy)"
+            @click="emit('ignore-subtitle-sync', !activeSpaReport.ignoredByUser)"
+          >
+            <span aria-hidden="true">⚠</span>
+            {{ activeSpaReport.ignoredByUser ? 'Unignore warning' : 'Ignore warning' }}
+          </button>
+          <button
+            id="sub-sync-delete-btn"
+            type="button"
+            class="vo-btn vo-btn--xs vo-sync-btn--delete"
+            :disabled="Boolean(props.syncBusy)"
+            @click="emit('delete-subtitle-shadow')"
+          >
+            <span aria-hidden="true">🗑</span>
+            Delete
+          </button>
+        </div>
+      </div>
     </div>
   </section>
 </template>
@@ -385,6 +480,95 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
 
 .vo-ext-actions {
   flex-shrink: 0;
+}
+
+.vo-sync-diag {
+  display: grid;
+  gap: var(--vo-space-2);
+  padding: var(--vo-space-2);
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background-color: color-mix(in oklch, var(--vo-surface-elevated) 60%, transparent);
+  font-size: var(--vo-text-xs);
+  margin-block-start: var(--vo-space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.vo-sync-diag-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--vo-space-1);
+}
+
+.vo-sync-voices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vo-space-2);
+  color: var(--vo-text-muted);
+}
+
+.vo-sync-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vo-space-2);
+  padding-block-start: var(--vo-space-2);
+  border-block-start: 1px solid var(--vo-border);
+}
+
+.vo-sub-ctrl-btn {
+  background-color: color-mix(in oklch, var(--vo-text) 8%, var(--vo-surface-elevated));
+  color: var(--vo-text);
+  border-color: color-mix(in oklch, var(--vo-text) 20%, var(--vo-border));
+}
+
+.vo-sub-ctrl-btn:hover:not(:disabled) {
+  background-color: color-mix(in oklch, var(--vo-text) 14%, var(--vo-surface-elevated));
+  border-color: var(--vo-border-highlight);
+}
+
+.vo-sync-btn--check {
+  background-color: color-mix(in oklch, var(--vo-text) 10%, var(--vo-surface-elevated));
+  color: var(--vo-text);
+  border-color: color-mix(in oklch, var(--vo-text) 24%, var(--vo-border));
+}
+
+.vo-sync-btn--check:hover:not(:disabled) {
+  background-color: color-mix(in oklch, var(--vo-text) 16%, var(--vo-surface-elevated));
+  border-color: var(--vo-border-highlight);
+}
+
+.vo-sync-btn--repair {
+  background-color: color-mix(in oklch, var(--vo-accent) 22%, var(--vo-surface));
+  color: var(--vo-accent);
+  border-color: color-mix(in oklch, var(--vo-accent) 70%, var(--vo-border));
+}
+
+.vo-sync-btn--repair:hover:not(:disabled) {
+  background-color: color-mix(in oklch, var(--vo-accent) 32%, var(--vo-surface));
+  border-color: var(--vo-accent);
+}
+
+.vo-sync-btn--warn {
+  background-color: color-mix(in oklch, var(--vo-warning) 16%, var(--vo-surface));
+  color: var(--vo-warning);
+  border-color: color-mix(in oklch, var(--vo-warning) 55%, var(--vo-border));
+}
+
+.vo-sync-btn--warn:hover:not(:disabled) {
+  background-color: color-mix(in oklch, var(--vo-warning) 26%, var(--vo-surface));
+}
+
+.vo-sync-btn--delete {
+  background-color: color-mix(in oklch, var(--vo-danger) 20%, var(--vo-surface));
+  color: var(--vo-danger);
+  margin-inline-start: auto;
+  border-color: color-mix(in oklch, var(--vo-danger) 60%, var(--vo-border));
+}
+
+.vo-sync-btn--delete:hover:not(:disabled) {
+  background-color: color-mix(in oklch, var(--vo-danger) 30%, var(--vo-surface));
 }
 
 .vo-sub-conflict-banner {

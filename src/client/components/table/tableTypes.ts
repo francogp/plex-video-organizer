@@ -5,7 +5,7 @@ export type TableId = 'queue' | 'verifier';
 
 export type SortDirection = 'asc' | 'desc';
 
-export type TableFacetKey = 'category' | 'mediaKind';
+export type TableFacetKey = 'category' | 'mediaKind' | 'syncStatus';
 
 export type TableSortKey = 'include' | 'title' | 'mediaKind' | 'category' | 'size';
 

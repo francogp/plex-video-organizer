@@ -7,7 +7,7 @@ import type {
 } from './tableTypes.ts';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-const FACET_KEYS: readonly TableFacetKey[] = ['category', 'mediaKind'];
+const FACET_KEYS: readonly TableFacetKey[] = ['category', 'mediaKind', 'syncStatus'];
 
 function incrementFacet(
   facetMap: Map<TableFacetKey, Map<string, number>>,

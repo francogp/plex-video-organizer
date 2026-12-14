@@ -17,7 +17,10 @@ import type {
   SubtitleProviderQuotaInfo,
   SubtitleProviderSearchSummary,
   SubtitleSearchResult,
+  SubtitleSyncBusyState,
+  SubtitleSyncReport,
   TrackSelection,
+  TrackInspectorMode,
   VerifierEntry,
   VerifierEntryId,
   VerifierState
@@ -31,10 +34,10 @@ export interface WorkflowStorePort {
   readonly hasUnresolvedConflicts: boolean;
   readonly verifierState: VerifierState;
   readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
+  readonly subtitleSyncBusyById: Readonly<Partial<Record<ItemId, SubtitleSyncBusyState>>>;
   patchItem(itemId: ItemId, patch: ItemPatch): Promise<void>;
   patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch, label?: string): Promise<void>;
   applyTracksToItems(itemIds: readonly ItemId[], selection: TrackSelection): Promise<void>;
-  applyTracksToSeries(sourceItem: ScannedItem): Promise<void>;
   searchMetadata(params: {
     readonly mediaKind: MediaKind;
     readonly query: string;
@@ -42,6 +45,16 @@ export interface WorkflowStorePort {
   }): Promise<readonly MetadataCandidate[]>;
   searchItemSubtitles(itemId: ItemId): Promise<SubtitleSearchResult>;
   downloadItemSubtitle(itemId: ItemId, candidate: SubtitleCandidate): Promise<void>;
+  recheckItemSubtitleSync(
+    itemId: ItemId,
+    bypassCache?: boolean
+  ): Promise<SubtitleSyncReport | null>;
+  repairItemSubtitleSync(itemId: ItemId): Promise<SubtitleSyncReport | null>;
+  findBestItemSubtitle(itemId: ItemId): Promise<SubtitleSyncReport | null>;
+  setItemSubtitleSyncIgnored(itemId: ItemId, ignored: boolean): Promise<SubtitleSyncReport | null>;
+  deleteItemSubtitleShadow(itemId: ItemId): Promise<void>;
+  bulkRecheckSubtitleSync(itemIds: readonly ItemId[]): Promise<void>;
+  bulkRepairSubtitleSync(itemIds: readonly ItemId[]): Promise<void>;
   runPreflight(): Promise<boolean>;
   refreshPreflightSafely(): Promise<void>;
   setConflictResolutions(resolutions: Partial<Record<ItemId, ConflictDecision>>): Promise<void>;
@@ -65,7 +78,8 @@ export interface SubtitlePickerViewState {
 }
 
 export interface OrganizerWorkflow {
-  readonly inspectingItem: Ref<ScannedItem | null>;
+  readonly inspectingItem: ComputedRef<ScannedItem | null>;
+  readonly inspectingMode: Ref<TrackInspectorMode>;
   readonly searchingItem: Ref<ScannedItem | null>;
   readonly bulkSearchingItems: Ref<readonly ScannedItem[] | null>;
   readonly bulkTrackItems: Ref<readonly ScannedItem[] | null>;
@@ -99,7 +113,7 @@ export interface OrganizerWorkflow {
   closeTrackModal(): void;
   closePreviewModal(): void;
   openSingleMetadataSearch(item: ScannedItem): void;
-  openSingleTrackInspector(item: ScannedItem): void;
+  openSingleTrackInspector(item: ScannedItem, mode?: TrackInspectorMode): void;
   closeOrganizerConflicts(): void;
   closeVerifierConflicts(): void;
   handleTestSubtitleInPlayer(item: ScannedItem): void;
@@ -109,7 +123,7 @@ export interface OrganizerWorkflow {
   handleResolveAllConflicts(decision: ConflictDecision): void;
   patchItemAndRefresh(itemId: ItemId, patch: ItemPatch): Promise<void>;
   handleConfirmConflicts(resolutions: Partial<Record<ItemId, ConflictDecision>>): Promise<void>;
-  handleSaveTracks(selection: TrackSelection, applySeries: boolean): Promise<void>;
+  handleSaveTracks(selection: TrackSelection): Promise<void>;
   handleOpenBulkTracks(items: readonly ScannedItem[]): void;
   handleOpenBulkMetadata(items: readonly ScannedItem[]): void;
   handleBulkInclude(itemIds: readonly ItemId[], include: boolean): Promise<void>;
@@ -141,7 +155,15 @@ export interface OrganizerWorkflow {
  * Encapsulates modal state, bulk actions, subtitle picker, and verifier conflict workflows for App.vue.
  */
 export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflow {
-  const inspectingItem = ref<ScannedItem | null>(null);
+  const inspectingItemSnapshot = ref<ScannedItem | null>(null);
+  const inspectingItem = computed<ScannedItem | null>(() => {
+    const snap = inspectingItemSnapshot.value;
+    if (!snap) {
+      return null;
+    }
+    return store.items.find((entry) => entry.id === snap.id) ?? snap;
+  });
+  const inspectingMode = ref<TrackInspectorMode>('all');
   const searchingItem = ref<ScannedItem | null>(null);
   const bulkSearchingItems = ref<readonly ScannedItem[] | null>(null);
   const bulkTrackItems = ref<readonly ScannedItem[] | null>(null);
@@ -276,7 +298,7 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
   }
 
   function closeTrackModal(): void {
-    inspectingItem.value = null;
+    inspectingItemSnapshot.value = null;
     bulkTrackItems.value = null;
   }
 
@@ -289,9 +311,10 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     searchingItem.value = item;
   }
 
-  function openSingleTrackInspector(item: ScannedItem): void {
+  function openSingleTrackInspector(item: ScannedItem, mode: TrackInspectorMode = 'all'): void {
     bulkTrackItems.value = null;
-    inspectingItem.value = item;
+    inspectingMode.value = mode;
+    inspectingItemSnapshot.value = item;
   }
 
   function closeOrganizerConflicts(): void {
@@ -352,12 +375,12 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     await store.startJob(store.savedConflictResolutions);
   }
 
-  async function handleSaveTracks(selection: TrackSelection, applySeries: boolean): Promise<void> {
+  async function handleSaveTracks(selection: TrackSelection): Promise<void> {
     if (bulkTrackItems.value && bulkTrackItems.value.length > 0) {
       const ids = bulkTrackItems.value.map((item) => item.id);
       await store.applyTracksToItems(ids, selection);
       bulkTrackItems.value = null;
-      inspectingItem.value = null;
+      inspectingItemSnapshot.value = null;
       await store.refreshPreflightSafely();
       return;
     }
@@ -366,10 +389,7 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
       return;
     }
     await store.patchItem(target.id, { trackSelection: selection });
-    if (applySeries) {
-      await store.applyTracksToSeries({ ...target, trackSelection: selection });
-    }
-    inspectingItem.value = null;
+    inspectingItemSnapshot.value = null;
     await store.refreshPreflightSafely();
   }
 
@@ -378,7 +398,8 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
       return;
     }
     bulkTrackItems.value = items;
-    inspectingItem.value = items[0] ?? null;
+    inspectingMode.value = 'all';
+    inspectingItemSnapshot.value = items[0] ?? null;
   }
 
   function handleOpenBulkMetadata(items: readonly ScannedItem[]): void {
@@ -560,6 +581,7 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
 
   return {
     inspectingItem,
+    inspectingMode,
     searchingItem,
     bulkSearchingItems,
     bulkTrackItems,

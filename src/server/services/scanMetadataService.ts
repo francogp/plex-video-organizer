@@ -8,6 +8,11 @@ import { computeLinearFallbackEta } from '../../domain/eta.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
 import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
+import {
+  deduplicateShadowSpanishSubtitles,
+  formatConfigSubtitlesPrefix,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
 import { buildMergedTrackSelection } from '../../domain/trackSelection.ts';
 import {
   SubtitleProviderIdSchema,
@@ -62,7 +67,8 @@ import {
   formatAutoSubtitleCompositeKey,
   type AutoDownloadedSubtitleKey,
   type AutoDownloadedSubtitleRecord,
-  type ItemTrackOverride
+  type ItemTrackOverride,
+  type ScanCacheDb
 } from './scanCacheDb.ts';
 import { cleanTitleFromName, enrichItemsWithAudioAnalysis, scanInputDirectory } from './scanner.ts';
 import { SubtitleProviderRegistry } from './subtitles/subtitleProviderRegistry.ts';
@@ -70,10 +76,12 @@ import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
 } from './subtitles/subtitleService.ts';
+import { verifyItemSubtitleSync } from './subtitles/subtitleSyncService.ts';
 
 const PERCENT_MAX = 100;
 const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
+const SUBTITLE_SYNC_CONCURRENCY = 2;
 const PROGRESS_COALESCE_MS = 75;
 
 function computeYearTier(candidateYear: number | undefined, parsedYear?: number): number {
@@ -668,6 +676,7 @@ export interface ExecuteScanWorkflowOptions {
   readonly onRecordAutoDownloadedSubtitle?: (
     entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>
   ) => void;
+  readonly scanCacheDb?: ScanCacheDb | null;
 }
 
 async function cachedDirectLookup(
@@ -887,6 +896,12 @@ interface ParallelScanProgressEmitter {
     activeTasks: readonly ActiveParallelTask[]
   ) => void;
   readonly completeSubtitles: () => void;
+  readonly updateSubtitleSync: (
+    completed: number,
+    total: number,
+    activeTasks: readonly ActiveParallelTask[]
+  ) => void;
+  readonly completeSubtitleSync: () => void;
   readonly dispose: () => void;
 }
 
@@ -908,12 +923,13 @@ function createParallelScanProgressEmitter(
   const networkState = {
     active: totalItems > 0,
     done: totalItems === 0,
-    stageKind: 'metadata' as 'metadata' | 'subtitles',
+    stageKind: 'metadata' as 'metadata' | 'subtitles' | 'sync',
     completed: 0,
     total: totalItems,
     percent: 0,
     activeTasks: [] as readonly ActiveParallelTask[]
   };
+  let subtitleSyncActive = false;
 
   let lastEmitAtMs = 0;
   let lastActiveTaskCount = 0;
@@ -1001,6 +1017,7 @@ function createParallelScanProgressEmitter(
         networkRunning &&
         networkState.stageKind === 'subtitles' &&
         !options.isSubtitlesCancelled?.(),
+      subtitleSyncActive,
       secondaryProgress
     });
   };
@@ -1026,6 +1043,21 @@ function createParallelScanProgressEmitter(
     }
   };
 
+  const applyNetworkStageProgress = (
+    stageKind: 'metadata' | 'sync',
+    completed: number,
+    total: number,
+    activeTasks: readonly ActiveParallelTask[]
+  ): void => {
+    networkState.stageKind = stageKind;
+    networkState.completed = completed;
+    networkState.total = total;
+    networkState.percent =
+      total > 0 ? Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)) : 0;
+    networkState.activeTasks = activeTasks;
+    scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
+  };
+
   return {
     updateAudio: (params): void => {
       audioState.completed = params.completed;
@@ -1042,13 +1074,7 @@ function createParallelScanProgressEmitter(
       emitNow();
     },
     updateMetadata: (completed, total, activeTasks): void => {
-      networkState.stageKind = 'metadata';
-      networkState.completed = completed;
-      networkState.total = total;
-      networkState.percent =
-        total > 0 ? Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)) : 0;
-      networkState.activeTasks = activeTasks;
-      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
+      applyNetworkStageProgress('metadata', completed, total, activeTasks);
     },
     completeMetadata: (): void => {
       networkState.activeTasks = [];
@@ -1066,6 +1092,16 @@ function createParallelScanProgressEmitter(
       scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
     },
     completeSubtitles: (): void => {
+      networkState.done = true;
+      networkState.activeTasks = [];
+      emitNow();
+    },
+    updateSubtitleSync: (completed, total, activeTasks): void => {
+      subtitleSyncActive = true;
+      applyNetworkStageProgress('sync', completed, total, activeTasks);
+    },
+    completeSubtitleSync: (): void => {
+      subtitleSyncActive = false;
       networkState.done = true;
       networkState.activeTasks = [];
       emitNow();
@@ -1419,6 +1455,104 @@ async function runScanMetadataEnrichmentPhase(
   return enriched;
 }
 
+function deduplicateItemShadowSubtitles(
+  item: ScannedItem,
+  configDir: string | undefined
+): ScannedItem {
+  const subs = item.externalSubtitles ?? [];
+  if (!configDir || subs.length === 0) {
+    return item;
+  }
+  const filtered = deduplicateShadowSpanishSubtitles(subs, configDir);
+  return filtered === subs ? item : { ...item, externalSubtitles: filtered };
+}
+
+function createStage2Semaphore(): () => Promise<() => void> {
+  let active = false;
+  const waiters: (() => void)[] = [];
+  return async (): Promise<() => void> => {
+    if (active) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    }
+    active = true;
+    let released = false;
+    return (): void => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = waiters.shift();
+      if (next) {
+        next();
+      } else {
+        active = false;
+      }
+    };
+  };
+}
+
+async function runSubtitleSyncVerificationPhase(
+  items: readonly ScannedItem[],
+  options: ExecuteScanWorkflowOptions,
+  emitter: ParallelScanProgressEmitter
+): Promise<readonly ScannedItem[]> {
+  const deduped = items.map((item) =>
+    deduplicateItemShadowSubtitles(item, options.config.configDir)
+  );
+  const shadowPrefix = options.config.configDir
+    ? formatConfigSubtitlesPrefix(options.config.configDir)
+    : undefined;
+  const targets = deduped.filter((item) =>
+    Boolean(selectActiveSpanishSubtitle(item.externalSubtitles ?? [], shadowPrefix))
+  );
+  if (targets.length === 0 || options.isCancelled()) {
+    return deduped;
+  }
+
+  const acquireStage2Slot = createStage2Semaphore();
+  const updatedById = new Map<ItemId, ScannedItem>();
+
+  try {
+    await runTrackedSlotPool({
+      items: targets,
+      concurrency: SUBTITLE_SYNC_CONCURRENCY,
+      describeTask: (item) => ({ fileName: item.fileName, itemId: item.id }),
+      isCancelled: () => options.isCancelled(),
+      runItem: async (item) => {
+        if (options.isCancelled()) {
+          return;
+        }
+        try {
+          const res = await verifyItemSubtitleSync(
+            item,
+            options.config,
+            options.scanCacheDb ?? null,
+            {
+              autoRepair: true,
+              acquireStage2Slot
+            }
+          );
+          updatedById.set(item.id, res.item);
+        } catch (err) {
+          options.onLog(
+            'warn',
+            `Subtitle sync verification failed for ${item.fileName}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      },
+      onSnapshot: (snap) => {
+        emitter.updateSubtitleSync(snap.completed, snap.total, snap.activeTasks);
+      }
+    });
+  } finally {
+    emitter.completeSubtitleSync();
+  }
+
+  return deduped.map((item) => updatedById.get(item.id) ?? item);
+}
+
 async function runMetadataAndSubtitlesBranch(
   rawScanned: readonly ScannedItem[],
   lookupCache: Map<string, readonly MetadataCandidate[]>,
@@ -1430,10 +1564,14 @@ async function runMetadataAndSubtitlesBranch(
     return enriched;
   }
   const unifiedEnriched = unifyTvSeriesMetadataByTvdbId(enriched);
-  if (options.isCancelled() || options.isSubtitlesCancelled?.() || !options.autoDownloadSubtitles) {
-    return unifiedEnriched;
+  const afterAutoDownload =
+    !options.isCancelled() && !options.isSubtitlesCancelled?.() && options.autoDownloadSubtitles
+      ? await autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter)
+      : unifiedEnriched;
+  if (options.isCancelled()) {
+    return afterAutoDownload;
   }
-  return autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter);
+  return runSubtitleSyncVerificationPhase(afterAutoDownload, options, emitter);
 }
 
 export function normalizePosixRelativePath(relPath: string): string {

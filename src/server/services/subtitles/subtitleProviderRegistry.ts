@@ -122,6 +122,13 @@ export interface SubtitleProviderRegistryDeps {
   readonly sleepFn?: (ms: number) => Promise<void>;
 }
 
+/** Returns the authentication mode (`keyless` or `keyed`) for a subtitle provider. */
+export function getSubtitleProviderAuthMode(
+  provider: SubtitleProviderId
+): SubtitleProviderAuthMode {
+  return PROVIDER_SPECS[provider].authMode;
+}
+
 /** Validates that `rawOrder` contains all 6 unique `SubtitleProviderId`s, or returns `null`. */
 export function parseCompleteSubtitleProviderOrder(
   rawOrder: unknown

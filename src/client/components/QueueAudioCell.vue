@@ -30,6 +30,8 @@ const AUDIO_CODEC_LABELS: Readonly<Record<AudioOutputCodec, string>> = {
 export interface QueueAudioSummary {
   readonly codecText: string;
   readonly hasSurround: boolean;
+  readonly trackSummaryText: string;
+  readonly hasUndeterminedAudio: boolean;
   readonly analysis?: AudioTrackAnalysis;
 }
 
@@ -42,6 +44,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'change-audio-normalization': [audioNormalization: AudioNormalizationConfig];
+  'inspect-tracks': [item: ScannedItem];
 }>();
 
 type AudioTone = 'bad' | 'good' | 'neutral';
@@ -133,7 +136,16 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
     >
       <div class="vo-audio-panel-head">
         <span class="vo-path-label">AUDIO</span>
-        <span class="vo-path-pill vo-path-pill--folder vo-mono">{{ props.summary.codecText }}</span>
+        <span
+          class="vo-audio-tracks-text vo-mono"
+          :class="{ 'vo-audio-tracks-text--danger': props.summary.hasUndeterminedAudio }"
+          :title="`Audio tracks: ${props.summary.trackSummaryText}`"
+        >
+          {{ props.summary.trackSummaryText }}
+        </span>
+        <span class="vo-path-pill vo-path-pill--folder vo-audio-codec-pill vo-mono">{{
+          props.summary.codecText
+        }}</span>
       </div>
       <div v-if="props.summary.analysis" class="vo-audio-lines vo-mono">
         <div
@@ -207,6 +219,22 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
         />
         <span>2.0</span>
       </label>
+      <button
+        :id="`audio-tracks-${props.item.id}`"
+        type="button"
+        class="vo-btn vo-btn--secondary vo-btn--tracks vo-mono"
+        :class="{ 'vo-btn--danger-text': props.summary.hasUndeterminedAudio }"
+        :disabled="props.disabled"
+        :title="
+          props.summary.hasUndeterminedAudio
+            ? 'Select a valid audio language in Track Inspector before processing'
+            : `Configure audio tracks (${props.summary.trackSummaryText})`
+        "
+        @click="emit('inspect-tracks', props.item)"
+      >
+        <span aria-hidden="true">⚙</span>
+        <span>Tracks</span>
+      </button>
     </div>
   </div>
 </template>
@@ -238,5 +266,33 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
   cursor: pointer;
+}
+
+.vo-audio-tracks-text {
+  color: var(--vo-text);
+  font-size: var(--vo-text-xs);
+  font-weight: var(--vo-weight-semibold);
+}
+
+.vo-audio-tracks-text--danger {
+  color: var(--vo-danger);
+}
+
+.vo-audio-codec-pill {
+  margin-inline-start: auto;
+}
+
+.vo-btn--tracks {
+  font-size: var(--vo-text-xs);
+  flex-shrink: 0;
+  padding-block: calc(var(--vo-space-1) / 2);
+  padding-inline: var(--vo-space-2);
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.vo-btn--danger-text {
+  color: var(--vo-danger);
+  border-color: color-mix(in oklch, var(--vo-danger) 55%, var(--vo-border));
 }
 </style>

@@ -877,3 +877,62 @@ export function parseIsoEpochMs(iso: string): number | null {
   const epochMs = Date.parse(iso);
   return Number.isFinite(epochMs) ? epochMs : null;
 }
+
+/** Deterministic subtitle-sync classification outcomes. */
+export const SUBTITLE_SYNC_CLASSIFICATIONS = [
+  'OK',
+  'CONSTANT_OFFSET',
+  'LINEAR_SYNC',
+  'PIECEWISE_SYNC',
+  'LOW_CONFIDENCE'
+] as const;
+
+/** Ordered reference sources evaluated by the 4-tier subtitle-sync cascade. */
+export const SUBTITLE_SYNC_REFERENCE_SOURCES = [
+  'embedded_text',
+  'embedded_pgs',
+  'direct_audio_fc',
+  'external_eng_fallback',
+  'none'
+] as const;
+
+/** Fixed dialogue-anchored evaluation window slots across a media timeline. */
+export const SUBTITLE_SYNC_WINDOW_SLOTS = [
+  'w0_start',
+  'w1_25',
+  'w2_50',
+  'w3_75',
+  'w4_end'
+] as const;
+
+/** Queue table facet filter options for subtitle synchronization state. */
+export const SUBTITLE_SYNC_FACET_VALUES = ['all', 'blocked', 'desync', 'ok'] as const;
+
+/** Active section modes for the Track Inspector modal. */
+export const TRACK_INSPECTOR_MODES = ['audio', 'subtitles', 'all'] as const;
+
+/** Queue UI per-item subtitle-sync mutation states. */
+export const SUBTITLE_SYNC_BUSY_STATES = ['queued', 'running'] as const;
+
+export const SUBTITLE_SYNC_ALGO_VERSION = 1;
+export const SUBTITLE_SYNC_WINDOW_SEC = 180;
+export const SUBTITLE_SYNC_PREROLL_SEC = 10;
+export const SUBTITLE_SYNC_MIN_LAG_SEC = -180;
+export const SUBTITLE_SYNC_MAX_LAG_SEC = 240;
+export const SUBTITLE_SYNC_COARSE_STEP_MS = 100;
+export const SUBTITLE_SYNC_FINE_STEP_MS = 20;
+export const SUBTITLE_SYNC_MIN_WINDOW_CORR = 0.4;
+export const SUBTITLE_SYNC_ANCHOR_CORR = 0.5;
+export const MIN_AUDIO_SRT_CORR = 0.45;
+export const SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR = 0.65;
+export const SUBTITLE_SYNC_FIND_BEST_MIN_CORR = 0.6;
+export const SUBTITLE_SYNC_OK_MAX_LAG_SEC = 0.35;
+export const SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC = 0.45;
+export const SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC = 0.45;
+export const SUBTITLE_SYNC_MIN_COVERAGE_RATIO = 0.65;
+export const SUBTITLE_SYNC_MIN_WINDOW_CUES = 5;
+export const MAX_CANDIDATES_PER_SEARCH = 8;
+export const SUBTITLE_SYNC_AUDIO_WEIGHT = 0.8;
+export const SUBTITLE_SYNC_ENG_FALLBACK_WEIGHT = 0.7;
+export const PAL_TO_NTSC_SCALE = 25 / 23.976;
+export const NTSC_TO_PAL_SCALE = 23.976 / 25;

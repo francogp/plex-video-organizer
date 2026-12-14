@@ -25,8 +25,28 @@ defineProps<{
   <TrackInspectorModal
     :item="workflow.inspectingItem.value"
     :bulk-count="workflow.bulkTrackItems.value?.length"
+    :mode="workflow.inspectingMode.value"
+    :sync-busy="
+      Boolean(
+        workflow.inspectingItem.value &&
+        store.subtitleSyncBusyById[workflow.inspectingItem.value.id]
+      )
+    "
     @close="workflow.closeTrackModal"
     @save="workflow.handleSaveTracks"
+    @recheck-subtitle-sync="
+      (item) => void store.recheckItemSubtitleSync(item.id).catch(() => undefined)
+    "
+    @repair-subtitle-sync="
+      (item) => void store.repairItemSubtitleSync(item.id).catch(() => undefined)
+    "
+    @ignore-subtitle-sync="
+      (item, ignored) =>
+        void store.setItemSubtitleSyncIgnored(item.id, ignored).catch(() => undefined)
+    "
+    @delete-subtitle-shadow="
+      (item) => void store.deleteItemSubtitleShadow(item.id).catch(() => undefined)
+    "
   />
 
   <SubtitlePreviewModal
@@ -38,8 +58,15 @@ defineProps<{
     :picker="workflow.subtitlePicker.value"
     :item="workflow.subtitlePickerItem.value"
     :subtitle-providers="store.subtitleProviders"
+    :finding-best="
+      Boolean(
+        workflow.subtitlePickerItem.value &&
+        store.subtitleSyncBusyById[workflow.subtitlePickerItem.value.id]
+      )
+    "
     @close="workflow.closeSubtitlePicker"
     @download="workflow.handleDownloadSubtitle"
+    @find-best="(item) => void store.findBestItemSubtitle(item.id).catch(() => undefined)"
   />
 
   <ConflictResolutionModal

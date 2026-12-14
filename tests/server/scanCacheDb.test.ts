@@ -52,7 +52,7 @@ describe('scanCacheDb (node:sqlite)', () => {
   it('initializes versioned STRICT tables in-memory, supports upsert/touch, and prunes expired rows', async () => {
     const db = await openScanCacheDb('', ':memory:');
     try {
-      expect(db.getDbVersion()).toBe('20261213010000_add_subtitle_provider_state_table');
+      expect(db.getDbVersion()).toBe('20261213230000_add_subtitle_sync_cache_table');
 
       const t0 = 1_700_000_000_000;
       db.setProbe(

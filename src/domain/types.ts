@@ -34,7 +34,13 @@ import {
   SUBTITLE_PROVIDER_IDS,
   SUBTITLE_PROVIDER_SEARCH_OUTCOMES,
   SUBTITLE_PROVIDER_STATUSES,
+  SUBTITLE_SYNC_BUSY_STATES,
+  SUBTITLE_SYNC_CLASSIFICATIONS,
+  SUBTITLE_SYNC_FACET_VALUES,
+  SUBTITLE_SYNC_REFERENCE_SOURCES,
+  SUBTITLE_SYNC_WINDOW_SLOTS,
   SUBTITLE_VARIANTS,
+  TRACK_INSPECTOR_MODES,
   VERIFIER_ISSUE_CODES,
   type AudioNormalizationMode,
   type AudioOutputCodec,
@@ -223,7 +229,56 @@ export interface ExternalSubtitleFile {
   readonly missingIdxWarning?: string;
   readonly downloadedFrom?: SubtitleProviderId;
   readonly downloadOrigin?: 'auto' | 'manual';
+  readonly syncReport?: SubtitleSyncReport;
 }
+
+export interface SubtitleCue {
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly text: string;
+}
+
+const SubtitleSyncClassificationSchema = v.picklist(SUBTITLE_SYNC_CLASSIFICATIONS);
+export type SubtitleSyncClassification = v.InferOutput<typeof SubtitleSyncClassificationSchema>;
+
+const SubtitleSyncReferenceSourceSchema = v.picklist(SUBTITLE_SYNC_REFERENCE_SOURCES);
+export type SubtitleSyncReferenceSource = v.InferOutput<typeof SubtitleSyncReferenceSourceSchema>;
+
+const SubtitleSyncWindowSlotSchema = v.picklist(SUBTITLE_SYNC_WINDOW_SLOTS);
+export type SubtitleSyncWindowSlot = v.InferOutput<typeof SubtitleSyncWindowSlotSchema>;
+
+const SubtitleSyncFacetValueSchema = v.picklist(SUBTITLE_SYNC_FACET_VALUES);
+export type SubtitleSyncFacetValue = v.InferOutput<typeof SubtitleSyncFacetValueSchema>;
+
+const TrackInspectorModeSchema = v.picklist(TRACK_INSPECTOR_MODES);
+export type TrackInspectorMode = v.InferOutput<typeof TrackInspectorModeSchema>;
+
+const SubtitleSyncWindowSchema = v.object({
+  slot: SubtitleSyncWindowSlotSchema,
+  srcStartSec: v.number(),
+  lagSec: v.number(),
+  corr: v.number()
+});
+export type SubtitleSyncWindow = v.InferOutput<typeof SubtitleSyncWindowSchema>;
+
+export const SubtitleSyncReportSchema = v.object({
+  classification: SubtitleSyncClassificationSchema,
+  confidencePercent: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(100)),
+  meanCorr: v.number(),
+  offsetSec: v.number(),
+  scaleFactor: v.number(),
+  maxMidResSec: v.number(),
+  referenceSource: SubtitleSyncReferenceSourceSchema,
+  firstVoiceRefSec: v.optional(v.number()),
+  firstVoiceSubSec: v.optional(v.number()),
+  lastVoiceRefSec: v.optional(v.number()),
+  lastVoiceSubSec: v.optional(v.number()),
+  windows: v.array(SubtitleSyncWindowSchema),
+  repaired: v.boolean(),
+  ignoredByUser: v.boolean(),
+  checkedAt: v.string()
+});
+export type SubtitleSyncReport = v.InferOutput<typeof SubtitleSyncReportSchema>;
 
 export const SubtitleProviderIdSchema = v.picklist(SUBTITLE_PROVIDER_IDS);
 const SubtitleVariantSchema = v.picklist(SUBTITLE_VARIANTS);
@@ -444,6 +499,7 @@ export interface ActiveJobProgress {
   readonly drainRequested?: boolean;
   readonly audioAnalysisActive?: boolean;
   readonly subtitlesDownloadActive?: boolean;
+  readonly subtitleSyncActive?: boolean;
   readonly secondaryProgress?: SecondaryJobProgress;
 }
 
@@ -579,6 +635,7 @@ export interface SseProgressEvent {
   readonly drainRequested?: boolean;
   readonly audioAnalysisActive?: boolean;
   readonly subtitlesDownloadActive?: boolean;
+  readonly subtitleSyncActive?: boolean;
   readonly secondaryProgress?: SecondaryJobProgress;
 }
 
@@ -672,6 +729,9 @@ export const AudioLanguageCodeSchema = v.picklist(AUDIO_LANGUAGE_CODES);
 export type AudioLanguageCode = v.InferOutput<typeof AudioLanguageCodeSchema>;
 
 export type MetadataProviderId = 'imdb' | 'omdb' | 'tvdb' | 'tvmaze';
+
+const SubtitleSyncBusyStateSchema = v.picklist(SUBTITLE_SYNC_BUSY_STATES);
+export type SubtitleSyncBusyState = v.InferOutput<typeof SubtitleSyncBusyStateSchema>;
 
 export type MetadataFailureKind =
   | 'provider_down'

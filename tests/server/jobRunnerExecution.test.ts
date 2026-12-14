@@ -198,6 +198,16 @@ describe('JobRunner execution pipeline', () => {
       selectedMetadata: tvItem.selectedMetadata,
       audioNormalization: { mode: 'loudnorm', codec: 'auto', downmixStereo: false }
     });
+    const arrivalItem = runner.getState().items.find((i) => i.fileName.includes('Arrival'));
+    if (arrivalItem && arrivalItem.externalSubtitles.length > 0) {
+      const ignoredRes = await runner.setItemSubtitleSyncIgnored(
+        clientId,
+        patched.revision,
+        arrivalItem.id,
+        true
+      );
+      patched = ignoredRes.state;
+    }
 
     // Preflight & startJob
     const report = await runner.preflight(clientId, patched.revision);

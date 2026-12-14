@@ -33,6 +33,9 @@ const LIST_STAGGER_SEC = 0.025;
 const MAX_STAGGER_ELEMENTS = 20;
 const GANTT_GROW_DURATION_SEC = 0.35;
 const GANTT_STAGGER_SEC = 0.04;
+const SYNC_BAR_GROW_DURATION_SEC = 0.24;
+const SYNC_BAR_STAGGER_SEC = 0.035;
+const SYNC_BAR_START_OPACITY = 0.35;
 const BUTTON_HOVER_Y_PX = -2;
 const BUTTON_HOVER_SCALE = 1.03;
 const BUTTON_PRESS_SCALE = 0.94;
@@ -380,6 +383,42 @@ export function animateGanttSegments(container: HTMLElement | null): void {
       clearProps: 'transform,transformOrigin,willChange'
     }
   );
+}
+
+/** Animates 5-window subtitle-sync bars growing along the Y-axis on the GPU compositor. */
+export function animateSyncBars(container: HTMLElement | null): void {
+  if (!container || isMotionBypassed()) {
+    return;
+  }
+  const bars = gsap.utils.toArray<HTMLElement>('.vo-sync-bar__fill', container);
+  if (bars.length === 0) {
+    return;
+  }
+  gsap.killTweensOf(bars);
+  gsap.fromTo(
+    bars,
+    { scaleY: 0, opacity: SYNC_BAR_START_OPACITY, transformOrigin: 'bottom center' },
+    {
+      scaleY: 1,
+      opacity: 1,
+      duration: SYNC_BAR_GROW_DURATION_SEC,
+      stagger: SYNC_BAR_STAGGER_SEC,
+      ease: 'power3.out',
+      overwrite: 'auto',
+      clearProps: 'transform,opacity,transformOrigin,willChange'
+    }
+  );
+}
+
+/** Kills active subtitle-sync bar tweens inside `container` on component unmount. */
+export function killSyncBarTweens(container: HTMLElement | null): void {
+  if (!container) {
+    return;
+  }
+  const bars = gsap.utils.toArray<HTMLElement>('.vo-sync-bar__fill', container);
+  if (bars.length > 0) {
+    gsap.killTweensOf(bars);
+  }
 }
 
 /** Captures a GSAP Flip layout snapshot for chip/row reordering transitions. */

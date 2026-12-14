@@ -8,6 +8,10 @@ import {
 } from '../../domain/constants.ts';
 import { needsSpanishSubtitles } from '../../domain/spanishSubtitlePolicy.ts';
 import {
+  isSubtitleSyncReportBlocking,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
+import {
   hasUnresolvedUndeterminedAudio,
   resolveIncludedInternalSubtitleOrders
 } from '../../domain/trackSelection.ts';
@@ -20,16 +24,18 @@ import type {
   JobItemError,
   MediaKind,
   OutputCategory,
-  ScannedItem
+  ScannedItem,
+  SubtitleSyncBusyState,
+  SubtitleSyncFacetValue,
+  TrackInspectorMode
 } from '../../domain/types.ts';
 import type { SubtitlePickerViewState } from '../composables/useOrganizerWorkflow.ts';
 import { formatSizeMb } from '../utils/formatters.ts';
 import QueueAudioCell from './QueueAudioCell.vue';
 import QueueMetadataCell from './QueueMetadataCell.vue';
 import QueueSourceCell from './QueueSourceCell.vue';
+import QueueSubtitlesCell, { type SubtitlesCellSummary } from './QueueSubtitlesCell.vue';
 import QueueToolbar from './QueueToolbar.vue';
-import QueueTracksCell from './QueueTracksCell.vue';
-import type { TracksSummary } from './QueueTracksPanel.vue';
 import { areAllVisibleRowsSelected } from './table/tableQueryCore.ts';
 import type { TableColumnDef, TableWorkerRowInput } from './table/tableTypes.js';
 import { useTableWorker } from './table/useTableWorker.js';
@@ -44,7 +50,7 @@ type QueueColId =
   | 'metadata'
   | 'size'
   | 'audio'
-  | 'tracks';
+  | 'subtitles';
 
 const QUEUE_COLUMNS: readonly TableColumnDef<QueueColId>[] = [
   {
@@ -106,8 +112,8 @@ const QUEUE_COLUMNS: readonly TableColumnDef<QueueColId>[] = [
     minWidthPx: 84,
     sortable: true
   },
-  { id: 'audio', label: 'Audio', defaultWidthPx: 275, compactWidthPx: 225, minWidthPx: 210 },
-  { id: 'tracks', label: 'Tracks', defaultWidthPx: 185, compactWidthPx: 215, minWidthPx: 140 }
+  { id: 'audio', label: 'Audio', defaultWidthPx: 290, compactWidthPx: 250, minWidthPx: 230 },
+  { id: 'subtitles', label: 'Subtitles', defaultWidthPx: 260, compactWidthPx: 240, minWidthPx: 224 }
 ];
 
 type SortKey = 'include' | 'title' | 'mediaKind' | 'category' | 'size';
@@ -120,6 +126,7 @@ const props = defineProps<{
   readonly conflictResolutions?: Readonly<Partial<Record<ItemId, ConflictDecision>>>;
   readonly jobErrors?: readonly JobItemError[];
   readonly subtitlePicker?: SubtitlePickerViewState | null;
+  readonly subtitleSyncBusyById?: Readonly<Partial<Record<ItemId, SubtitleSyncBusyState>>>;
 }>();
 
 const emit = defineEmits<{
@@ -134,9 +141,12 @@ const emit = defineEmits<{
   (e: 'edit-tracks-bulk', items: readonly ScannedItem[]): void;
   (e: 'bulk-media-kind', itemIds: readonly ItemId[], kind: MediaKind): void;
   (e: 'bulk-category', itemIds: readonly ItemId[], category: OutputCategory): void;
-  (e: 'inspect-tracks', item: ScannedItem): void;
+  (e: 'inspect-tracks', item: ScannedItem, mode?: TrackInspectorMode): void;
   (e: 'search-subtitles', item: ScannedItem): void;
   (e: 'preview-subtitle', item: ScannedItem): void;
+  (e: 'recheck-subtitle-sync', item: ScannedItem): void;
+  (e: 'bulk-recheck-subtitle-sync', itemIds: readonly ItemId[]): void;
+  (e: 'bulk-repair-subtitle-sync', itemIds: readonly ItemId[]): void;
   (e: 'change-audio-normalization', item: ScannedItem, config: AudioNormalizationConfig): void;
   (e: 'bulk-audio-normalization', itemIds: readonly ItemId[], mode: AudioNormalizationMode): void;
   (e: 'open-conflict-modal', itemId: ItemId): void;
@@ -162,6 +172,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 const searchQuery = ref('');
 const kindFilter = ref<'all' | MediaKind>('all');
 const categoryFilter = ref<'all' | OutputCategory>('all');
+const syncStatusFilter = ref<SubtitleSyncFacetValue>('all');
 const sortKey = ref<SortKey | null>(null);
 const sortDir = ref<SortDir>('ascending');
 const selectedIds = ref<Set<ItemId>>(new Set());
@@ -252,12 +263,26 @@ function buildQueueWorkerRows(items: readonly ScannedItem[]): TableWorkerRowInpu
     if (!item) {
       continue;
     }
+    const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles);
+    let syncStatus: Exclude<SubtitleSyncFacetValue, 'all'> = 'ok';
+    if (activeSpa) {
+      if (isSubtitleSyncReportBlocking(activeSpa.syncReport)) {
+        syncStatus = 'blocked';
+      } else if (
+        activeSpa.syncReport &&
+        activeSpa.syncReport.classification !== 'OK' &&
+        !activeSpa.syncReport.repaired
+      ) {
+        syncStatus = 'desync';
+      }
+    }
     rows.push({
       index: i,
       searchText: `${item.parsedTitle} ${item.relativePath} ${item.fileName}`.toLowerCase(),
       facetValues: {
         mediaKind: item.mediaKind,
-        category: item.category
+        category: item.category,
+        syncStatus
       },
       sortValues: {
         include: Number(item.include),
@@ -276,7 +301,8 @@ function triggerQueueQuery(): void {
     searchQuery: searchQuery.value,
     facetFilters: {
       mediaKind: kindFilter.value,
-      category: categoryFilter.value
+      category: categoryFilter.value,
+      syncStatus: syncStatusFilter.value
     },
     sortBy: sortKey.value,
     sortDir: sortDir.value === 'descending' ? 'desc' : 'asc'
@@ -292,7 +318,7 @@ watch(
   { immediate: true }
 );
 
-watch([searchQuery, kindFilter, categoryFilter, sortKey, sortDir], (): void => {
+watch([searchQuery, kindFilter, categoryFilter, syncStatusFilter, sortKey, sortDir], (): void => {
   triggerQueueQuery();
 });
 
@@ -372,7 +398,7 @@ function getQueueRowClass(item: ScannedItem): readonly string[] {
   if (selectedIds.value.has(item.id)) {
     classes.push('vo-row--selected');
   }
-  if (errorItemIds.value.has(item.id) || getRowTracksSummary(item).hasUndeterminedAudio) {
+  if (errorItemIds.value.has(item.id) || (item.include && hasUnresolvedUndeterminedAudio(item))) {
     classes.push('vo-row--has-error');
   }
   if (item.warnings.length > 0 || item.trackSelection.needsUserPrompt) {
@@ -437,6 +463,8 @@ function hasActionableAudioSuggestion(item: ScannedItem): boolean {
 function getAudioSummary(item: ScannedItem): {
   readonly codecText: string;
   readonly hasSurround: boolean;
+  readonly trackSummaryText: string;
+  readonly hasUndeterminedAudio: boolean;
   readonly analysis?: AudioTrackAnalysis;
 } {
   const includedOrders = new Set(
@@ -451,6 +479,15 @@ function getAudioSummary(item: ScannedItem): {
     : 'No audio';
   const hasSurround = includedStreams.some((s): boolean => s.channels > 2);
 
+  const totalAudio = item.trackSelection.audioTracks.length;
+  const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
+  const audioCountLabel =
+    includedAudio.length === totalAudio
+      ? String(totalAudio)
+      : `${String(includedAudio.length)}/${String(totalAudio)}`;
+  const audioLangs = includedAudio.map((t) => t.language).join(', ');
+  const trackSummaryText = audioLangs ? `${audioCountLabel} (${audioLangs})` : audioCountLabel;
+
   const analyses = (item.probe.audioAnalysis ?? []).filter((a): boolean =>
     includedOrders.has(a.streamOrder)
   );
@@ -458,6 +495,8 @@ function getAudioSummary(item: ScannedItem): {
   return {
     codecText,
     hasSurround,
+    trackSummaryText,
+    hasUndeterminedAudio: item.include && hasUnresolvedUndeterminedAudio(item),
     analysis: actionable ?? analyses[0]
   };
 }
@@ -494,7 +533,7 @@ function formatCompactSubTags(
     .join(', ');
 }
 
-function getTracksSummary(item: ScannedItem): TracksSummary {
+function getSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
   const includedPaths = new Set(item.trackSelection.externalSubtitleOrder);
   const addedSubs = item.externalSubtitles.filter((s): boolean => includedPaths.has(s.path));
   const isReplace = item.trackSelection.subtitleMergeMode === 'replace';
@@ -509,24 +548,17 @@ function getTracksSummary(item: ScannedItem): TracksSummary {
     keptInternalIds.has(s.streamOrder)
   );
 
-  const totalAudio = item.trackSelection.audioTracks.length;
-  const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
-  const audioCountLabel =
-    includedAudio.length === totalAudio
-      ? String(totalAudio)
-      : `${String(includedAudio.length)}/${String(totalAudio)}`;
-  const audioLangs = includedAudio.map((t) => t.language).join(', ');
-  const audioSummaryText = audioLangs ? `${audioCountLabel} (${audioLangs})` : audioCountLabel;
-
   const totalInternalSubs = item.probe.subtitleStreams.length;
   const intSubCountLabel =
     keptInternal.length === totalInternalSubs
       ? String(totalInternalSubs)
       : `${String(keptInternal.length)}/${String(totalInternalSubs)}`;
   const subsSummaryText = `${intSubCountLabel} int · ${String(addedSubs.length)} ext`;
+  const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles);
+  const isSearchingSubtitles =
+    Boolean(props.subtitlePicker?.loading) && props.subtitlePicker?.itemId === item.id;
 
   return {
-    audioSummaryText,
     subsSummaryText,
     addedCount: addedSubs.length,
     addedText: formatCompactSubTags(addedSubs),
@@ -535,22 +567,26 @@ function getTracksSummary(item: ScannedItem): TracksSummary {
     isReplace,
     hasConflict: item.trackSelection.needsUserPrompt,
     conflictText: item.trackSelection.promptReason ?? 'Resolve subtitle conflict',
-    hasUndeterminedAudio: item.include && hasUnresolvedUndeterminedAudio(item),
     missingSpanishSubs: needsSpanishSubtitles(item),
-    skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles)
+    skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles),
+    hasAnyExternalSub: item.externalSubtitles.length > 0,
+    canFindSubtitles: Boolean(item.selectedMetadata),
+    isSearchingSubtitles,
+    activeSpaOrigin: activeSpa?.downloadOrigin,
+    syncReport: activeSpa?.syncReport
   };
 }
 
-const tracksSummaryByItemId = computed<Map<ItemId, TracksSummary>>(() => {
-  const map = new Map<ItemId, TracksSummary>();
+const subtitlesSummaryByItemId = computed<Map<ItemId, SubtitlesCellSummary>>(() => {
+  const map = new Map<ItemId, SubtitlesCellSummary>();
   for (const item of props.items) {
-    map.set(item.id, getTracksSummary(item));
+    map.set(item.id, getSubtitlesSummary(item));
   }
   return map;
 });
 
-function getRowTracksSummary(item: ScannedItem): TracksSummary {
-  return tracksSummaryByItemId.value.get(item.id) ?? getTracksSummary(item);
+function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
+  return subtitlesSummaryByItemId.value.get(item.id) ?? getSubtitlesSummary(item);
 }
 </script>
 
@@ -560,6 +596,7 @@ function getRowTracksSummary(item: ScannedItem): TracksSummary {
       v-model:search-query="searchQuery"
       v-model:kind-filter="kindFilter"
       v-model:category-filter="categoryFilter"
+      v-model:sync-status-filter="syncStatusFilter"
       :available-folders="availableFolders"
       :shown-count="filteredIndices.length"
       :total-count="props.items.length"
@@ -579,6 +616,8 @@ function getRowTracksSummary(item: ScannedItem): TracksSummary {
       "
       @search-metadata-bulk="emit('search-metadata-bulk', selectedItems)"
       @edit-tracks-bulk="emit('edit-tracks-bulk', selectedItems)"
+      @bulk-recheck-subtitle-sync="emit('bulk-recheck-subtitle-sync', [...selectedIds])"
+      @bulk-repair-subtitle-sync="emit('bulk-repair-subtitle-sync', [...selectedIds])"
       @clear-selection="clearSelection"
       @resolve-all-conflicts="emit('resolve-all-conflicts', $event)"
     />
@@ -762,16 +801,18 @@ function getRowTracksSummary(item: ScannedItem): TracksSummary {
           :summary="getAudioSummary(row)"
           :audio-norm="getAudioNorm(row)"
           @change-audio-normalization="emit('change-audio-normalization', row, $event)"
+          @inspect-tracks="emit('inspect-tracks', row, 'audio')"
         />
       </template>
 
-      <template #cell-tracks="{ row }">
-        <QueueTracksCell
+      <template #cell-subtitles="{ row }">
+        <QueueSubtitlesCell
           :item="row"
           :disabled="disabled"
-          :summary="getRowTracksSummary(row)"
-          :subtitle-picker="props.subtitlePicker"
-          @inspect-tracks="emit('inspect-tracks', row)"
+          :sync-state="props.subtitleSyncBusyById?.[row.id]"
+          :summary="getRowSubtitlesSummary(row)"
+          @recheck-subtitle-sync="emit('recheck-subtitle-sync', row)"
+          @inspect-tracks="emit('inspect-tracks', row, 'subtitles')"
           @search-subtitles="emit('search-subtitles', row)"
           @preview-subtitle="emit('preview-subtitle', row)"
         />

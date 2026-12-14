@@ -10,6 +10,8 @@ import {
   AUDIO_PEAK_SUGGEST_THRESHOLD_DB,
   AUDIO_SAFE_PEAK_CEILING_DB,
   CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
+  SUBTITLE_SYNC_PREROLL_SEC,
+  SUBTITLE_SYNC_WINDOW_SEC,
   isLegacyTranscodeVideoCodec,
   isMatroskaIncompatibleAudioCodec,
   LANGUAGE_CODE_MAP,
@@ -1074,4 +1076,225 @@ export function detectFfmpegVersion(): Promise<string | null> {
       finish(parseFfmpegVersionOutput(output));
     });
   });
+}
+
+const VOCAL_PCM_SAMPLE_RATE_HZ = 8000;
+const VOCAL_RMS_FRAME_RATE_HZ = 10;
+const VOCAL_PCM_SAMPLES_PER_FRAME = VOCAL_PCM_SAMPLE_RATE_HZ / VOCAL_RMS_FRAME_RATE_HZ;
+const INT16_MAX_ABS = 32_768;
+const SURROUND_MIN_CHANNELS = 3;
+
+function spawnFfmpegStdout(
+  args: readonly string[],
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-nostdin', ...args], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    registerChild?.(child);
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.on('error', (err) => {
+      registerChild?.(null);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      registerChild?.(null);
+      if (code !== 0) {
+        const stderr = Buffer.concat(stderrChunks).toString('utf8').slice(-400);
+        reject(new Error(`ffmpeg exited with code ${String(code)}: ${stderr}`));
+        return;
+      }
+      resolve(Buffer.concat(stdoutChunks));
+    });
+  });
+}
+
+function computeRmsFramesFromS16le(pcmBuffer: Buffer): Float32Array {
+  const totalSamples = Math.floor(pcmBuffer.length / 2);
+  const frameCount = Math.ceil(totalSamples / VOCAL_PCM_SAMPLES_PER_FRAME);
+  const frames = new Float32Array(frameCount);
+  for (let f = 0; f < frameCount; f++) {
+    const startSample = f * VOCAL_PCM_SAMPLES_PER_FRAME;
+    const endSample = Math.min(totalSamples, startSample + VOCAL_PCM_SAMPLES_PER_FRAME);
+    let sumSq = 0;
+    const count = endSample - startSample;
+    for (let s = startSample; s < endSample; s++) {
+      const normalized = pcmBuffer.readInt16LE(s * 2) / INT16_MAX_ABS;
+      sumSq += normalized * normalized;
+    }
+    frames[f] = count > 0 ? Math.sqrt(sumSq / count) : 0;
+  }
+  return frames;
+}
+
+async function runWindowedFfmpegSubtitleExtract(
+  inputPath: string,
+  streamIndex: number,
+  windows: readonly number[],
+  outputArgs: readonly string[],
+  joiner: string,
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<string> {
+  const chunks: string[] = [];
+  for (const winStart of windows) {
+    const seekSec = Math.max(0, winStart - SUBTITLE_SYNC_PREROLL_SEC);
+    const durSec = SUBTITLE_SYNC_WINDOW_SEC + SUBTITLE_SYNC_PREROLL_SEC;
+    const buf = await spawnFfmpegStdout(
+      [
+        '-copyts',
+        '-ss',
+        String(seekSec),
+        '-t',
+        String(durSec),
+        '-i',
+        inputPath,
+        '-map',
+        `0:${String(streamIndex)}`,
+        ...outputArgs
+      ],
+      registerChild
+    );
+    chunks.push(buf.toString('utf8'));
+  }
+  return chunks.join(joiner);
+}
+
+/** Extracts an embedded text subtitle stream (all or 5 pre-rolled windows) as SRT text. */
+export async function extractEmbeddedTextSubtitle(
+  inputPath: string,
+  streamIndex: number,
+  windows?: readonly number[],
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<string> {
+  if (!windows || windows.length === 0) {
+    const buf = await spawnFfmpegStdout(
+      ['-i', inputPath, '-map', `0:${String(streamIndex)}`, '-c:s', 'srt', '-f', 'srt', 'pipe:1'],
+      registerChild
+    );
+    return buf.toString('utf8');
+  }
+  return runWindowedFfmpegSubtitleExtract(
+    inputPath,
+    streamIndex,
+    windows,
+    ['-c:s', 'srt', '-f', 'srt', 'pipe:1'],
+    '\n\n',
+    registerChild
+  );
+}
+
+/** Extracts PGS packet timestamps via `framecrc` across 5 pre-rolled windows (no OCR). */
+export function extractPgsFramecrcWindows(
+  inputPath: string,
+  streamIndex: number,
+  windows: readonly number[],
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<string> {
+  return runWindowedFfmpegSubtitleExtract(
+    inputPath,
+    streamIndex,
+    windows,
+    ['-c:s', 'copy', '-f', 'framecrc', '-'],
+    '\n',
+    registerChild
+  );
+}
+
+/** Extracts full-stream PGS packet timestamps via `framecrc` for Stage 2 escalation. */
+export async function extractPgsFramecrcFull(
+  inputPath: string,
+  streamIndex: number,
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<string> {
+  const buf = await spawnFfmpegStdout(
+    ['-i', inputPath, '-map', `0:${String(streamIndex)}`, '-c:s', 'copy', '-f', 'framecrc', '-'],
+    registerChild
+  );
+  return buf.toString('utf8');
+}
+
+/**
+ * Extracts a 10 Hz (`100 ms`) vocal-band RMS envelope from the 5.1 center channel (`FC`) or stereo vocal band.
+ * When `windows` is provided (Stage 1), only those 180 s segments are decoded and placed on the timeline.
+ */
+export async function extractVocalEnergyEnvelope(
+  inputPath: string,
+  streamIndex: number,
+  channels: number,
+  windows?: readonly number[],
+  registerChild?: (child: ChildProcess | null) => void
+): Promise<Float32Array> {
+  const filter =
+    channels >= SURROUND_MIN_CHANNELS
+      ? 'pan=mono|c0=FC,highpass=f=300,lowpass=f=3400'
+      : 'highpass=f=300,lowpass=f=3400';
+
+  if (!windows || windows.length === 0) {
+    const pcm = await spawnFfmpegStdout(
+      [
+        '-i',
+        inputPath,
+        '-map',
+        `0:${String(streamIndex)}`,
+        '-vn',
+        '-sn',
+        '-dn',
+        '-af',
+        filter,
+        '-ac',
+        '1',
+        '-ar',
+        String(VOCAL_PCM_SAMPLE_RATE_HZ),
+        '-f',
+        's16le',
+        'pipe:1'
+      ],
+      registerChild
+    );
+    return computeRmsFramesFromS16le(pcm);
+  }
+
+  const maxEndSec = Math.max(...windows.map((w) => w + SUBTITLE_SYNC_WINDOW_SEC));
+  const timeline = new Float32Array(Math.ceil(maxEndSec * VOCAL_RMS_FRAME_RATE_HZ));
+  for (const winStart of windows) {
+    const pcm = await spawnFfmpegStdout(
+      [
+        '-ss',
+        String(Math.max(0, winStart)),
+        '-t',
+        String(SUBTITLE_SYNC_WINDOW_SEC),
+        '-i',
+        inputPath,
+        '-map',
+        `0:${String(streamIndex)}`,
+        '-vn',
+        '-sn',
+        '-dn',
+        '-af',
+        filter,
+        '-ac',
+        '1',
+        '-ar',
+        String(VOCAL_PCM_SAMPLE_RATE_HZ),
+        '-f',
+        's16le',
+        'pipe:1'
+      ],
+      registerChild
+    );
+    const frames = computeRmsFramesFromS16le(pcm);
+    const offsetFrames = Math.floor(Math.max(0, winStart) * VOCAL_RMS_FRAME_RATE_HZ);
+    for (let i = 0; i < frames.length && offsetFrames + i < timeline.length; i++) {
+      timeline[offsetFrames + i] = frames[i] ?? 0;
+    }
+  }
+  return timeline;
 }

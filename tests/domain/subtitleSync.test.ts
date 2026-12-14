@@ -1,0 +1,407 @@
+import { describe, expect, it } from 'vite-plus/test';
+
+import { PAL_TO_NTSC_SCALE, SUBTITLE_SYNC_COARSE_STEP_MS } from '../../src/domain/constants.ts';
+import {
+  binarizeVocalEnvelope,
+  computeDialogueWindowStarts,
+  evaluateSubtitleSyncAgainstReference,
+  isSubtitleSyncReportBlocking,
+  parseFramecrcPgs,
+  parseSrtDialogCues,
+  rewriteSrtWithSyncReport,
+  selectActiveSpanishSubtitle
+} from '../../src/domain/subtitleSync.ts';
+import {
+  asIso639_2Code,
+  type ExternalSubtitleFile,
+  type SubtitleCue
+} from '../../src/domain/types.ts';
+
+function buildDialogueCues(count: number, startOffsetSec = 15, scale = 1): SubtitleCue[] {
+  const cues: SubtitleCue[] = [];
+  let cursor = startOffsetSec;
+  for (let i = 0; i < count; i++) {
+    const gap = 4 + ((i * 7 + (i % 5) * 3) % 19);
+    const dur = 1.4 + ((i * 3) % 5) * 0.4;
+    const startSec = cursor * scale;
+    cues.push({
+      startSec,
+      endSec: startSec + dur * scale,
+      text: `Line ${String(i + 1)}`
+    });
+    cursor += dur + gap;
+  }
+  return cues;
+}
+
+function formatSec(sec: number): string {
+  const safe = Math.max(0, sec);
+  const totalMs = Math.round(safe * 1000);
+  const hours = Math.floor(totalMs / 3_600_000);
+  const mins = Math.floor((totalMs % 3_600_000) / 60_000);
+  const secs = Math.floor((totalMs % 60_000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function formatSrtFromCues(cues: readonly SubtitleCue[]): string {
+  return cues
+    .map(
+      (cue, idx) =>
+        `${String(idx + 1)}\n${formatSec(cue.startSec)} --> ${formatSec(cue.endSec)}\n${cue.text}`
+    )
+    .join('\n\n');
+}
+
+describe('parseSrtDialogCues', () => {
+  it('parses BOM/CRLF SRT, strips HTML/ASS tags, and filters fansub credits', () => {
+    const raw = [
+      '\uFEFF1',
+      '00:00:10,000 --> 00:00:12,500',
+      '<i>Hola</i> {\\an8}mundo',
+      '',
+      '2',
+      '00:00:14.000 --> 00:00:16.000',
+      'Subtítulos por OpenSubtitles.org',
+      '',
+      '3',
+      '00:00:20,000 --> 00:00:23,000',
+      'Segundo diálogo real'
+    ].join('\r\n');
+
+    const cues = parseSrtDialogCues(raw);
+    expect(cues).toHaveLength(2);
+    expect(cues[0]).toEqual({ startSec: 10, endSec: 12.5, text: 'Hola mundo' });
+    expect(cues[1]).toEqual({ startSec: 20, endSec: 23, text: 'Segundo diálogo real' });
+  });
+});
+
+describe('parseFramecrcPgs', () => {
+  it('parses framecrc display and clear packets and clamps cue durations to [0.1, 10]s', () => {
+    const raw = [
+      '#tb 0: 1/1000',
+      '0, 10000, 10000, 0, 2400, 0x11111111',
+      '0, 12500, 12500, 0, 24, 0x00000000',
+      '0, 30000, 30000, 0, 1800, 0x22222222',
+      '0, 60000, 60000, 0, 20, 0x00000000'
+    ].join('\n');
+
+    const cues = parseFramecrcPgs(raw);
+    expect(cues).toHaveLength(2);
+    expect(cues[0]?.startSec).toBe(10);
+    expect(cues[0]?.endSec).toBe(12.5);
+    expect(cues[1]?.startSec).toBe(30);
+    expect(cues[1]?.endSec).toBe(40);
+  });
+});
+
+describe('binarizeVocalEnvelope & buildBinarySpeechSignal', () => {
+  it('binarizes RMS energy above the 60th percentile', () => {
+    const samples = new Float32Array([0, 0.1, 0.2, 0.4, 0.8, 1.0]);
+    const binary = binarizeVocalEnvelope(samples, 10, 100);
+    expect(Array.from(binary)).toEqual([0, 0, 0, 0, 1, 1]);
+  });
+
+  it('computes 5 dialogue window starts across a feature duration', () => {
+    const cues = buildDialogueCues(200, 30);
+    const starts = computeDialogueWindowStarts(cues, 5400);
+    expect(starts).toHaveLength(5);
+    expect(starts[0]).toBe(30);
+    expect(starts[4]).toBeGreaterThan(2500);
+  });
+});
+
+describe('evaluateSubtitleSyncAgainstReference & rewriteSrtWithSyncReport', () => {
+  it('classifies aligned cues as OK', () => {
+    const refCues = buildDialogueCues(240, 20);
+    const report = evaluateSubtitleSyncAgainstReference(refCues, refCues, {
+      durationSeconds: 3800,
+      referenceSource: 'embedded_text',
+      checkedAt: '2026-12-13T00:00:00Z'
+    });
+
+    expect(report.classification).toBe('OK');
+    expect(report.scaleFactor).toBe(1);
+    expect(report.confidencePercent).toBeGreaterThanOrEqual(90);
+    expect(isSubtitleSyncReportBlocking(report)).toBe(false);
+  });
+
+  it('detects CONSTANT_OFFSET and rewrites SRT timestamps clamped >= 0', () => {
+    const refCues = buildDialogueCues(240, 25);
+    const spaCues = refCues.map((cue) => ({
+      startSec: cue.startSec - 4.5,
+      endSec: cue.endSec - 4.5,
+      text: cue.text
+    }));
+
+    const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+      durationSeconds: 3800,
+      referenceSource: 'embedded_pgs',
+      checkedAt: '2026-12-13T00:00:00Z'
+    });
+
+    expect(report.classification).toBe('CONSTANT_OFFSET');
+    expect(report.offsetSec).toBeCloseTo(4.5, 1);
+
+    const rawSrt = '1\n00:00:20,500 --> 00:00:22,900\nHola\n';
+    const rewritten = rewriteSrtWithSyncReport(rawSrt, report);
+    expect(rewritten).toContain('00:00:25,000 --> 00:00:27,400');
+  });
+
+  it(
+    'pre-scales spaCues so >93 min PAL->NTSC drift stays within MAX_LAG_SEC',
+    { timeout: 15000 },
+    () => {
+      const durationSeconds = 6600;
+      const refCues = buildDialogueCues(420, 20, 1);
+      const spaCues = buildDialogueCues(420, 20, 1 / PAL_TO_NTSC_SCALE);
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds,
+        referenceSource: 'embedded_text',
+        checkedAt: '2026-12-13T00:00:00Z'
+      });
+
+      expect(['LINEAR_SYNC', 'OK']).toContain(report.classification);
+      expect(report.scaleFactor).toBeCloseTo(PAL_TO_NTSC_SCALE, 3);
+      expect(report.confidencePercent).toBeGreaterThanOrEqual(80);
+    }
+  );
+
+  it(
+    'detects PIECEWISE_SYNC when an act break shifts only the second half',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(240, 20);
+      const spaCues = refCues.map((cue) => ({
+        startSec: cue.startSec > 1800 ? cue.startSec - 12 : cue.startSec,
+        endSec: (cue.startSec > 1800 ? cue.startSec - 12 : cue.startSec) + 2.4,
+        text: cue.text
+      }));
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds: 3800,
+        referenceSource: 'embedded_text',
+        checkedAt: '2026-12-13T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('PIECEWISE_SYNC');
+      expect(report.offsetSec).toBeCloseTo(0, 1);
+      const rewritten = rewriteSrtWithSyncReport(
+        '1\n00:45:00,000 --> 00:45:02,000\nAct 2\n',
+        report
+      );
+      expect(rewritten).toContain('00:45:12,000 --> 00:45:14,000');
+    }
+  );
+
+  it('returns LOW_CONFIDENCE on < 2 cues, coverage mismatch, or binary audio cap at 80%', () => {
+    const few = evaluateSubtitleSyncAgainstReference(
+      [{ startSec: 10, endSec: 12, text: 'Uno' }],
+      buildDialogueCues(50, 10),
+      { durationSeconds: 2000, referenceSource: 'embedded_text' }
+    );
+    expect(few.classification).toBe('LOW_CONFIDENCE');
+
+    const refCues = buildDialogueCues(200, 20);
+    const rmsSamples = new Float32Array(3200 * 10);
+    for (const cue of refCues) {
+      const startBin = Math.floor(cue.startSec * 10);
+      const endBin = Math.floor(cue.endSec * 10);
+      for (let b = startBin; b <= endBin && b < rmsSamples.length; b++) {
+        rmsSamples[b] = 0.8;
+      }
+    }
+    const refBinary = binarizeVocalEnvelope(rmsSamples, 10, SUBTITLE_SYNC_COARSE_STEP_MS);
+    const audioReport = evaluateSubtitleSyncAgainstReference(refCues, refBinary, {
+      durationSeconds: 3200,
+      referenceSource: 'direct_audio_fc'
+    });
+    expect(audioReport.classification).toBe('OK');
+    expect(audioReport.confidencePercent).toBeLessThanOrEqual(80);
+  });
+
+  it('handles opening recap mismatch where reference starts at 7s and target starts at 178s (Spartacus s00e01)', () => {
+    const recapCues: SubtitleCue[] = [
+      { startSec: 7, endSec: 12, text: 'Previously on Spartacus...' },
+      { startSec: 25, endSec: 32, text: 'Recap line two' },
+      { startSec: 55, endSec: 64, text: 'Recap line three' }
+    ];
+    const mainBodyCues = buildDialogueCues(240, 178);
+    const refCues = [...recapCues, ...mainBodyCues];
+    const spaCues = mainBodyCues;
+
+    const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+      durationSeconds: 3600,
+      referenceSource: 'embedded_text'
+    });
+    expect(report.classification).toBe('OK');
+    expect(report.confidencePercent).toBeGreaterThanOrEqual(75);
+  });
+
+  it(
+    'never classifies as OK when boundary window w0 is misaligned by -109s while w1..w4 are aligned',
+    { timeout: 15000 },
+    () => {
+      const durationSeconds = 4000;
+      const refCues = buildDialogueCues(260, 40, 1);
+      const spaCues = refCues.map((c) => {
+        const shift = c.startSec < 400 ? 109 : 0;
+        return {
+          startSec: Math.max(0, c.startSec + shift),
+          endSec: Math.max(0.5, c.endSec + shift),
+          text: c.text
+        };
+      });
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds,
+        referenceSource: 'embedded_text'
+      });
+      expect(report.classification).not.toBe('OK');
+    }
+  );
+
+  function assertConvergesInOnePass(spaCues: readonly SubtitleCue[]): void {
+    const durationSeconds = 4000;
+    const refCues = buildDialogueCues(260, 40, 1);
+    const pass1 = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+      durationSeconds,
+      referenceSource: 'embedded_text'
+    });
+    expect(['CONSTANT_OFFSET', 'LINEAR_SYNC', 'PIECEWISE_SYNC']).toContain(pass1.classification);
+    const repairedSrt = rewriteSrtWithSyncReport(formatSrtFromCues(spaCues), pass1);
+    const repairedCues = parseSrtDialogCues(repairedSrt);
+
+    const check1 = evaluateSubtitleSyncAgainstReference(repairedCues, refCues, {
+      durationSeconds,
+      referenceSource: 'embedded_text'
+    });
+    expect(check1.classification).toBe('OK');
+    expect(Math.abs(check1.offsetSec)).toBeLessThanOrEqual(0.35);
+
+    const check2 = evaluateSubtitleSyncAgainstReference(repairedCues, refCues, {
+      durationSeconds,
+      referenceSource: 'embedded_text'
+    });
+    expect(check2.classification).toBe('OK');
+  }
+
+  it('converges to OK on 1st Repair pass for positive CONSTANT_OFFSET', { timeout: 15000 }, () => {
+    const refCues = buildDialogueCues(260, 40, 1);
+    assertConvergesInOnePass(
+      refCues.map((c) => ({ startSec: c.startSec + 12.5, endSec: c.endSec + 12.5, text: c.text }))
+    );
+  });
+
+  it('converges to OK on 1st Repair pass for negative CONSTANT_OFFSET', { timeout: 15000 }, () => {
+    const refCues = buildDialogueCues(260, 40, 1);
+    assertConvergesInOnePass(
+      refCues.map((c) => ({
+        startSec: Math.max(0, c.startSec - 15),
+        endSec: Math.max(0.5, c.endSec - 15),
+        text: c.text
+      }))
+    );
+  });
+
+  it(
+    'converges to OK on 1st Repair pass for LINEAR_SYNC PAL->NTSC + offset',
+    { timeout: 15000 },
+    () => {
+      assertConvergesInOnePass(
+        buildDialogueCues(260, 40, 1 / PAL_TO_NTSC_SCALE).map((c) => ({
+          startSec: c.startSec + 3,
+          endSec: c.endSec + 3,
+          text: c.text
+        }))
+      );
+    }
+  );
+
+  it('converges to OK on 1st Repair pass for PIECEWISE_SYNC act break', { timeout: 15000 }, () => {
+    const refCues = buildDialogueCues(260, 40, 1);
+    assertConvergesInOnePass(
+      refCues.map((c) => ({
+        startSec: c.startSec > 2100 ? c.startSec - 18 : c.startSec,
+        endSec: (c.startSec > 2100 ? c.startSec - 18 : c.startSec) + 2.2,
+        text: c.text
+      }))
+    );
+  });
+
+  it(
+    'converges to OK on 1st Repair pass for asymmetric multi-segment PIECEWISE_SYNC',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(260, 40, 1);
+      assertConvergesInOnePass(
+        refCues.map((c) => {
+          const shift = c.startSec < 600 ? 90 : c.startSec < 1300 ? -16 : 0;
+          return {
+            startSec: Math.max(0, c.startSec + shift),
+            endSec: Math.max(0.5, c.endSec + shift),
+            text: c.text
+          };
+        })
+      );
+    }
+  );
+});
+
+describe('isSubtitleSyncReportBlocking & selectActiveSpanishSubtitle', () => {
+  it('enforces fail-closed blocking and excludes forced .spa.srt files', () => {
+    expect(isSubtitleSyncReportBlocking(undefined)).toBe(true);
+
+    const subs: ExternalSubtitleFile[] = [
+      {
+        path: '/input/Movie.spa.forced.srt',
+        relativePath: 'Movie.spa.forced.srt',
+        extension: '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: true,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/input/Movie.spa.srt',
+        relativePath: 'Movie.spa.srt',
+        extension: '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      },
+      {
+        path: '/config/subtitles/item-1.spa.srt',
+        relativePath: 'item-1.spa.srt',
+        extension: '.srt',
+        language: asIso639_2Code('spa'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false
+      }
+    ];
+
+    const selected = selectActiveSpanishSubtitle(subs, '/config/subtitles/');
+    expect(selected?.path).toBe('/config/subtitles/item-1.spa.srt');
+    expect(selectActiveSpanishSubtitle([subs[0]!])).toBeUndefined();
+  });
+
+  it('does not block when referenceSource is none with valid cues, but blocks on empty SRT', () => {
+    const validUnverified = evaluateSubtitleSyncAgainstReference(buildDialogueCues(10, 10), [], {
+      durationSeconds: 1400,
+      referenceSource: 'none'
+    });
+    expect(validUnverified.referenceSource).toBe('none');
+    expect(typeof validUnverified.firstVoiceSubSec).toBe('number');
+    expect(isSubtitleSyncReportBlocking(validUnverified)).toBe(false);
+
+    const invalidEmpty = evaluateSubtitleSyncAgainstReference([], [], {
+      durationSeconds: 1400,
+      referenceSource: 'none'
+    });
+    expect(invalidEmpty.firstVoiceSubSec).toBeUndefined();
+    expect(isSubtitleSyncReportBlocking(invalidEmpty)).toBe(true);
+  });
+});

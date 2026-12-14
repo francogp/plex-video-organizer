@@ -44,6 +44,7 @@ const props = defineProps<{
   isBusy: boolean;
   canProcessQueue: boolean;
   hasUnresolvedConflicts: boolean;
+  unresolvedSubtitleSyncCount?: number;
   includedQueueCount: number;
   verifierScanning: boolean;
   verifierFixing: boolean;
@@ -378,7 +379,13 @@ function onTabKeydown(evt: KeyboardEvent): void {
           @click="emit('process-queue')"
         >
           <UiIcon name="bolt" />
-          <span>Process Queue</span>
+          <span>
+            {{
+              (props.unresolvedSubtitleSyncCount ?? 0) > 0
+                ? `Process Queue (Blocked: ${String(props.unresolvedSubtitleSyncCount)} subtitle issues)`
+                : 'Process Queue'
+            }}
+          </span>
           <span class="vo-badge vo-badge--compact">{{ props.includedQueueCount }}</span>
         </button>
       </template>

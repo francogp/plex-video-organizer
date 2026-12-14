@@ -3,6 +3,11 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 
 import { APP_DEFAULT_TIMEZONE, MAX_SERVER_LOG_ENTRIES } from '../../domain/constants.ts';
+import {
+  formatConfigSubtitlesPrefix,
+  isSubtitleSyncReportBlocking,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
 import { hasUnresolvedUndeterminedAudio } from '../../domain/trackSelection.ts';
 import type {
   ActiveJobProgress,
@@ -29,10 +34,12 @@ import type {
   ServerInitStatus,
   SseLogEvent,
   SubtitleCandidate,
+  SubtitleSyncBusyState,
   SubtitleProviderId,
   SubtitleProviderQuotaInfo,
   SubtitleProviderSearchSummary,
   SubtitleSearchResult,
+  SubtitleSyncReport,
   TrackSelection,
   VerifierEntryId,
   VerifierState
@@ -99,6 +106,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const appTimeZone = ref<string>(APP_DEFAULT_TIMEZONE);
   const subtitleProviders = ref<readonly SubtitleProviderQuotaInfo[]>([]);
   const refreshingSubtitleProviders = ref<boolean>(false);
+  const subtitleSyncBusyById = ref<Partial<Record<ItemId, SubtitleSyncBusyState>>>({});
   const bulkMutationLabel = ref<string | null>(null);
   const logs = ref<SseLogEvent[]>([]);
   const preflightConflicts = ref<ConflictComparison[]>([]);
@@ -145,6 +153,23 @@ export const useOrganizerStore = defineStore('organizer', () => {
     )
   );
 
+  const unresolvedSubtitleSyncCount = computed((): number => {
+    const configPrefix = mountPaths.value?.configDir
+      ? formatConfigSubtitlesPrefix(mountPaths.value.configDir)
+      : undefined;
+    let count = 0;
+    for (const item of items.value) {
+      if (!item.include) {
+        continue;
+      }
+      const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles, configPrefix);
+      if (activeSpa && isSubtitleSyncReportBlocking(activeSpa.syncReport)) {
+        count += 1;
+      }
+    }
+    return count;
+  });
+
   const canProcessQueue = computed((): boolean => {
     if (isInitializing.value || isLockedByOther.value || isBusy.value || isVerifierActive.value) {
       return false;
@@ -152,6 +177,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     const included = items.value.filter((item) => item.include);
     return (
       included.length > 0 &&
+      unresolvedSubtitleSyncCount.value === 0 &&
       included.every(
         (item): boolean =>
           Boolean(item.selectedMetadata?.title.trim()) &&
@@ -899,6 +925,151 @@ export const useOrganizerStore = defineStore('organizer', () => {
     return requestJson<EtaSimulationSnapshot>(`/api/eta/simulation${query}`);
   }
 
+  async function runItemSubtitleSyncMutation(
+    itemId: ItemId,
+    endpoint: string,
+    method: 'POST' | 'DELETE',
+    buildBody: () => Record<string, unknown>
+  ): Promise<SubtitleSyncReport | null> {
+    if (subtitleSyncBusyById.value[itemId]) {
+      return null;
+    }
+    subtitleSyncBusyById.value = { ...subtitleSyncBusyById.value, [itemId]: 'queued' };
+    try {
+      return await enqueueMutation(async () => {
+        subtitleSyncBusyById.value = { ...subtitleSyncBusyById.value, [itemId]: 'running' };
+        const res = await requestRevisionMutation<{
+          readonly item: ScannedItem;
+          readonly report?: SubtitleSyncReport | null;
+          readonly state: OrganizerStatePayload;
+        }>(endpoint, () => ({
+          method,
+          body: JSON.stringify({ revision: revision.value, ...buildBody() })
+        }));
+        applyServerState(res.state, { allowRevisionRollback: false });
+        return res.report ?? null;
+      });
+    } finally {
+      const next = { ...subtitleSyncBusyById.value };
+      delete next[itemId];
+      subtitleSyncBusyById.value = next;
+    }
+  }
+
+  function recheckItemSubtitleSync(
+    itemId: ItemId,
+    bypassCache = true
+  ): Promise<SubtitleSyncReport | null> {
+    return runItemSubtitleSyncMutation(
+      itemId,
+      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/recheck`,
+      'POST',
+      () => ({ bypassCache })
+    );
+  }
+
+  function repairItemSubtitleSync(itemId: ItemId): Promise<SubtitleSyncReport | null> {
+    return runItemSubtitleSyncMutation(
+      itemId,
+      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/repair`,
+      'POST',
+      () => ({})
+    );
+  }
+
+  function findBestItemSubtitle(itemId: ItemId): Promise<SubtitleSyncReport | null> {
+    return runItemSubtitleSyncMutation(
+      itemId,
+      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/find-best`,
+      'POST',
+      () => ({})
+    );
+  }
+
+  function setItemSubtitleSyncIgnored(
+    itemId: ItemId,
+    ignored: boolean
+  ): Promise<SubtitleSyncReport | null> {
+    return runItemSubtitleSyncMutation(
+      itemId,
+      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/ignore`,
+      'POST',
+      () => ({ ignored })
+    );
+  }
+
+  async function deleteItemSubtitleShadow(itemId: ItemId): Promise<void> {
+    await runItemSubtitleSyncMutation(
+      itemId,
+      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/subtitle`,
+      'DELETE',
+      () => ({})
+    );
+  }
+
+  async function runBulkSubtitleSyncMutation(
+    itemIds: readonly ItemId[],
+    endpoint: string,
+    labelVerb: string
+  ): Promise<void> {
+    if (itemIds.length === 0) {
+      return;
+    }
+    const queuedMap: Partial<Record<ItemId, SubtitleSyncBusyState>> = {
+      ...subtitleSyncBusyById.value
+    };
+    for (const id of itemIds) {
+      queuedMap[id] = 'queued';
+    }
+    subtitleSyncBusyById.value = queuedMap;
+    try {
+      await enqueueMutation(async () => {
+        const runningMap: Partial<Record<ItemId, SubtitleSyncBusyState>> = {
+          ...subtitleSyncBusyById.value
+        };
+        for (const id of itemIds) {
+          runningMap[id] = 'running';
+        }
+        subtitleSyncBusyById.value = runningMap;
+        bulkMutationLabel.value = `${labelVerb} ${String(itemIds.length)} subtitle(s)...`;
+        try {
+          const res = await requestRevisionMutation<{ readonly state: OrganizerStatePayload }>(
+            endpoint,
+            () => ({
+              method: 'POST',
+              body: JSON.stringify({ revision: revision.value, itemIds })
+            })
+          );
+          applyServerState(res.state, { allowRevisionRollback: false });
+        } finally {
+          bulkMutationLabel.value = null;
+        }
+      });
+    } finally {
+      const next = { ...subtitleSyncBusyById.value };
+      for (const id of itemIds) {
+        delete next[id];
+      }
+      subtitleSyncBusyById.value = next;
+    }
+  }
+
+  function bulkRecheckSubtitleSync(itemIds: readonly ItemId[]): Promise<void> {
+    return runBulkSubtitleSyncMutation(
+      itemIds,
+      '/api/queue/subtitle-sync/bulk-recheck',
+      'Re-checking'
+    );
+  }
+
+  function bulkRepairSubtitleSync(itemIds: readonly ItemId[]): Promise<void> {
+    return runBulkSubtitleSyncMutation(
+      itemIds,
+      '/api/queue/subtitle-sync/bulk-repair',
+      'Repairing'
+    );
+  }
+
   return {
     clientId,
     theme,
@@ -919,6 +1090,8 @@ export const useOrganizerStore = defineStore('organizer', () => {
     appTimeZone,
     subtitleProviders,
     refreshingSubtitleProviders,
+    subtitleSyncBusyById,
+    unresolvedSubtitleSyncCount,
     bulkMutationLabel,
     logs,
     preflightConflicts,
@@ -963,6 +1136,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
     unlock,
     drainJob,
     fetchEtaSimulation,
+    recheckItemSubtitleSync,
+    repairItemSubtitleSync,
+    findBestItemSubtitle,
+    setItemSubtitleSyncIgnored,
+    deleteItemSubtitleShadow,
+    bulkRecheckSubtitleSync,
+    bulkRepairSubtitleSync,
     clearLogs,
     clearError,
     dismissErrorToast,

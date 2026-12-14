@@ -20,11 +20,13 @@ const props = defineProps<{
   readonly picker: SubtitlePickerViewState | null;
   readonly item: ScannedItem | null;
   readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
+  readonly findingBest?: boolean;
 }>();
 
 const emit = defineEmits<{
   close: [];
   download: [item: ScannedItem, candidate: SubtitleCandidate];
+  'find-best': [item: ScannedItem];
 }>();
 
 const filterQuery = ref('');
@@ -177,6 +179,24 @@ watch(
           {{ filteredCandidates.length }} / {{ props.picker.candidates.length }}
         </span>
       </div>
+      <div class="vo-subtitle-picker__find-best-bar">
+        <span class="vo-mono vo-subtitle-picker__find-best-hint">
+          Keyless providers first · max 8 candidates
+        </span>
+        <button
+          id="subtitle-picker-find-best-btn"
+          type="button"
+          class="vo-btn vo-btn--primary"
+          :disabled="Boolean(props.findingBest) || filteredCandidates.length === 0"
+          @click="emit('find-best', props.item)"
+        >
+          {{
+            props.findingBest
+              ? 'Analyzing candidates...'
+              : 'Download and analyze until finding the best subtitle'
+          }}
+        </button>
+      </div>
 
       <div v-if="filteredCandidates.length === 0" class="vo-subtitle-picker__empty vo-mono">
         No Spanish subtitles found.
@@ -233,6 +253,23 @@ watch(
 </template>
 
 <style scoped lang="scss">
+.vo-subtitle-picker__find-best-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--vo-space-2);
+  padding: var(--vo-space-2);
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background-color: color-mix(in oklch, var(--vo-surface-elevated) 60%, transparent);
+}
+
+.vo-subtitle-picker__find-best-hint {
+  color: var(--vo-text-muted);
+  font-size: var(--vo-text-xs);
+}
+
 .vo-subtitle-picker__status {
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);

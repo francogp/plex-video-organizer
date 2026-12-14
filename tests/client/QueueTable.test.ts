@@ -60,7 +60,7 @@ describe('QueueTable', () => {
     });
 
     expect(wrapper.text()).toContain('1917');
-    expect(wrapper.text()).toContain('Resolve Subs');
+    expect(wrapper.text()).toContain('Ambiguous subtitle language');
 
     const select = wrapper.find('select#cat-item-1');
     await select.setValue('animated-movies');
@@ -129,12 +129,10 @@ describe('QueueTable', () => {
     });
 
     expect(wrapper.text()).toContain('+1 new');
-    expect(wrapper.text()).toContain('Add:');
-    expect(wrapper.text()).toContain('spa');
     expect(wrapper.text()).toContain('Keep:');
     expect(wrapper.text()).toContain('eng');
-    expect(wrapper.text()).toContain('Tracks');
-    expect(wrapper.text()).not.toContain('Resolve Subs');
+    expect(wrapper.text()).toContain('Subtitles');
+    expect(wrapper.text()).not.toContain('Ambiguous subtitle language');
   });
 
   it('filters by query/type/library, sorts columns with aria-sort, and formats Buenos Aires time', async () => {
@@ -292,14 +290,24 @@ describe('QueueTable', () => {
     await wrapper.find('select[aria-label="Bulk set audio normalization"]').setValue('peak');
     expect(wrapper.emitted('bulk-audio-normalization')?.[0]).toEqual([['ep-1', 'ep-2'], 'peak']);
 
-    const bulkButtons = wrapper.findAll('.vo-bulk-bar button');
-    await bulkButtons[0]!.trigger('click');
+    const editTracksBtn = wrapper.find('#toolbar-edit-tracks-bulk-btn');
+    await editTracksBtn.trigger('click');
     expect(wrapper.emitted('edit-tracks-bulk')?.[0]?.[0]).toHaveLength(2);
 
-    await bulkButtons[1]!.trigger('click');
+    const recheckBtn = wrapper.find('#toolbar-recheck-sync-bulk-btn');
+    await recheckBtn.trigger('click');
+    expect(wrapper.emitted('bulk-recheck-subtitle-sync')?.[0]?.[0]).toHaveLength(2);
+
+    const repairBtn = wrapper.find('#toolbar-repair-sync-bulk-btn');
+    await repairBtn.trigger('click');
+    expect(wrapper.emitted('bulk-repair-subtitle-sync')?.[0]?.[0]).toHaveLength(2);
+
+    const searchBtn = wrapper.find('#toolbar-search-metadata-bulk-btn');
+    await searchBtn.trigger('click');
     expect(wrapper.emitted('search-metadata-bulk')?.[0]?.[0]).toHaveLength(2);
 
-    await bulkButtons[2]!.trigger('click');
+    const clearBtn = wrapper.find('#toolbar-clear-selection-btn');
+    await clearBtn.trigger('click');
     expect(wrapper.find('.vo-bulk-bar').exists()).toBe(false);
   });
 
@@ -621,19 +629,19 @@ describe('QueueTable', () => {
       props: { items: [noSpaItem], disabled: false }
     });
     expect(noSpaWrapper.text()).toContain('No spa');
-    expect(noSpaWrapper.find('.vo-audio-option--warning').exists()).toBe(true);
+    expect(noSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(true);
 
     const extSpaWrapper = mount(QueueTable, {
       props: { items: [withExternalSpaItem], disabled: false }
     });
     expect(extSpaWrapper.text()).not.toContain('No spa');
-    expect(extSpaWrapper.find('.vo-audio-option--warning').exists()).toBe(false);
+    expect(extSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(false);
 
     const intSpaWrapper = mount(QueueTable, {
       props: { items: [withEmbeddedSpaItem], disabled: false }
     });
     expect(intSpaWrapper.text()).not.toContain('No spa');
-    expect(intSpaWrapper.find('.vo-audio-option--warning').exists()).toBe(false);
+    expect(intSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(false);
   });
 
   it('emits subtitle search, download, close, and preview events declaratively', async () => {
@@ -682,13 +690,24 @@ describe('QueueTable', () => {
       }
     });
 
-    const loadingSubBtn = wrapper.findAll('button').find((b) => b.text().includes('Sub spa'));
-    expect(loadingSubBtn?.attributes('disabled')).toBeDefined();
+    const loadingSubBtn = wrapper
+      .findAll('.vo-subs-actions button')
+      .find((b) => b.text().includes('...'));
+    expect(loadingSubBtn).toBeDefined();
 
-    const testBtn = wrapper.findAll('button').find((b) => b.text().includes('Test'));
-    expect(testBtn).toBeDefined();
-    await testBtn!.trigger('click');
+    const playBtn = wrapper
+      .findAll('.vo-subs-actions button')
+      .find((b) => b.text().includes('Play'));
+    expect(playBtn).toBeDefined();
+    await playBtn!.trigger('click');
     expect(wrapper.emitted('preview-subtitle')?.[0]?.[0]).toEqual(item);
+
+    const checkBtn = wrapper
+      .findAll('.vo-subs-actions button')
+      .find((b) => b.text().includes('Check'));
+    expect(checkBtn).toBeDefined();
+    await checkBtn!.trigger('click');
+    expect(wrapper.emitted('recheck-subtitle-sync')?.[0]?.[0]).toEqual(item);
 
     const closedWrapper = mount(QueueTable, {
       props: {
@@ -697,9 +716,11 @@ describe('QueueTable', () => {
         subtitlePicker: null
       }
     });
-    const subBtn = closedWrapper.findAll('button').find((b) => b.text().includes('Sub spa'));
-    expect(subBtn).toBeDefined();
-    await subBtn!.trigger('click');
+    const findBtn = closedWrapper
+      .findAll('.vo-subs-actions button')
+      .find((b) => b.text().includes('Find'));
+    expect(findBtn).toBeDefined();
+    await findBtn!.trigger('click');
     expect(closedWrapper.emitted('search-subtitles')?.[0]?.[0]).toEqual(item);
   });
 
@@ -768,12 +789,12 @@ describe('QueueTable', () => {
         disabled: false
       }
     });
-    const overview = wrapper.find('.vo-tracks-overview');
-    expect(overview.exists()).toBe(true);
-    expect(overview.text()).toContain('Audio');
-    expect(overview.text()).toContain('1/2 (spa)');
-    expect(overview.text()).toContain('Subs');
-    expect(overview.text()).toContain('1 int · 0 ext');
+    const audioPanel = wrapper.find('.vo-audio-tracks-text');
+    expect(audioPanel.exists()).toBe(true);
+    expect(audioPanel.text()).toContain('1/2 (spa)');
+    const subsCell = wrapper.find('.vo-subs-cell');
+    expect(subsCell.text()).toContain('SUBS');
+    expect(subsCell.text()).toContain('1 int · 0 ext');
   });
 
   it('selects the matching candidate in metadata dropdown even when selectedMetadata is a deserialized clone', () => {
@@ -870,9 +891,11 @@ describe('QueueTable', () => {
       }
     });
 
-    const previewBtn = wrapper.find(`#tracks-sub-preview-${spaAudioNoSubs.id}`);
-    expect(previewBtn.exists()).toBe(true);
-    expect(previewBtn.attributes('aria-label')).toBe('Preview video');
+    const playBtn = wrapper
+      .findAll('.vo-subs-actions button')
+      .find((b) => b.text().includes('Play'));
+    expect(playBtn?.exists()).toBe(true);
+    expect(playBtn?.attributes('disabled')).toBeDefined();
     expect(wrapper.text()).not.toContain('No spa');
   });
 
@@ -978,15 +1001,11 @@ describe('QueueTable', () => {
 
     const rows = wrapper.findAll('tr.vo-queue-row');
     expect(rows[0]?.classes()).toContain('vo-row--has-error');
-    expect(rows[0]?.text()).toContain('Set audio language (und)');
+    expect(rows[0]?.text()).toContain('1 (und)');
     expect(rows[0]?.text()).toContain('Keep: eng, rus (sdh), 48× und');
-    expect(rows[0]?.find('.vo-tracks-val--danger').exists()).toBe(true);
-    expect(rows[0]?.find(`#tracks-inspect-${includedUndItem.id}`).classes()).toContain(
-      'vo-btn--danger'
-    );
+    expect(rows[0]?.find('.vo-btn--danger-text').exists()).toBe(true);
 
     expect(rows[1]?.classes()).not.toContain('vo-row--has-error');
-    expect(rows[1]?.text()).not.toContain('Set audio language (und)');
   });
 
   it('renders dynamic <EXT> → MKV badge for any non-MKV source container and hides it for MKV', () => {
@@ -1009,5 +1028,94 @@ describe('QueueTable', () => {
     expect(rows[2]?.text()).toContain('AVI → MKV');
     expect(rows[3]?.text()).toContain('M2TS → MKV');
     expect(rows[4]?.text()).toContain('WEBM → MKV');
+  });
+
+  it('renders 5-bar compact visualizer in QueueSubtitlesCell for verified and no-ref reports', () => {
+    const syncedItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('synced-bars-1'),
+      externalSubtitles: [
+        {
+          path: '/in/Movie.spa.srt',
+          relativePath: 'Movie.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            referenceSource: 'embedded_text',
+            classification: 'PIECEWISE_SYNC',
+            confidencePercent: 78,
+            offsetSec: 5.78,
+            scaleFactor: 1,
+            maxMidResSec: 0.05,
+            meanCorr: 0.78,
+            firstVoiceRefSec: 7.0,
+            firstVoiceSubSec: 1.2,
+            lastVoiceRefSec: 3000.0,
+            lastVoiceSubSec: 3000.0,
+            windows: [
+              { slot: 'w0_start', srcStartSec: 7, lagSec: 5.78, corr: 0.72 },
+              { slot: 'w1_25', srcStartSec: 750, lagSec: 0.05, corr: 0.91 },
+              { slot: 'w2_50', srcStartSec: 1500, lagSec: 0.02, corr: 0.94 },
+              { slot: 'w3_75', srcStartSec: 2250, lagSec: 0.0, corr: 0.95 },
+              { slot: 'w4_end', srcStartSec: 2950, lagSec: 0.01, corr: 0.89 }
+            ],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-14T00:00:00.000Z'
+          }
+        }
+      ]
+    };
+
+    const noRefItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('noref-bars-1'),
+      externalSubtitles: [
+        {
+          path: '/in/Anime.spa.srt',
+          relativePath: 'Anime.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            referenceSource: 'none',
+            classification: 'LOW_CONFIDENCE',
+            confidencePercent: 0,
+            offsetSec: 0,
+            scaleFactor: 1,
+            maxMidResSec: 0,
+            meanCorr: 0,
+            firstVoiceSubSec: 12.5,
+            windows: [],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-14T00:00:00.000Z'
+          }
+        }
+      ]
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [syncedItem, noRefItem],
+        disabled: false
+      }
+    });
+
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.find('.vo-sync-bars--compact').exists()).toBe(true);
+    expect(rows[0]?.findAll('.vo-sync-bar__fill--warn')).toHaveLength(1);
+    expect(rows[0]?.findAll('.vo-sync-bar__fill--ok')).toHaveLength(4);
+    expect(rows[0]?.text()).toContain('+5.78s');
+    expect(rows[0]?.text()).toContain('Repairable');
+
+    expect(rows[1]?.find('.vo-sync-bars--compact').exists()).toBe(true);
+    expect(rows[1]?.findAll('.vo-sync-bar__fill--none')).toHaveLength(5);
+    expect(rows[1]?.text()).toContain('Unverified');
   });
 });

@@ -27,12 +27,14 @@ import {
   streamSubtitlePreviewVtt,
   streamTranscodedPreview
 } from './services/subtitles/playerPreview.ts';
+import { SubtitleSyncValidationError } from './services/subtitles/subtitleSyncService.ts';
 
 const HTTP_OK = 200;
 const HTTP_ACCEPTED = 202;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_NOT_FOUND = 404;
 const HTTP_CONFLICT = 409;
+const HTTP_UNPROCESSABLE_ENTITY = 422;
 const HTTP_TOO_MANY_REQUESTS = 429;
 const HTTP_INTERNAL_ERROR = 500;
 const HTTP_BAD_GATEWAY = 502;
@@ -172,6 +174,88 @@ async function handleQueueItemRoutes(
         body.revision,
         downloadItemId,
         body.candidate
+      );
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
+    const recheckItemId = matchQueueItemRoute(pathname, '/subtitle-sync/recheck');
+    if (recheckItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{
+        readonly revision: number;
+        readonly bypassCache?: boolean;
+      }>(req);
+      const result = await runner.recheckItemSubtitleSync(
+        clientId,
+        body.revision,
+        recheckItemId,
+        body.bypassCache ?? true
+      );
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
+    const repairItemId = matchQueueItemRoute(pathname, '/subtitle-sync/repair');
+    if (repairItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{ readonly revision: number }>(req);
+      const result = await runner.repairItemSubtitleSync(clientId, body.revision, repairItemId);
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
+    const findBestItemId = matchQueueItemRoute(pathname, '/subtitle-sync/find-best');
+    if (findBestItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{ readonly revision: number }>(req);
+      const result = await runner.findBestItemSubtitle(clientId, body.revision, findBestItemId);
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
+    const ignoreItemId = matchQueueItemRoute(pathname, '/subtitle-sync/ignore');
+    if (ignoreItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{ readonly revision: number; readonly ignored: boolean }>(
+        req
+      );
+      const result = await runner.setItemSubtitleSyncIgnored(
+        clientId,
+        body.revision,
+        ignoreItemId,
+        Boolean(body.ignored)
+      );
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
+    if (pathname === '/api/queue/subtitle-sync/bulk-recheck') {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{
+        readonly revision: number;
+        readonly itemIds: readonly ItemId[];
+      }>(req);
+      const state = await runner.bulkRecheckSubtitleSync(clientId, body.revision, body.itemIds);
+      sendJson(res, HTTP_OK, { state });
+      return true;
+    }
+    if (pathname === '/api/queue/subtitle-sync/bulk-repair') {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{
+        readonly revision: number;
+        readonly itemIds: readonly ItemId[];
+      }>(req);
+      const state = await runner.bulkRepairSubtitleSync(clientId, body.revision, body.itemIds);
+      sendJson(res, HTTP_OK, { state });
+      return true;
+    }
+  }
+
+  if (method === 'DELETE') {
+    const deleteSubItemId = matchQueueItemRoute(pathname, '/subtitle-sync/subtitle');
+    if (deleteSubItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{ readonly revision: number }>(req);
+      const result = await runner.deleteItemSubtitleShadow(
+        clientId,
+        body.revision,
+        deleteSubItemId
       );
       sendJson(res, HTTP_OK, result);
       return true;
@@ -400,10 +484,19 @@ function handleRouteError(
     sendJson(res, HTTP_BAD_REQUEST, { error: err.message });
     return;
   }
+  if (err instanceof SubtitleSyncValidationError) {
+    sendJson(res, HTTP_UNPROCESSABLE_ENTITY, { error: err.message });
+    return;
+  }
   const message = err instanceof Error ? err.message : String(err);
+  if (message.startsWith('Item not found:') && pathname.includes('/subtitle-sync/')) {
+    sendJson(res, HTTP_NOT_FOUND, { error: message });
+    return;
+  }
   const status =
     message.includes('X-Client-Id') ||
     message.includes('Unresolved conflict') ||
+    message.includes('Unresolved subtitle sync issue') ||
     message.includes('Unresolved undetermined (und) audio language')
       ? HTTP_BAD_REQUEST
       : HTTP_INTERNAL_ERROR;

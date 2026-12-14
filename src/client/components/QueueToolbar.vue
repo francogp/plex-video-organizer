@@ -3,9 +3,15 @@ import {
   AUDIO_NORMALIZATION_MODES,
   MEDIA_KINDS,
   OUTPUT_CATEGORIES,
+  SUBTITLE_SYNC_FACET_VALUES,
   type AudioNormalizationMode
 } from '../../domain/constants.ts';
-import type { ConflictDecision, MediaKind, OutputCategory } from '../../domain/types.ts';
+import type {
+  ConflictDecision,
+  MediaKind,
+  OutputCategory,
+  SubtitleSyncFacetValue
+} from '../../domain/types.ts';
 import { animatePanelEnter, animatePanelLeave } from '../composables/useGsapMotion.ts';
 import TableResetCount from './table/TableResetCount.vue';
 import UiIcon from './UiIcon.vue';
@@ -28,10 +34,18 @@ const AUDIO_MODE_LABELS: Readonly<Record<AudioNormalizationMode, string>> = {
   loudnorm: 'Loudnorm (2-pass)'
 };
 
+const SYNC_STATUS_LABELS: Readonly<Record<SubtitleSyncFacetValue, string>> = {
+  all: 'All sync states',
+  blocked: 'Blocked',
+  desync: 'Desync',
+  ok: 'OK'
+};
+
 const props = defineProps<{
   searchQuery: string;
   kindFilter: MediaKind | 'all';
   categoryFilter: OutputCategory | 'all';
+  syncStatusFilter?: SubtitleSyncFacetValue;
   availableFolders: readonly FolderOption[];
   shownCount: number;
   totalCount: number;
@@ -44,6 +58,7 @@ const emit = defineEmits<{
   'update:searchQuery': [value: string];
   'update:kindFilter': [value: MediaKind | 'all'];
   'update:categoryFilter': [value: OutputCategory | 'all'];
+  'update:syncStatusFilter': [value: SubtitleSyncFacetValue];
   'select-folder': [prefix: string];
   'reset-columns': [];
   'bulk-media-kind': [kind: MediaKind];
@@ -51,6 +66,8 @@ const emit = defineEmits<{
   'bulk-audio-normalization': [mode: AudioNormalizationMode];
   'search-metadata-bulk': [];
   'edit-tracks-bulk': [];
+  'bulk-recheck-subtitle-sync': [];
+  'bulk-repair-subtitle-sync': [];
   'clear-selection': [];
   'resolve-all-conflicts': [decision: ConflictDecision];
 }>();
@@ -134,6 +151,22 @@ function onBulkAudioChange(event: Event): void {
         {{ CATEGORY_LABELS[cat] }}
       </option>
     </select>
+    <select
+      id="toolbar-sync-filter"
+      :value="props.syncStatusFilter ?? 'all'"
+      class="vo-select"
+      aria-label="Filter by subtitle sync status"
+      @change="
+        emit(
+          'update:syncStatusFilter',
+          ($event.target as HTMLSelectElement).value as SubtitleSyncFacetValue
+        )
+      "
+    >
+      <option v-for="status in SUBTITLE_SYNC_FACET_VALUES" :key="status" :value="status">
+        {{ SYNC_STATUS_LABELS[status] }}
+      </option>
+    </select>
     <template v-if="props.availableFolders.length > 0">
       <label for="vo-select-folder" class="vo-sr-only">Select folder</label>
       <select
@@ -203,6 +236,24 @@ function onBulkAudioChange(event: Event): void {
         @click="emit('edit-tracks-bulk')"
       >
         <span aria-hidden="true">🎛️</span> Edit Tracks
+      </button>
+      <button
+        id="toolbar-recheck-sync-bulk-btn"
+        type="button"
+        class="vo-btn"
+        :disabled="props.disabled"
+        @click="emit('bulk-recheck-subtitle-sync')"
+      >
+        <span aria-hidden="true">↻</span> Re-check Sub Sync
+      </button>
+      <button
+        id="toolbar-repair-sync-bulk-btn"
+        type="button"
+        class="vo-btn"
+        :disabled="props.disabled"
+        @click="emit('bulk-repair-subtitle-sync')"
+      >
+        <span aria-hidden="true">⚒</span> Repair Repairable
       </button>
       <button
         id="toolbar-search-metadata-bulk-btn"

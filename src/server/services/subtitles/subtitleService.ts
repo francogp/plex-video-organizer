@@ -54,6 +54,7 @@ export interface SubtitleServiceDeps {
   readonly providerRegistry?: SubtitleProviderRegistry;
   readonly includeExhaustedProviders?: boolean;
   readonly onProviderSummaries?: (summaries: readonly SubtitleProviderSearchSummary[]) => void;
+  readonly targetDir?: string;
 }
 
 function buildSearchQuery(
@@ -87,8 +88,17 @@ function isZipBuffer(buf: Buffer): boolean {
 async function resolveSubtitleTargetPath(
   item: ScannedItem,
   config: AppConfig,
-  extension: string
+  extension: string,
+  targetDir?: string
 ): Promise<{ readonly absolutePath: string; readonly relativePath: string }> {
+  if (targetDir) {
+    await fs.mkdir(targetDir, { recursive: true });
+    const tempName = `${item.id}.${String(Temporal.Now.instant().epochMilliseconds)}.spa${extension}`;
+    return {
+      absolutePath: path.join(targetDir, tempName),
+      relativePath: tempName
+    };
+  }
   const videoDir = path.dirname(item.sourcePath);
   const videoStem = path.basename(item.fileName, path.extname(item.fileName));
   const preferredFileName = `${videoStem}.spa${extension}`;
@@ -369,7 +379,7 @@ export async function downloadSubtitleCandidateForItem(
     throw new Error(`Downloaded subtitle from ${candidate.provider} is empty.`);
   }
 
-  const target = await resolveSubtitleTargetPath(item, config, extension);
+  const target = await resolveSubtitleTargetPath(item, config, extension, deps.targetDir);
   await fs.writeFile(target.absolutePath, subtitleBuffer);
   registry?.recordDownloadSuccess(candidate.provider, {
     remainingDownloads,

@@ -194,6 +194,7 @@ const activeJobSummaryText = computed<string>(() => {
     :is-busy="store.isBusy"
     :can-process-queue="store.canProcessQueue"
     :has-unresolved-conflicts="store.hasUnresolvedConflicts"
+    :unresolved-subtitle-sync-count="store.unresolvedSubtitleSyncCount"
     :included-queue-count="wf.includedQueueCount.value"
     :verifier-scanning="store.verifierState.scanning"
     :verifier-fixing="store.verifierState.fixing"
@@ -307,6 +308,16 @@ const activeJobSummaryText = computed<string>(() => {
             :conflict-resolutions="store.savedConflictResolutions"
             :job-errors="store.lastJobErrors"
             :subtitle-picker="wf.subtitlePicker.value"
+            :subtitle-sync-busy-by-id="store.subtitleSyncBusyById"
+            @recheck-subtitle-sync="
+              (item) => void store.recheckItemSubtitleSync(item.id).catch(() => undefined)
+            "
+            @bulk-recheck-subtitle-sync="
+              (ids) => void store.bulkRecheckSubtitleSync(ids).catch(() => undefined)
+            "
+            @bulk-repair-subtitle-sync="
+              (ids) => void store.bulkRepairSubtitleSync(ids).catch(() => undefined)
+            "
             @search-subtitles="wf.handleSearchSubtitles"
             @preview-subtitle="wf.handleTestSubtitleInPlayer"
             @toggle-include="(item, inc) => wf.patchItemAndRefresh(item.id, { include: inc })"
@@ -333,7 +344,7 @@ const activeJobSummaryText = computed<string>(() => {
                 store.patchItem(item.id, { audioNormalization })
             "
             @bulk-audio-normalization="wf.handleBulkAudioNormalization"
-            @inspect-tracks="wf.openSingleTrackInspector"
+            @inspect-tracks="(item, mode) => wf.openSingleTrackInspector(item, mode)"
             @open-conflict-modal="wf.handleOpenOrganizerConflictModal"
             @resolve-all-conflicts="wf.handleResolveAllConflicts"
           />

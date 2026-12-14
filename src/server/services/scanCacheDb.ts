@@ -17,6 +17,7 @@ import {
   EtaChannelProfileSchema,
   EtaWorkTypeSchema,
   SubtitleProviderIdSchema,
+  SubtitleSyncReportSchema,
   asItemId,
   asJobId,
   sanitizeConflictResolutions,
@@ -33,6 +34,7 @@ import {
   type ScannedItem,
   type SseLogEvent,
   type SubtitleProviderId,
+  type SubtitleSyncReport,
   type TrackSelection
 } from '../../domain/types.ts';
 import { isDirUnwritable } from './fileMover.ts';
@@ -124,6 +126,17 @@ export interface ItemTrackOverride {
 
 export type AutoDownloadedSubtitleScope = 'input' | 'config';
 
+/** Cache lookup/persistence key for `subtitle_sync_cache`. */
+export interface SubtitleSyncCacheKey {
+  readonly subStorageScope: AutoDownloadedSubtitleScope;
+  readonly subRelativePath: string;
+  readonly subSizeBytes: number;
+  readonly subMtimeMs: number;
+  readonly videoSizeBytes: number;
+  readonly videoMtimeMs: number;
+  readonly algoVersion: number;
+}
+
 export interface AutoDownloadedSubtitleKey {
   readonly storageScope: AutoDownloadedSubtitleScope;
   readonly relativePath: string;
@@ -160,6 +173,7 @@ const MIGRATION_AUTO_DOWNLOADED_SUBTITLES = '20261210230000_add_auto_downloaded_
 const MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH =
   '20261212160000_refresh_probe_cache_for_pix_fmt_bit_depth';
 const MIGRATION_SUBTITLE_PROVIDER_STATE = '20261213010000_add_subtitle_provider_state_table';
+const MIGRATION_SUBTITLE_SYNC_CACHE = '20261213230000_add_subtitle_sync_cache_table';
 
 interface MigrationSpec {
   readonly id: string;
@@ -295,6 +309,33 @@ const MIGRATIONS: readonly MigrationSpec[] = [
         updated_at INTEGER NOT NULL
       ) STRICT;
     `
+  },
+  {
+    id: MIGRATION_SUBTITLE_SYNC_CACHE,
+    upSql: `
+      CREATE TABLE IF NOT EXISTS subtitle_sync_cache (
+        sub_storage_scope TEXT NOT NULL CHECK (sub_storage_scope IN ('input','config')),
+        sub_relative_path TEXT NOT NULL,
+        sub_size_bytes INTEGER NOT NULL,
+        sub_mtime_ms INTEGER NOT NULL,
+        video_size_bytes INTEGER NOT NULL,
+        video_mtime_ms INTEGER NOT NULL,
+        algo_version INTEGER NOT NULL,
+        report_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (
+          sub_storage_scope,
+          sub_relative_path,
+          sub_size_bytes,
+          sub_mtime_ms,
+          video_size_bytes,
+          video_mtime_ms,
+          algo_version
+        )
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_subtitle_sync_cache_updated_at
+        ON subtitle_sync_cache(updated_at);
+    `
   }
 ];
 
@@ -368,6 +409,12 @@ export class ScanCacheDb {
   readonly #touchTrackOverrideStmt: Statement;
   readonly #deleteTrackOverrideStmt: Statement;
   readonly #pruneTrackOverridesStmt: Statement;
+  readonly #getSubtitleSyncCacheStmt: Statement;
+  readonly #upsertSubtitleSyncCacheStmt: Statement;
+  readonly #deleteSubtitleSyncCacheStmt: Statement;
+  readonly #pruneSubtitleSyncCacheStmt: Statement;
+  readonly #getSubtitleSyncOverridesStmt: Statement;
+  readonly #upsertSubtitleSyncOverridesStmt: Statement;
   readonly #getAllAutoSubtitlesStmt: Statement;
   readonly #upsertAutoSubtitleStmt: Statement;
   readonly #deleteAutoSubtitleByKeyStmt: Statement;
@@ -484,6 +531,41 @@ export class ScanCacheDb {
     this.#pruneTrackOverridesStmt = this.#db.prepare(
       'DELETE FROM item_track_overrides WHERE updated_at < ?'
     );
+    this.#getSubtitleSyncCacheStmt = this.#db.prepare(`
+      SELECT report_json FROM subtitle_sync_cache
+      WHERE sub_storage_scope = ?
+        AND sub_relative_path = ?
+        AND sub_size_bytes = ?
+        AND sub_mtime_ms = ?
+        AND video_size_bytes = ?
+        AND video_mtime_ms = ?
+        AND algo_version = ?
+    `);
+    this.#upsertSubtitleSyncCacheStmt = this.#db.prepare(`
+      INSERT INTO subtitle_sync_cache (
+        sub_storage_scope, sub_relative_path, sub_size_bytes, sub_mtime_ms,
+        video_size_bytes, video_mtime_ms, algo_version, report_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(
+        sub_storage_scope, sub_relative_path, sub_size_bytes, sub_mtime_ms,
+        video_size_bytes, video_mtime_ms, algo_version
+      ) DO UPDATE SET
+        report_json = excluded.report_json,
+        updated_at = excluded.updated_at
+    `);
+    this.#deleteSubtitleSyncCacheStmt = this.#db.prepare(
+      'DELETE FROM subtitle_sync_cache WHERE sub_storage_scope = ? AND sub_relative_path = ?'
+    );
+    this.#pruneSubtitleSyncCacheStmt = this.#db.prepare(
+      'DELETE FROM subtitle_sync_cache WHERE updated_at < ?'
+    );
+    this.#getSubtitleSyncOverridesStmt = this.#db.prepare(
+      "SELECT value FROM system_config WHERE key = 'subtitle_sync_overrides'"
+    );
+    this.#upsertSubtitleSyncOverridesStmt = this.#db.prepare(`
+      INSERT INTO system_config (key, value) VALUES ('subtitle_sync_overrides', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `);
     this.#getAllAutoSubtitlesStmt = this.#db.prepare(
       'SELECT storage_scope, relative_path, item_relative_path, provider, created_at FROM auto_downloaded_subtitles'
     );
@@ -656,6 +738,7 @@ export class ScanCacheDb {
       const audioRes = this.#pruneAudioStmt.run(cutoff);
       this.#pruneMetadataStmt.run(nowMs);
       this.#pruneTrackOverridesStmt.run(cutoff);
+      this.#pruneSubtitleSyncCacheStmt.run(cutoff);
       this.#db.exec('COMMIT');
       return {
         probeDeleted: Number(probeRes.changes),
@@ -1308,6 +1391,141 @@ export class ScanCacheDb {
     this.#runWriteBatch(relativePaths, (relPath) => {
       this.#deleteTrackOverrideStmt.run(relPath);
     });
+  }
+
+  /** Reads a cached `SubtitleSyncReport` matching subtitle + video stats and algorithm version. */
+  public getSubtitleSyncCache(params: SubtitleSyncCacheKey): SubtitleSyncReport | null {
+    if (this.#closed) {
+      return null;
+    }
+    const row = this.#getSubtitleSyncCacheStmt.get(
+      params.subStorageScope,
+      params.subRelativePath,
+      Math.trunc(params.subSizeBytes),
+      Math.round(params.subMtimeMs),
+      Math.trunc(params.videoSizeBytes),
+      Math.round(params.videoMtimeMs),
+      Math.trunc(params.algoVersion)
+    );
+    if (!row || typeof row.report_json !== 'string') {
+      return null;
+    }
+    try {
+      const parsed = v.safeParse(SubtitleSyncReportSchema, JSON.parse(row.report_json));
+      return parsed.success ? parsed.output : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Persists a `SubtitleSyncReport` in `subtitle_sync_cache`. */
+  public setSubtitleSyncCache(
+    params: SubtitleSyncCacheKey,
+    report: SubtitleSyncReport,
+    nowMs: number = nowEpochMs()
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#upsertSubtitleSyncCacheStmt.run(
+      params.subStorageScope,
+      params.subRelativePath,
+      Math.trunc(params.subSizeBytes),
+      Math.round(params.subMtimeMs),
+      Math.trunc(params.videoSizeBytes),
+      Math.round(params.videoMtimeMs),
+      Math.trunc(params.algoVersion),
+      JSON.stringify(report),
+      nowMs
+    );
+  }
+
+  /** Removes cached sync reports for a subtitle path. */
+  public deleteSubtitleSyncCache(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#deleteSubtitleSyncCacheStmt.run(subStorageScope, subRelativePath);
+  }
+
+  #readSubtitleSyncOverridesMap(): Map<string, boolean> {
+    const out = new Map<string, boolean>();
+    if (this.#closed) {
+      return out;
+    }
+    const row = this.#getSubtitleSyncOverridesStmt.get();
+    if (!row || typeof row.value !== 'string') {
+      return out;
+    }
+    try {
+      const parsed: unknown = JSON.parse(row.value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return out;
+      }
+      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof val === 'boolean') {
+          out.set(key, val);
+        }
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+
+  /** Reads whether user explicitly ignored sync warnings for a subtitle file across algo upgrades. */
+  public getSubtitleSyncOverride(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number
+  ): boolean {
+    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
+    return Boolean(this.#readSubtitleSyncOverridesMap().get(key));
+  }
+
+  /** Persists or clears user ignore override in `system_config` outside `algo_version`. */
+  public setSubtitleSyncOverride(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number,
+    ignored: boolean
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
+    const map = this.#readSubtitleSyncOverridesMap();
+    if (ignored) {
+      map.set(key, true);
+    } else {
+      map.delete(key);
+    }
+    this.#upsertSubtitleSyncOverridesStmt.run(JSON.stringify(Object.fromEntries(map)));
+  }
+
+  /** Deletes any persisted ignore override matching `(subStorageScope, subRelativePath)`. */
+  public deleteSubtitleSyncOverride(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    const prefix = `${subStorageScope}:${subRelativePath}:`;
+    const map = this.#readSubtitleSyncOverridesMap();
+    let changed = false;
+    for (const k of map.keys()) {
+      if (k.startsWith(prefix)) {
+        map.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.#upsertSubtitleSyncOverridesStmt.run(JSON.stringify(Object.fromEntries(map)));
+    }
   }
 
   /** Loads all tracked auto-downloaded subtitles keyed by `storageScope:relativePath`. */

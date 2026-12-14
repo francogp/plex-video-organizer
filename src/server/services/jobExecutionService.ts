@@ -16,6 +16,11 @@ import {
   resolveChannelProfile
 } from '../../domain/eta.ts';
 import {
+  deduplicateShadowSpanishSubtitles,
+  isSubtitleSyncReportBlocking,
+  selectActiveSpanishSubtitle
+} from '../../domain/subtitleSync.ts';
+import {
   type ActiveParallelTask,
   type ConflictDecision,
   type EtaChannelProfile,
@@ -167,12 +172,22 @@ function resolveRemuxSpec(item: ScannedItem): {
   return { workType: 'remux_copy', profile: 'default', totalUnits: sizeBytes, trackCount };
 }
 
-/** Filters queue items eligible for processing, excluding ignored conflicts. */
+/** Filters queue items eligible for processing, excluding ignored conflicts and blocking subtitle-sync issues. */
 export function selectProcessableQueueItems(
   items: readonly ScannedItem[],
-  conflictResolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>>
+  conflictResolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>>,
+  configSubsDirPrefix?: string
 ): readonly ScannedItem[] {
-  return items.filter((item) => item.include && conflictResolutions[item.id] !== 'ignore');
+  return items.filter((item) => {
+    if (!item.include || conflictResolutions[item.id] === 'ignore') {
+      return false;
+    }
+    const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles, configSubsDirPrefix);
+    if (activeSpa && isSubtitleSyncReportBlocking(activeSpa.syncReport)) {
+      return false;
+    }
+    return true;
+  });
 }
 
 /** Builds ordered step-by-step ETA plans for every item scheduled for processing. */
@@ -372,9 +387,14 @@ async function resolveJobItemInputs(options: {
     item.sourcePath,
     item.relativePath
   );
+  const dedupedExternalSubs = deduplicateShadowSpanishSubtitles(
+    item.externalSubtitles,
+    config.configDir
+  );
+
   const resolvedSubByStoredPath = new Map<string, (typeof item.externalSubtitles)[number]>();
   const resolvedExternalSubtitles = await Promise.all(
-    item.externalSubtitles.map(async (sub) => {
+    dedupedExternalSubs.map(async (sub) => {
       const resolvedSubPath = await resolvePortableInputPath(config, sub.path, sub.relativePath);
       const resolvedSub = resolvedSubPath === sub.path ? sub : { ...sub, path: resolvedSubPath };
       resolvedSubByStoredPath.set(sub.path, resolvedSub);
