@@ -49,9 +49,13 @@ import {
 } from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
 import {
+  MOUNT_TIER_NONE,
   buildAllMountLibraryLookup,
-  findCandidateInMounts,
+  findCandidateMountMatch,
+  findLibraryEntriesByCandidateId,
+  isCategoryCompatibleWithMediaKind,
   normalizeTitleForCollision,
+  yearsAreCompatible,
   type MountLibraryLookup
 } from './libraryCollision.ts';
 import { analyzeAudioVolume, probeMedia } from './media/ffmpegRunner.ts';
@@ -83,6 +87,26 @@ const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
 const SUBTITLE_SYNC_CONCURRENCY = 2;
 const PROGRESS_COALESCE_MS = 75;
+
+const PROVIDER_PRIORITY_TV: Readonly<Record<MetadataCandidate['source'], number>> = {
+  tvdb: 0,
+  tvmaze: 1,
+  imdb: 2,
+  omdb: 3,
+  plexmatch: 4,
+  filename: 4,
+  manual: 5
+};
+
+const PROVIDER_PRIORITY_MOVIE: Readonly<Record<MetadataCandidate['source'], number>> = {
+  imdb: 0,
+  omdb: 1,
+  tvdb: 2,
+  tvmaze: 3,
+  plexmatch: 4,
+  filename: 4,
+  manual: 5
+};
 
 function computeYearTier(candidateYear: number | undefined, parsedYear?: number): number {
   if (parsedYear === undefined) {
@@ -120,58 +144,179 @@ function computeTitleTier(candidateTitle: string, normalizedParsedTitle: string)
   return 2;
 }
 
-function compareCandidates(
-  a: MetadataCandidate,
-  b: MetadataCandidate,
-  normalizedParsedTitle: string,
-  parsedYear?: number
-): number {
-  const yearA = computeYearTier(a.year, parsedYear);
-  const yearB = computeYearTier(b.year, parsedYear);
-  const titleA = computeTitleTier(a.title, normalizedParsedTitle);
-  const titleB = computeTitleTier(b.title, normalizedParsedTitle);
-  const mountTierA = a.presentInLibrary ? 0 : 1;
-  const mountTierB = b.presentInLibrary ? 0 : 1;
+const YEAR_TIER_FALLBACK_RANK_BASE = 6;
+const YEAR_TITLE_SUBTIER_STRIDE = 3;
 
-  if (yearA <= 1 && yearB <= 1 && titleA !== titleB && (titleA === 0 || titleB === 0)) {
-    return titleA - titleB;
+function computeYearTitleRank(yearTier: number, titleTier: number): number {
+  if (yearTier === 0 && titleTier === 0) {
+    return 0;
   }
-  if (yearA !== yearB) {
-    return yearA - yearB;
+  if (yearTier === 1 && titleTier === 0) {
+    return 1;
   }
-  if (titleA !== titleB) {
-    return titleA - titleB;
+  if (yearTier === 0) {
+    return 1 + titleTier;
   }
-  return mountTierA - mountTierB;
+  if (yearTier === 1) {
+    return YEAR_TITLE_SUBTIER_STRIDE + titleTier;
+  }
+  return YEAR_TIER_FALLBACK_RANK_BASE + (yearTier - 2) * YEAR_TITLE_SUBTIER_STRIDE + titleTier;
+}
+
+function collectCandidateIdKeys(cand: MetadataCandidate): readonly string[] {
+  const keys: string[] = [];
+  if (cand.tvdbId) {
+    keys.push(`tvdb:${cand.tvdbId}`);
+  }
+  if (cand.imdbId) {
+    keys.push(`imdb:${cand.imdbId.toLowerCase()}`);
+  }
+  if (cand.tmdbId) {
+    keys.push(`tmdb:${cand.tmdbId}`);
+  }
+  return keys;
+}
+
+function computeEntityMatchRanks(
+  candidates: readonly MetadataCandidate[],
+  candidateRanks: readonly number[]
+): readonly number[] {
+  const candidateCount = candidates.length;
+  const parent = Array.from({ length: candidateCount }, (_, idx) => idx);
+  const find = (index: number): number => {
+    let curr = index;
+    while (parent[curr] !== curr) {
+      parent[curr] = parent[parent[curr]!]!;
+      curr = parent[curr]!;
+    }
+    return curr;
+  };
+  const unite = (a: number, b: number): void => {
+    const rootA = find(a);
+    const rootB = find(b);
+    if (rootA !== rootB) {
+      parent[rootB] = rootA;
+    }
+  };
+
+  const indicesByIdKey = new Map<string, number[]>();
+  const linkCandidateByKey = (idx: number, idKey: string): void => {
+    const existing = indicesByIdKey.get(idKey);
+    if (!existing) {
+      indicesByIdKey.set(idKey, [idx]);
+      return;
+    }
+    const candYear = candidates[idx]?.year;
+    for (const prevIdx of existing) {
+      if (yearsAreCompatible(candidates[prevIdx]?.year, candYear)) {
+        unite(prevIdx, idx);
+      }
+    }
+    existing.push(idx);
+  };
+
+  for (let i = 0; i < candidateCount; i++) {
+    for (const idKey of collectCandidateIdKeys(candidates[i]!)) {
+      linkCandidateByKey(i, idKey);
+    }
+  }
+
+  const minRankByRoot = new Map<number, number>();
+  for (let i = 0; i < candidateCount; i++) {
+    const root = find(i);
+    const rank = candidateRanks[i]!;
+    const prevMin = minRankByRoot.get(root);
+    if (prevMin === undefined || rank < prevMin) {
+      minRankByRoot.set(root, rank);
+    }
+  }
+
+  return Array.from({ length: candidateCount }, (_, i) => minRankByRoot.get(find(i))!);
 }
 
 function annotateCandidateWithMount(
   cand: MetadataCandidate,
-  mountLookup: MountLibraryLookup
-): MetadataCandidate {
-  const presentInLibrary = cand.presentInLibrary ?? findCandidateInMounts(cand, mountLookup);
-  return presentInLibrary ? { ...cand, presentInLibrary } : cand;
+  mountLookup: MountLibraryLookup,
+  mediaKind: MediaKind
+): { readonly candidate: MetadataCandidate; readonly mountMatchTier: number } {
+  const match = findCandidateMountMatch(cand, mountLookup, mediaKind);
+  const mountMatchTier = match?.tier ?? MOUNT_TIER_NONE;
+  if (match) {
+    const candidate =
+      cand.presentInLibrary === match.category
+        ? cand
+        : { ...cand, presentInLibrary: match.category };
+    return { candidate, mountMatchTier };
+  }
+  if (cand.presentInLibrary === undefined) {
+    return { candidate: cand, mountMatchTier };
+  }
+  const { presentInLibrary: _stale, ...rest } = cand;
+  return { candidate: rest, mountMatchTier };
+}
+
+interface PrioritizeCandidatesOptions {
+  readonly mountLookup: MountLibraryLookup;
+  readonly mediaKind: MediaKind;
+  readonly parsedTitle?: string;
+  readonly parsedYear?: number;
 }
 
 function annotateAndPrioritizeCandidates(
   candidates: readonly MetadataCandidate[],
-  mountLookup: MountLibraryLookup,
-  parsedTitle?: string,
-  parsedYear?: number
+  options: PrioritizeCandidatesOptions
 ): MetadataCandidate[] {
-  const annotated = candidates.map((cand) => annotateCandidateWithMount(cand, mountLookup));
-  if (annotated.length <= 1) {
-    return annotated;
+  if (candidates.length === 0) {
+    return [];
   }
+  const { mountLookup, mediaKind, parsedTitle, parsedYear } = options;
+  const annotated = candidates.map((cand) =>
+    annotateCandidateWithMount(cand, mountLookup, mediaKind)
+  );
+  if (annotated.length === 1) {
+    return [annotated[0]!.candidate];
+  }
+
   const normalizedParsedTitle = parsedTitle ? normalizeTitleForCollision(parsedTitle) : '';
-  return annotated.toSorted((a, b) => compareCandidates(a, b, normalizedParsedTitle, parsedYear));
+  const priorityMap = mediaKind === 'tv' ? PROVIDER_PRIORITY_TV : PROVIDER_PRIORITY_MOVIE;
+  const candidateRanks = annotated.map(({ candidate }) =>
+    computeYearTitleRank(
+      computeYearTier(candidate.year, parsedYear),
+      computeTitleTier(candidate.title, normalizedParsedTitle)
+    )
+  );
+  const entityRanks = computeEntityMatchRanks(
+    annotated.map(({ candidate }) => candidate),
+    candidateRanks
+  );
+
+  const ranked = annotated.map(({ candidate, mountMatchTier }, idx) => ({
+    candidate,
+    entityMatchRank: entityRanks[idx]!,
+    mountMatchTier,
+    candidateMatchRank: candidateRanks[idx]!,
+    providerPriority: priorityMap[candidate.source]
+  }));
+
+  return ranked
+    .toSorted(
+      (a, b) =>
+        a.entityMatchRank - b.entityMatchRank ||
+        a.mountMatchTier - b.mountMatchTier ||
+        a.candidateMatchRank - b.candidateMatchRank ||
+        a.providerPriority - b.providerPriority
+    )
+    .map((entry) => entry.candidate);
 }
 
 function annotateSelectedMetadata(
   selected: MetadataCandidate | undefined,
-  mountLookup: MountLibraryLookup
+  mountLookup: MountLibraryLookup,
+  mediaKind: MediaKind
 ): MetadataCandidate | undefined {
-  return selected ? annotateCandidateWithMount(selected, mountLookup) : undefined;
+  return selected
+    ? annotateCandidateWithMount(selected, mountLookup, mediaKind).candidate
+    : undefined;
 }
 
 /** Annotates persisted queue items' candidates and selectedMetadata with live mount presence. */
@@ -184,13 +329,17 @@ export async function annotateQueueItemsWithMounts(
   }
   const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(config));
   return items.map((item): ScannedItem => {
-    const candidates = annotateAndPrioritizeCandidates(
-      item.candidates,
+    const candidates = annotateAndPrioritizeCandidates(item.candidates, {
       mountLookup,
-      item.parsedTitle,
-      item.parsedYear
+      mediaKind: item.mediaKind,
+      parsedTitle: item.parsedTitle,
+      parsedYear: item.parsedYear
+    });
+    const selectedMetadata = annotateSelectedMetadata(
+      item.selectedMetadata,
+      mountLookup,
+      item.mediaKind
     );
-    const selectedMetadata = annotateSelectedMetadata(item.selectedMetadata, mountLookup);
     return { ...item, candidates, selectedMetadata };
   });
 }
@@ -230,6 +379,10 @@ function resolveCategoryFromMetadata(
   selectedMetadata: MetadataCandidate | undefined,
   currentCategory: OutputCategory
 ): OutputCategory {
+  const libraryCategory = selectedMetadata?.presentInLibrary;
+  if (libraryCategory && isCategoryCompatibleWithMediaKind(libraryCategory, mediaKind)) {
+    return libraryCategory;
+  }
   if (selectedMetadata?.isAnimated) {
     return mediaKind === 'tv' ? 'animated-series' : 'animated-movies';
   }
@@ -443,35 +596,10 @@ export async function applyBulkPatchToItems(
   return { nextItems, updatedCount };
 }
 
-const PROVIDER_PRIORITY_TV: Readonly<Record<MetadataCandidate['source'], number>> = {
-  tvdb: 0,
-  tvmaze: 1,
-  imdb: 2,
-  omdb: 3,
-  plexmatch: 4,
-  filename: 4,
-  manual: 5
-};
-
-const PROVIDER_PRIORITY_MOVIE: Readonly<Record<MetadataCandidate['source'], number>> = {
-  imdb: 0,
-  omdb: 1,
-  tvdb: 2,
-  tvmaze: 3,
-  plexmatch: 4,
-  filename: 4,
-  manual: 5
-};
-
-function sortCandidatesByMediaKind(
-  candidates: readonly MetadataCandidate[],
-  kind: MediaKind
-): MetadataCandidate[] {
-  const priorityMap = kind === 'tv' ? PROVIDER_PRIORITY_TV : PROVIDER_PRIORITY_MOVIE;
-  return candidates.toSorted((a, b) => priorityMap[a.source] - priorityMap[b.source]);
-}
-
-function unifyTvSeriesMetadataByTvdbId(items: readonly ScannedItem[]): readonly ScannedItem[] {
+function unifyTvSeriesMetadataByTvdbId(
+  items: readonly ScannedItem[],
+  mountLookup: MountLibraryLookup
+): readonly ScannedItem[] {
   const byTvdbId = new Map<TvdbId, ScannedItem[]>();
   for (const item of items) {
     const tvdbId = item.mediaKind === 'tv' ? item.selectedMetadata?.tvdbId : undefined;
@@ -494,20 +622,34 @@ function unifyTvSeriesMetadataByTvdbId(items: readonly ScannedItem[]): readonly 
     if (group.length < 2) {
       continue;
     }
-    const allCandidates = mergeDeduplicatedCandidates(
-      ...group.map((g) => g.candidates),
-      group.map((g) => g.selectedMetadata).filter((c): c is MetadataCandidate => c !== undefined)
-    );
-    const preferred =
-      group.find((g) => g.selectedMetadata?.source === 'tvdb')?.selectedMetadata ??
-      allCandidates.find((c) => c.source === 'tvdb') ??
-      group[0]?.selectedMetadata;
+    const rawPool = [
+      ...group.flatMap((g) => g.candidates),
+      ...group.map((g) => g.selectedMetadata).filter((c): c is MetadataCandidate => c !== undefined)
+    ].toSorted((a, b) => {
+      const tierDiff =
+        (findCandidateMountMatch(a, mountLookup, 'tv')?.tier ?? MOUNT_TIER_NONE) -
+        (findCandidateMountMatch(b, mountLookup, 'tv')?.tier ?? MOUNT_TIER_NONE);
+      return tierDiff !== 0
+        ? tierDiff
+        : PROVIDER_PRIORITY_TV[a.source] - PROVIDER_PRIORITY_TV[b.source];
+    });
+    const allCandidates = mergeDeduplicatedCandidates(rawPool);
+    const sameSeriesCandidates = allCandidates.filter((c) => c.tvdbId === tvdbId);
+    const rankedSameSeries = annotateAndPrioritizeCandidates(sameSeriesCandidates, {
+      mountLookup,
+      mediaKind: 'tv'
+    });
+    const preferred = rankedSameSeries[0] ?? group[0]?.selectedMetadata;
     if (!preferred) {
       continue;
     }
+    const prioritizedAll = annotateAndPrioritizeCandidates(
+      mergeDeduplicatedCandidates([preferred], allCandidates),
+      { mountLookup, mediaKind: 'tv' }
+    );
     canonicalByTvdbId.set(tvdbId, {
       selected: preferred,
-      candidates: allCandidates
+      candidates: prioritizedAll
     });
   }
 
@@ -543,11 +685,10 @@ async function searchByImdbRef(
   if (!titleQuery || params.kind !== 'movie') {
     return [];
   }
-  const byTitle = await searchMovies(titleQuery, params.year, config.omdbApiKey, fetch, {
+  return searchMovies(titleQuery, params.year, config.omdbApiKey, fetch, {
     ...lookupOptions,
     throwOnFailure: false
   });
-  return sortCandidatesByMediaKind(byTitle, 'movie');
 }
 
 async function searchByTvdbRef(
@@ -573,12 +714,11 @@ async function searchByTvdbRef(
         })
       : Promise.resolve([])
   ]);
-  const merged = mergeDeduplicatedCandidates(
+  return mergeDeduplicatedCandidates(
     primaryFound ? [primaryFound] : [],
     tvmazeFound ? [tvmazeFound] : [],
     byTitle
   );
-  return sortCandidatesByMediaKind(merged, 'tv');
 }
 
 export async function searchMetadataCatalog(
@@ -612,8 +752,24 @@ export async function searchMetadataCatalog(
   const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(config));
   const isProviderIdQuery = Boolean(queryRef.imdbId || queryRef.tvdbId || queryRef.tvmazeId);
   const searchTitle = isProviderIdQuery ? undefined : params.query;
-  const finalizeSearch = (list: readonly MetadataCandidate[]): readonly MetadataCandidate[] =>
-    annotateAndPrioritizeCandidates(list, mountLookup, searchTitle, params.year);
+  const finalizeSearch = async (
+    list: readonly MetadataCandidate[]
+  ): Promise<readonly MetadataCandidate[]> => {
+    const enrichedList = await enrichCandidatesWithLibrarySecondaryLookup({
+      candidates: list,
+      mediaKind: params.kind,
+      mountLookup,
+      config,
+      lookupOptions,
+      queryHint: searchTitle
+    });
+    return annotateAndPrioritizeCandidates(enrichedList, {
+      mountLookup,
+      mediaKind: params.kind,
+      parsedTitle: searchTitle,
+      parsedYear: params.year
+    });
+  };
 
   if (imdbRef && (params.kind === 'movie' || !params.query.trim())) {
     return finalizeSearch(await searchByImdbRef(imdbRef, config, params, lookupOptions));
@@ -633,7 +789,7 @@ export async function searchMetadataCatalog(
       fetch,
       lookupOptions
     );
-    return finalizeSearch(sortCandidatesByMediaKind(movies, 'movie'));
+    return finalizeSearch(movies);
   }
   const [tvPrimary, tvSecondary] = await Promise.all([
     searchTvShows(params.query, config.tvdbApiKey, fetch, lookupOptions),
@@ -644,9 +800,7 @@ export async function searchMetadataCatalog(
         })
       : Promise.resolve([])
   ]);
-  return finalizeSearch(
-    sortCandidatesByMediaKind(mergeDeduplicatedCandidates(tvPrimary, tvSecondary), 'tv')
-  );
+  return finalizeSearch(mergeDeduplicatedCandidates(tvPrimary, tvSecondary));
 }
 
 export interface ExecuteScanWorkflowOptions {
@@ -737,6 +891,92 @@ async function resolveDirectIdCandidate(
   return undefined;
 }
 
+interface EnrichSecondaryLookupParams {
+  readonly candidates: readonly MetadataCandidate[];
+  readonly mediaKind: MediaKind;
+  readonly mountLookup: MountLibraryLookup;
+  readonly config: AppConfig;
+  readonly lookupOptions: MetadataLookupOptions;
+  readonly lookupCache?: Map<string, readonly MetadataCandidate[]>;
+  readonly metadataGuard?: ApiRateLimitGuard;
+  readonly queryHint?: string;
+}
+
+async function enrichCandidatesWithLibrarySecondaryLookup(
+  params: EnrichSecondaryLookupParams
+): Promise<readonly MetadataCandidate[]> {
+  const { candidates, mediaKind, mountLookup, config, lookupOptions, lookupCache, metadataGuard } =
+    params;
+  if (
+    mediaKind !== 'tv' ||
+    !config.tvdbApiKey ||
+    metadataGuard?.isAborted() ||
+    candidates.length === 0
+  ) {
+    return candidates;
+  }
+  if (
+    candidates.some((cand) => findCandidateMountMatch(cand, mountLookup, mediaKind) !== undefined)
+  ) {
+    return candidates;
+  }
+
+  const matchedTvdbIds = new Set<TvdbId>();
+  for (const cand of candidates) {
+    if (!cand.tvdbId) {
+      continue;
+    }
+    if (findLibraryEntriesByCandidateId(cand, mountLookup).length > 0) {
+      matchedTvdbIds.add(cand.tvdbId);
+    }
+  }
+  if (matchedTvdbIds.size === 0) {
+    return candidates;
+  }
+
+  const secondaryMatches: MetadataCandidate[] = [];
+  for (const tvdbId of matchedTvdbIds) {
+    if (metadataGuard?.isAborted()) {
+      break;
+    }
+    const cacheKey = `tv:tvmaze-by-tvdb:${tvdbId}`;
+    let found = lookupCache?.get(cacheKey);
+    if (found === undefined) {
+      const res = await lookupSeriesByTvdbId(tvdbId, undefined, fetch, {
+        ...lookupOptions,
+        throwOnFailure: false
+      });
+      found = res ? [res] : [];
+      lookupCache?.set(cacheKey, found);
+    }
+    secondaryMatches.push(...found);
+  }
+
+  const cleanQuery = params.queryHint?.trim();
+  if (
+    cleanQuery &&
+    !metadataGuard?.isAborted() &&
+    !secondaryMatches.some(
+      (cand) => findCandidateMountMatch(cand, mountLookup, mediaKind) !== undefined
+    )
+  ) {
+    const queryCacheKey = `tv:tvmaze-fallback:${cleanQuery.toLowerCase()}`;
+    let fallbackList = lookupCache?.get(queryCacheKey);
+    if (fallbackList === undefined) {
+      fallbackList = await searchTvShows(cleanQuery, undefined, fetch, {
+        ...lookupOptions,
+        throwOnFailure: false
+      });
+      lookupCache?.set(queryCacheKey, fallbackList);
+    }
+    secondaryMatches.push(...fallbackList);
+  }
+
+  return secondaryMatches.length > 0
+    ? mergeDeduplicatedCandidates(candidates, secondaryMatches)
+    : candidates;
+}
+
 async function searchItemFallbackMetadata(
   item: ScannedItem,
   seed: MetadataCandidate | undefined,
@@ -756,16 +996,10 @@ async function searchItemFallbackMetadata(
     const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
     let result = lookupCache.get(lookupKey);
     if (result === undefined) {
-      const rawResult =
+      result =
         item.mediaKind === 'movie'
           ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
           : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
-      result = annotateAndPrioritizeCandidates(
-        rawResult,
-        mountLookup,
-        item.parsedTitle,
-        item.parsedYear
-      );
       if (result.length > 0 || itemDiagnostics.length === 0) {
         lookupCache.set(lookupKey, result);
       }
@@ -781,7 +1015,22 @@ async function searchItemFallbackMetadata(
     tvdbId: cand.tvdbId ?? seed?.tvdbId,
     tmdbId: cand.tmdbId ?? seed?.tmdbId
   }));
-  return annotateAndPrioritizeCandidates(mergedRaw, mountLookup, item.parsedTitle, item.parsedYear);
+  const enrichedRaw = await enrichCandidatesWithLibrarySecondaryLookup({
+    candidates: mergedRaw,
+    mediaKind: item.mediaKind,
+    mountLookup,
+    config,
+    lookupOptions,
+    lookupCache,
+    metadataGuard,
+    queryHint: item.parsedTitle
+  });
+  return annotateAndPrioritizeCandidates(enrichedRaw, {
+    mountLookup,
+    mediaKind: item.mediaKind,
+    parsedTitle: item.parsedTitle,
+    parsedYear: item.parsedYear
+  });
 }
 
 async function resolveSingleItemMetadata(
@@ -823,7 +1072,24 @@ async function resolveSingleItemMetadata(
   );
 
   const candidates = directMatch
-    ? annotateAndPrioritizeCandidates([directMatch], mountLookup, item.parsedTitle, item.parsedYear)
+    ? annotateAndPrioritizeCandidates(
+        await enrichCandidatesWithLibrarySecondaryLookup({
+          candidates: [directMatch],
+          mediaKind: item.mediaKind,
+          mountLookup,
+          config,
+          lookupOptions,
+          lookupCache,
+          metadataGuard,
+          queryHint: item.parsedTitle
+        }),
+        {
+          mountLookup,
+          mediaKind: item.mediaKind,
+          parsedTitle: item.parsedTitle,
+          parsedYear: item.parsedYear
+        }
+      )
     : await searchItemFallbackMetadata(
         item,
         seed,
@@ -834,7 +1100,7 @@ async function resolveSingleItemMetadata(
         itemDiagnostics,
         metadataGuard
       );
-  const selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup);
+  const selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup, item.mediaKind);
   let episode = item.episode;
   if (
     !metadataGuard?.isAborted() &&
@@ -1402,14 +1668,19 @@ async function runScanAudioAnalysisPhase(
   }
 }
 
+interface RunScanMetadataOptions {
+  readonly scanned: readonly ScannedItem[];
+  readonly lookupCache: Map<string, readonly MetadataCandidate[]>;
+  readonly mountLookup: MountLibraryLookup;
+  readonly workflow: ExecuteScanWorkflowOptions;
+  readonly emitter: ParallelScanProgressEmitter;
+}
+
 async function runScanMetadataEnrichmentPhase(
-  scanned: readonly ScannedItem[],
-  lookupCache: Map<string, readonly MetadataCandidate[]>,
-  options: ExecuteScanWorkflowOptions,
-  emitter: ParallelScanProgressEmitter
+  params: RunScanMetadataOptions
 ): Promise<ScannedItem[]> {
+  const { scanned, lookupCache, mountLookup, workflow: options, emitter } = params;
   const enriched: ScannedItem[] = [];
-  const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
   const reportedDiagnostics = new Set<string>();
   const metadataGuard = createApiRateLimitGuard(options.onLog, 'metadata lookup');
   emitter.updateMetadata(0, scanned.length, []);
@@ -1559,11 +1830,18 @@ async function runMetadataAndSubtitlesBranch(
   options: ExecuteScanWorkflowOptions,
   emitter: ParallelScanProgressEmitter
 ): Promise<readonly ScannedItem[]> {
-  const enriched = await runScanMetadataEnrichmentPhase(rawScanned, lookupCache, options, emitter);
+  const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
+  const enriched = await runScanMetadataEnrichmentPhase({
+    scanned: rawScanned,
+    lookupCache,
+    mountLookup,
+    workflow: options,
+    emitter
+  });
   if (options.isCancelled()) {
     return enriched;
   }
-  const unifiedEnriched = unifyTvSeriesMetadataByTvdbId(enriched);
+  const unifiedEnriched = unifyTvSeriesMetadataByTvdbId(enriched, mountLookup);
   const afterAutoDownload =
     !options.isCancelled() && !options.isSubtitlesCancelled?.() && options.autoDownloadSubtitles
       ? await autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter)

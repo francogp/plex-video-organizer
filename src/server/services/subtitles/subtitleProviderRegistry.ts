@@ -257,23 +257,57 @@ export class SubtitleProviderRegistry {
     }
   }
 
-  #reconcileEntry(entry: MutableProviderEntry): boolean {
-    let changed = false;
-    const now = this.#nowMs();
+  #reconcileUsageDay(entry: MutableProviderEntry, now: number): boolean {
     const today = getLocalCalendarDay(now);
-    if (entry.usageDay !== today) {
-      entry.usageDay = today;
-      if (entry.usedDownloadsToday !== 0) {
-        entry.usedDownloadsToday = 0;
-        changed = true;
-      }
+    if (entry.usageDay === today) {
+      return false;
     }
+    entry.usageDay = today;
+    if (entry.usedDownloadsToday === 0) {
+      return false;
+    }
+    entry.usedDownloadsToday = 0;
+    return true;
+  }
+
+  #reconcileResetWindow(
+    entry: MutableProviderEntry,
+    now: number
+  ): { readonly changed: boolean; readonly resolved: boolean } {
+    if (!entry.resetAt) {
+      return { changed: false, resolved: false };
+    }
+    const resetMs = parseIsoEpochMs(entry.resetAt);
+    if (resetMs === null) {
+      return { changed: false, resolved: false };
+    }
+    if (now >= resetMs) {
+      const isDailyQuotaReset = entry.remainingDownloads === 0 || entry.cooldownKind === null;
+      entry.resetAt = null;
+      entry.cooldownKind = null;
+      entry.lastError = null;
+      if (isDailyQuotaReset && entry.allowedDownloads !== null) {
+        entry.remainingDownloads = entry.allowedDownloads;
+      }
+      entry.status = 'ready';
+      return { changed: true, resolved: true };
+    }
+    if (entry.status === 'ready' && entry.cooldownKind !== null) {
+      entry.status = resolveActiveStatus(entry);
+      return { changed: true, resolved: false };
+    }
+    return { changed: false, resolved: false };
+  }
+
+  #reconcileEntry(entry: MutableProviderEntry): boolean {
+    const now = this.#nowMs();
+    let changed = this.#reconcileUsageDay(entry, now);
 
     const configured = isSubtitleProviderConfigured(entry.provider, this.#deps.config);
     if (!configured) {
       if (entry.status !== 'unconfigured') {
         entry.status = 'unconfigured';
-        changed = true;
+        return true;
       }
       return changed;
     }
@@ -281,44 +315,25 @@ export class SubtitleProviderRegistry {
     if (!entry.enabled) {
       if (entry.status !== 'disabled') {
         entry.status = 'disabled';
-        changed = true;
+        return true;
       }
       return changed;
     }
 
-    if (entry.resetAt) {
-      const resetMs = parseIsoEpochMs(entry.resetAt);
-      if (resetMs !== null) {
-        if (now >= resetMs) {
-          const isDailyQuotaReset = entry.remainingDownloads === 0 || entry.cooldownKind === null;
-          entry.resetAt = null;
-          entry.cooldownKind = null;
-          entry.lastError = null;
-          if (isDailyQuotaReset && entry.allowedDownloads !== null) {
-            entry.remainingDownloads = entry.allowedDownloads;
-          }
-          entry.status = 'ready';
-          changed = true;
-          return changed;
-        }
-        if (entry.status === 'ready' && entry.cooldownKind !== null) {
-          entry.status = resolveActiveStatus(entry);
-          changed = true;
-        }
-      }
+    const resetResult = this.#reconcileResetWindow(entry, now);
+    changed = changed || resetResult.changed;
+    if (resetResult.resolved) {
+      return true;
     }
 
     if (entry.remainingDownloads === 0 && entry.status !== 'exhausted') {
       entry.status = 'exhausted';
       entry.cooldownKind = 'quota';
-      changed = true;
-    } else if (
-      (entry.status === 'disabled' || entry.status === 'unconfigured') &&
-      entry.enabled &&
-      configured
-    ) {
+      return true;
+    }
+    if (entry.status === 'disabled' || entry.status === 'unconfigured') {
       entry.status = resolveActiveStatus(entry);
-      changed = true;
+      return true;
     }
     return changed;
   }

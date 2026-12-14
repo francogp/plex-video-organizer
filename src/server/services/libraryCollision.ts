@@ -20,6 +20,7 @@ import {
   asTvdbId,
   type ConflictComparison,
   type ImdbId,
+  type MediaKind,
   type MediaProbeSummary,
   type MetadataCandidate,
   type MountPathsMap,
@@ -93,7 +94,7 @@ export async function buildLibraryRootIndex(
   return roots;
 }
 
-function yearsAreCompatible(a: number | undefined, b: number | undefined): boolean {
+export function yearsAreCompatible(a: number | undefined, b: number | undefined): boolean {
   if (a === undefined || b === undefined) {
     return true;
   }
@@ -102,7 +103,7 @@ function yearsAreCompatible(a: number | undefined, b: number | undefined): boole
 
 function hasConflictingExternalId(
   meta: ScannedItem['selectedMetadata'],
-  entry: LibraryRootEntry
+  entry: Pick<LibraryRootEntry, 'tvdbId' | 'tmdbId' | 'imdbId'>
 ): boolean {
   if (!meta) {
     return false;
@@ -284,27 +285,47 @@ export function buildExistingFileConflictComparison<TId extends string>(
   };
 }
 
+const MOUNT_TIER_PROVIDER_MATCH = 0;
+const MOUNT_TIER_ID_MATCH = 1;
+const MOUNT_TIER_TITLE_MATCH = 2;
+export const MOUNT_TIER_NONE = 3;
+
+export type MountLibraryEntry = Omit<LibraryRootEntry, 'absPath'> & {
+  readonly category: OutputCategory;
+};
+
+export interface CandidateMountMatch {
+  readonly category: OutputCategory;
+  readonly tier: number;
+  readonly idMatched: boolean;
+  readonly providerMatched: boolean;
+}
+
 export interface MountLibraryLookup {
-  readonly byTvdbId: ReadonlyMap<TvdbId, OutputCategory>;
-  readonly byImdbId: ReadonlyMap<ImdbId, OutputCategory>;
-  readonly byTmdbId: ReadonlyMap<TmdbId, OutputCategory>;
-  readonly byNormalizedTitle: ReadonlyMap<
-    string,
-    readonly { readonly category: OutputCategory; readonly year?: number }[]
-  >;
+  readonly byTvdbId: ReadonlyMap<TvdbId, readonly MountLibraryEntry[]>;
+  readonly byImdbId: ReadonlyMap<ImdbId, readonly MountLibraryEntry[]>;
+  readonly byTmdbId: ReadonlyMap<TmdbId, readonly MountLibraryEntry[]>;
+  readonly byNormalizedTitle: ReadonlyMap<string, readonly MountLibraryEntry[]>;
+}
+
+function appendMountEntry<K>(
+  map: Map<K, MountLibraryEntry[]>,
+  key: K,
+  entry: MountLibraryEntry
+): void {
+  const list = map.get(key) ?? [];
+  list.push(entry);
+  map.set(key, list);
 }
 
 /** Builds an O(1) lookup index of existing titles and provider IDs across all output mount libraries. */
 export async function buildAllMountLibraryLookup(
   mountPaths: MountPathsMap
 ): Promise<MountLibraryLookup> {
-  const byTvdbId = new Map<TvdbId, OutputCategory>();
-  const byImdbId = new Map<ImdbId, OutputCategory>();
-  const byTmdbId = new Map<TmdbId, OutputCategory>();
-  const byNormalizedTitle = new Map<
-    string,
-    Array<{ readonly category: OutputCategory; readonly year?: number }>
-  >();
+  const byTvdbId = new Map<TvdbId, MountLibraryEntry[]>();
+  const byImdbId = new Map<ImdbId, MountLibraryEntry[]>();
+  const byTmdbId = new Map<TmdbId, MountLibraryEntry[]>();
+  const byNormalizedTitle = new Map<string, MountLibraryEntry[]>();
 
   const perCategory = await Promise.all(
     OUTPUT_CATEGORIES.map(async (category) => ({
@@ -315,19 +336,26 @@ export async function buildAllMountLibraryLookup(
 
   for (const { category, roots } of perCategory) {
     for (const root of roots) {
-      if (root.tvdbId && !byTvdbId.has(root.tvdbId)) {
-        byTvdbId.set(root.tvdbId, category);
+      const entry: MountLibraryEntry = {
+        category,
+        dirName: root.dirName,
+        normalizedTitle: root.normalizedTitle,
+        year: root.year,
+        tvdbId: root.tvdbId,
+        imdbId: root.imdbId,
+        tmdbId: root.tmdbId
+      };
+      if (root.tvdbId) {
+        appendMountEntry(byTvdbId, root.tvdbId, entry);
       }
-      if (root.imdbId && !byImdbId.has(root.imdbId)) {
-        byImdbId.set(root.imdbId, category);
+      if (root.imdbId) {
+        appendMountEntry(byImdbId, root.imdbId, entry);
       }
-      if (root.tmdbId && !byTmdbId.has(root.tmdbId)) {
-        byTmdbId.set(root.tmdbId, category);
+      if (root.tmdbId) {
+        appendMountEntry(byTmdbId, root.tmdbId, entry);
       }
       if (root.normalizedTitle) {
-        const list = byNormalizedTitle.get(root.normalizedTitle) ?? [];
-        list.push({ category, year: root.year });
-        byNormalizedTitle.set(root.normalizedTitle, list);
+        appendMountEntry(byNormalizedTitle, root.normalizedTitle, entry);
       }
     }
   }
@@ -335,31 +363,105 @@ export async function buildAllMountLibraryLookup(
   return { byTvdbId, byImdbId, byTmdbId, byNormalizedTitle };
 }
 
-/** Returns the output library category if `candidate` already exists in any indexed mount. */
-export function findCandidateInMounts(
-  candidate: MetadataCandidate,
-  lookup: MountLibraryLookup
-): OutputCategory | undefined {
-  const idLookups: readonly [string | undefined, ReadonlyMap<string, OutputCategory>][] = [
-    [candidate.tvdbId, lookup.byTvdbId],
-    [candidate.imdbId, lookup.byImdbId],
-    [candidate.tmdbId, lookup.byTmdbId]
-  ];
-  for (const [id, map] of idLookups) {
-    const hit = id ? map.get(id) : undefined;
-    if (hit) {
-      return hit;
-    }
+export function isCategoryCompatibleWithMediaKind(
+  category: OutputCategory,
+  mediaKind: MediaKind
+): boolean {
+  const isTvCategory = category === 'tv-shows' || category === 'animated-series';
+  return mediaKind === 'tv' ? isTvCategory : !isTvCategory;
+}
+
+interface MountTierFlags {
+  readonly idMatched: boolean;
+  readonly providerMatched: boolean;
+}
+
+function computeMountEntryTier({ idMatched, providerMatched }: MountTierFlags): number {
+  if (idMatched && providerMatched) {
+    return MOUNT_TIER_PROVIDER_MATCH;
   }
+  return idMatched ? MOUNT_TIER_ID_MATCH : MOUNT_TIER_TITLE_MATCH;
+}
+
+/** Returns the best matching on-disk library entry only when the candidate's normalized title actually exists on disk. */
+export function findCandidateMountMatch(
+  candidate: MetadataCandidate,
+  lookup: MountLibraryLookup,
+  mediaKind: MediaKind
+): CandidateMountMatch | undefined {
   const normalized = normalizeTitleForCollision(candidate.title);
-  const titleHits = normalized ? lookup.byNormalizedTitle.get(normalized) : undefined;
-  if (!titleHits) {
+  if (!normalized) {
     return undefined;
   }
-  for (const hit of titleHits) {
-    if (yearsAreCompatible(hit.year, candidate.year)) {
-      return hit.category;
+  const titleHits = lookup.byNormalizedTitle.get(normalized);
+  if (!titleHits || titleHits.length === 0) {
+    return undefined;
+  }
+
+  const candImdb = candidate.imdbId?.toLowerCase();
+  let bestMatch: CandidateMountMatch | undefined;
+
+  for (const entry of titleHits) {
+    if (
+      !yearsAreCompatible(entry.year, candidate.year) ||
+      hasConflictingExternalId(candidate, entry)
+    ) {
+      continue;
+    }
+    const tvdbMatched = entry.tvdbId !== undefined && candidate.tvdbId === entry.tvdbId;
+    const imdbMatched =
+      entry.imdbId !== undefined && candImdb !== undefined && candImdb === entry.imdbId;
+    const tmdbMatched = entry.tmdbId !== undefined && candidate.tmdbId === entry.tmdbId;
+    const idMatched = tvdbMatched || imdbMatched || tmdbMatched;
+
+    if (!idMatched && !isCategoryCompatibleWithMediaKind(entry.category, mediaKind)) {
+      continue;
+    }
+
+    const providerMatched =
+      (tvdbMatched && candidate.source === 'tvdb') ||
+      (imdbMatched && (candidate.source === 'imdb' || candidate.source === 'omdb'));
+    const tier = computeMountEntryTier({ idMatched, providerMatched });
+    if (!bestMatch || tier < bestMatch.tier) {
+      bestMatch = {
+        category: entry.category,
+        tier,
+        idMatched,
+        providerMatched
+      };
+      if (tier === MOUNT_TIER_PROVIDER_MATCH) {
+        break;
+      }
     }
   }
-  return undefined;
+
+  return bestMatch;
+}
+
+/** Finds all on-disk library entries that share any external ID with `candidate`. */
+export function findLibraryEntriesByCandidateId(
+  candidate: MetadataCandidate,
+  lookup: MountLibraryLookup
+): readonly MountLibraryEntry[] {
+  const seen = new Set<string>();
+  const entries: MountLibraryEntry[] = [];
+  const candImdb = candidate.imdbId ? asImdbId(candidate.imdbId.toLowerCase()) : undefined;
+  const buckets = [
+    candidate.tvdbId ? lookup.byTvdbId.get(candidate.tvdbId) : undefined,
+    candImdb ? lookup.byImdbId.get(candImdb) : undefined,
+    candidate.tmdbId ? lookup.byTmdbId.get(candidate.tmdbId) : undefined
+  ];
+  for (const bucket of buckets) {
+    if (!bucket) {
+      continue;
+    }
+    for (const entry of bucket) {
+      const key = `${entry.category}:${entry.dirName}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        entries.push(entry);
+      }
+    }
+  }
+  return entries;
 }

@@ -2462,4 +2462,343 @@ describe('JobRunner execution pipeline', () => {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it('requires real on-disk title match for presentInLibrary, prefers library title+API across scan/unification/manual search, and caches secondary TVmaze fallback', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-real-lib-title-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const movieOutDir = path.join(tmpDir, 'movies');
+    const tvOutDir = path.join(tmpDir, 'tv');
+    const animTvOutDir = path.join(tmpDir, 'animated-tv');
+    const configDir = path.join(tmpDir, 'config');
+    const tvdbMod = await import('../../src/server/services/metadata/tvdbClient.ts');
+    const prevSearchTvShows = vi.mocked(tvdbMod.searchTvShows).getMockImplementation();
+    const prevLookupByTvdb = vi.mocked(tvdbMod.lookupSeriesByTvdbId).getMockImplementation();
+
+    try {
+      await fs.mkdir(
+        path.join(animTvOutDir, 'Even the Student Council Has Its Holes! (2026) {tvdb-463051}'),
+        { recursive: true }
+      );
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(movieOutDir, { recursive: true });
+      await fs.mkdir(tvOutDir, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+      await fs.writeFile(
+        path.join(inputDir, 'There.Is.Also.a.Hole.in.the.Student.Organization.S01E08.mkv'),
+        'ep8'
+      );
+      await fs.writeFile(
+        path.join(inputDir, 'There.Is.Also.a.Hole.in.the.Student.Organization.S01E09.mkv'),
+        'ep9'
+      );
+
+      let secondaryLookupCount = 0;
+      vi.mocked(tvdbMod.searchTvShows).mockImplementation(async (_query, apiKey) => {
+        if (apiKey) {
+          return [
+            {
+              title: 'There Is Also a Hole in the Student Organization!',
+              year: 2026,
+              imdbId: asImdbId('tt43650242'),
+              tvdbId: asTvdbId('463051'),
+              isAnimated: true,
+              source: 'tvdb'
+            }
+          ];
+        }
+        return [
+          {
+            title: 'Even the Student Council Has Its Holes!',
+            year: 2026,
+            imdbId: asImdbId('tt43650242'),
+            tvdbId: asTvdbId('463051'),
+            isAnimated: true,
+            source: 'tvmaze'
+          }
+        ];
+      });
+      vi.mocked(tvdbMod.lookupSeriesByTvdbId).mockImplementation(async (tvdbId, apiKey) => {
+        if (!apiKey) {
+          secondaryLookupCount += 1;
+          return {
+            title: 'Even the Student Council Has Its Holes!',
+            year: 2026,
+            imdbId: asImdbId('tt43650242'),
+            tvdbId,
+            isAnimated: true,
+            source: 'tvmaze'
+          };
+        }
+        return {
+          title: 'There Is Also a Hole in the Student Organization!',
+          year: 2026,
+          imdbId: asImdbId('tt43650242'),
+          tvdbId,
+          isAnimated: true,
+          source: 'tvdb'
+        };
+      });
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: movieOutDir,
+        OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: movieOutDir,
+        OUTPUT_TV_SHOWS_DIR: tvOutDir,
+        OUTPUT_ANIMATED_SERIES_DIR: animTvOutDir,
+        TVDB_API_KEY: 'tvdb-key'
+      });
+
+      const runner = new JobRunner(cfg);
+      await runner.init();
+      const clientId = asClientId('c1:real-lib-title');
+      runner.startScan(clientId);
+      for (let i = 0; i < 40 && runner.getState().phase !== 'READY'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      expect(secondaryLookupCount).toBe(1);
+      const scannedItems = runner.getState().items;
+      expect(scannedItems).toHaveLength(2);
+      for (const item of scannedItems) {
+        expect(item.selectedMetadata?.title).toBe('Even the Student Council Has Its Holes!');
+        expect(item.selectedMetadata?.presentInLibrary).toBe('animated-series');
+        expect(item.category).toBe('animated-series');
+        const alt = item.candidates.find(
+          (c) => c.title === 'There Is Also a Hole in the Student Organization!'
+        );
+        expect(alt?.presentInLibrary).toBeUndefined();
+      }
+
+      // Also verify manual search + provider priority when both TVDB and TVmaze carry the library title
+      vi.mocked(tvdbMod.searchTvShows).mockImplementation(async (_query, apiKey) => {
+        if (apiKey) {
+          return [
+            {
+              title: 'There Is Also a Hole in the Student Organization!',
+              year: 2026,
+              imdbId: asImdbId('tt43650242'),
+              tvdbId: asTvdbId('463051'),
+              source: 'tvdb'
+            },
+            {
+              title: 'Even the Student Council Has Its Holes!',
+              year: 2026,
+              tvdbId: asTvdbId('463051'),
+              source: 'tvdb'
+            }
+          ];
+        }
+        return [
+          {
+            title: 'Even the Student Council Has Its Holes!',
+            year: 2026,
+            imdbId: asImdbId('tt43650242'),
+            tvdbId: asTvdbId('463051'),
+            source: 'tvmaze'
+          }
+        ];
+      });
+
+      const searched = await runner.searchMetadata(clientId, {
+        query: 'There Is Also a Hole in the Student Organization',
+        kind: 'tv'
+      });
+      expect(searched[0]?.title).toBe('Even the Student Council Has Its Holes!');
+      expect(searched[0]?.source).toBe('tvdb');
+      expect(searched[0]?.presentInLibrary).toBe('animated-series');
+      expect(searched[1]?.title).toBe('Even the Student Council Has Its Holes!');
+      expect(searched[1]?.source).toBe('tvmaze');
+      expect(searched[1]?.presentInLibrary).toBe('animated-series');
+      const altResult = searched.find(
+        (c) => c.title === 'There Is Also a Hole in the Student Organization!'
+      );
+      expect(altResult?.presentInLibrary).toBeUndefined();
+    } finally {
+      if (prevSearchTvShows) {
+        vi.mocked(tvdbMod.searchTvShows).mockImplementation(prevSearchTvShows);
+      }
+      if (prevLookupByTvdb) {
+        vi.mocked(tvdbMod.lookupSeriesByTvdbId).mockImplementation(prevLookupByTvdb);
+      }
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers on-disk movie title+API when present, falls back to IMDb for movies / TVDB for TV when absent, and strips stale badges on rehydration without overwriting manual selection', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-movie-fallback-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const movieOutDir = path.join(tmpDir, 'movies');
+    const tvOutDir = path.join(tmpDir, 'tv');
+    const configDir = path.join(tmpDir, 'config');
+    const imdbMod = await import('../../src/server/services/metadata/imdbClient.ts');
+    const tvdbMod = await import('../../src/server/services/metadata/tvdbClient.ts');
+    const { annotateQueueItemsWithMounts } =
+      await import('../../src/server/services/scanMetadataService.ts');
+    const prevSearchMovies = vi.mocked(imdbMod.searchMovies).getMockImplementation();
+    const prevSearchTvShows = vi.mocked(tvdbMod.searchTvShows).getMockImplementation();
+
+    try {
+      await fs.mkdir(path.join(movieOutDir, 'La La Land (2016) {imdb-tt3783958}'), {
+        recursive: true
+      });
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(tvOutDir, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+
+      vi.mocked(imdbMod.searchMovies).mockImplementation(async (query) => {
+        if (query.includes('La La')) {
+          return [
+            {
+              title: 'La La Land Musical',
+              year: 2016,
+              imdbId: asImdbId('tt3783958'),
+              source: 'tvdb'
+            },
+            {
+              title: 'La La Land',
+              year: 2016,
+              imdbId: asImdbId('tt3783958'),
+              source: 'omdb'
+            },
+            {
+              title: 'La La Land',
+              year: 2016,
+              imdbId: asImdbId('tt3783958'),
+              source: 'imdb'
+            }
+          ];
+        }
+        return [
+          {
+            title: 'Brand New Movie',
+            year: 2025,
+            imdbId: asImdbId('tt9999999'),
+            source: 'omdb'
+          },
+          {
+            title: 'Brand New Movie',
+            year: 2025,
+            imdbId: asImdbId('tt9999999'),
+            source: 'imdb'
+          }
+        ];
+      });
+      vi.mocked(tvdbMod.searchTvShows).mockImplementation(async (_query, apiKey) => {
+        if (apiKey) {
+          return [
+            {
+              title: 'Brand New Show',
+              year: 2025,
+              tvdbId: asTvdbId('888888'),
+              source: 'tvdb'
+            }
+          ];
+        }
+        return [
+          {
+            title: 'Brand New Show',
+            year: 2025,
+            tvdbId: asTvdbId('888888'),
+            source: 'tvmaze'
+          }
+        ];
+      });
+
+      const cfg = loadConfig({
+        CONFIG_DIR: configDir,
+        INPUT_DIR: inputDir,
+        OUTPUT_MOVIES_DIR: movieOutDir,
+        OUTPUT_DOCUMENTARIES_DIR: movieOutDir,
+        OUTPUT_ANIMATED_MOVIES_DIR: movieOutDir,
+        OUTPUT_TV_SHOWS_DIR: tvOutDir,
+        OUTPUT_ANIMATED_SERIES_DIR: tvOutDir,
+        TVDB_API_KEY: 'tvdb-key'
+      });
+
+      const runner = new JobRunner(cfg);
+      await runner.init();
+      const clientId = asClientId('c1:movie-fallback');
+
+      const movieInLib = await runner.searchMetadata(clientId, { query: 'La La', kind: 'movie' });
+      expect(movieInLib[0]?.title).toBe('La La Land');
+      expect(movieInLib[0]?.source).toBe('imdb');
+      expect(movieInLib[0]?.presentInLibrary).toBe('movies');
+      expect(movieInLib[2]?.title).toBe('La La Land Musical');
+      expect(movieInLib[2]?.presentInLibrary).toBeUndefined();
+
+      const movieAbsent = await runner.searchMetadata(clientId, {
+        query: 'Brand New Movie',
+        kind: 'movie'
+      });
+      expect(movieAbsent[0]?.source).toBe('imdb');
+      expect(movieAbsent[0]?.presentInLibrary).toBeUndefined();
+
+      const tvAbsent = await runner.searchMetadata(clientId, {
+        query: 'Brand New Show',
+        kind: 'tv'
+      });
+      expect(tvAbsent[0]?.source).toBe('tvdb');
+      expect(tvAbsent[0]?.presentInLibrary).toBeUndefined();
+
+      const staleSelected: ScannedItem['selectedMetadata'] = {
+        title: 'La La Land Musical',
+        year: 2016,
+        imdbId: asImdbId('tt3783958'),
+        source: 'tvdb',
+        presentInLibrary: 'movies'
+      };
+      const rehydrated = await annotateQueueItemsWithMounts(
+        [
+          {
+            id: asItemId('rehydrate-1'),
+            sourcePath: path.join(inputDir, 'La.La.Land.mkv'),
+            relativePath: 'La.La.Land.mkv',
+            fileName: 'La.La.Land.mkv',
+            mediaKind: 'movie',
+            category: 'movies',
+            parsedTitle: 'La La Land',
+            parsedYear: 2016,
+            episodeOrder: 'aired',
+            include: true,
+            tags: [],
+            probe: {
+              durationSeconds: 120,
+              videoStreams: [],
+              audioStreams: [],
+              subtitleStreams: [],
+              sizeBytes: 1024,
+              formatName: 'matroska',
+              bitrateBps: 1000
+            },
+            externalSubtitles: [],
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false
+            },
+            candidates: [...movieInLib],
+            selectedMetadata: staleSelected,
+            warnings: []
+          }
+        ],
+        cfg
+      );
+      expect(rehydrated[0]?.selectedMetadata?.title).toBe('La La Land Musical');
+      expect(rehydrated[0]?.selectedMetadata?.presentInLibrary).toBeUndefined();
+      expect(rehydrated[0]?.candidates[0]?.title).toBe('La La Land');
+      expect(rehydrated[0]?.candidates[0]?.presentInLibrary).toBe('movies');
+    } finally {
+      if (prevSearchMovies) {
+        vi.mocked(imdbMod.searchMovies).mockImplementation(prevSearchMovies);
+      }
+      if (prevSearchTvShows) {
+        vi.mocked(tvdbMod.searchTvShows).mockImplementation(prevSearchTvShows);
+      }
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
