@@ -24,6 +24,7 @@ import {
   type EtaState,
   type ExternalSubtitleFile,
   type ItemId,
+  type ItemManualOverridePayload,
   type ItemPatch,
   type JobId,
   type LogLevel,
@@ -38,7 +39,8 @@ import {
   type SseProgressEvent,
   type SubtitleCandidate,
   type SubtitleProviderId,
-  type TvdbId
+  type TvdbId,
+  type UserItemOverrides
 } from '../../domain/types.ts';
 import { buildMountPathsMap, type AppConfig } from '../config.ts';
 import {
@@ -53,6 +55,7 @@ import {
   buildAllMountLibraryLookup,
   findCandidateMountMatch,
   findLibraryEntriesByCandidateId,
+  hasPlausibleTitleMatch,
   isCategoryCompatibleWithMediaKind,
   normalizeTitleForCollision,
   yearsAreCompatible,
@@ -71,10 +74,17 @@ import {
   formatAutoSubtitleCompositeKey,
   type AutoDownloadedSubtitleKey,
   type AutoDownloadedSubtitleRecord,
+  type ItemManualOverride,
   type ItemTrackOverride,
   type ScanCacheDb
 } from './scanCacheDb.ts';
-import { cleanTitleFromName, enrichItemsWithAudioAnalysis, scanInputDirectory } from './scanner.ts';
+import {
+  buildSiblingAnimeEpisodeMap,
+  cleanTitleFromName,
+  deriveItemTitleAndEpisode,
+  enrichItemsWithAudioAnalysis,
+  scanInputDirectory
+} from './scanner.ts';
 import { SubtitleProviderRegistry } from './subtitles/subtitleProviderRegistry.ts';
 import {
   downloadSubtitleCandidateForItem,
@@ -479,76 +489,181 @@ export function hasTrackOverridePatch(patch: ItemPatch): boolean {
   );
 }
 
+function migrateCategoryForMediaKind(
+  currentCategory: OutputCategory,
+  nextKind: MediaKind
+): OutputCategory {
+  if (nextKind === 'tv') {
+    return currentCategory === 'animated-movies' || currentCategory === 'animated-series'
+      ? 'animated-series'
+      : 'tv-shows';
+  }
+  return currentCategory === 'animated-series' || currentCategory === 'animated-movies'
+    ? 'animated-movies'
+    : 'movies';
+}
+
+function resolvePatchedCategory(
+  current: ScannedItem,
+  nextKind: MediaKind,
+  nextMeta: MetadataCandidate | undefined,
+  kindChanged: boolean,
+  patch: ItemPatch
+): OutputCategory {
+  if (patch.category !== undefined) {
+    return patch.category;
+  }
+  if (kindChanged) {
+    const migrated = migrateCategoryForMediaKind(current.category, nextKind);
+    return patch.selectedMetadata !== undefined
+      ? resolveCategoryFromMetadata(nextKind, nextMeta, migrated)
+      : migrated;
+  }
+  if (current.userOverrides?.category) {
+    return current.category;
+  }
+  return patch.selectedMetadata !== undefined
+    ? resolveCategoryFromMetadata(nextKind, nextMeta, current.category)
+    : current.category;
+}
+
+async function resolvePatchedEpisodeTitle(
+  nextKind: MediaKind,
+  nextMeta: MetadataCandidate | undefined,
+  nextEpisode: ScannedItem['episode'],
+  nextOrder: EpisodeOrderMode,
+  shouldEnrich: boolean,
+  tvdbApiKey: string | undefined,
+  prefetchedEpisodeMap?: ReadonlyMap<string, string>,
+  preferredLanguages?: readonly MetadataLanguageCode[]
+): Promise<ScannedItem['episode']> {
+  if (nextKind !== 'tv' || !nextMeta?.tvdbId || !nextEpisode || !shouldEnrich) {
+    return nextEpisode;
+  }
+  if (prefetchedEpisodeMap) {
+    const title = prefetchedEpisodeMap.get(
+      `${String(nextEpisode.seasonNumber)}:${String(nextEpisode.episodeStart)}`
+    );
+    return title ? { ...nextEpisode, episodeTitle: title } : nextEpisode;
+  }
+  try {
+    return await enrichEpisodeTitle(
+      nextMeta.tvdbId,
+      nextOrder,
+      nextEpisode,
+      tvdbApiKey,
+      preferredLanguages ? { preferredLanguages } : undefined
+    );
+  } catch {
+    return nextEpisode;
+  }
+}
+
+function resolvePatchedTrackAndTags(
+  current: ScannedItem,
+  patch: ItemPatch,
+  baseNoExt: string
+): { readonly trackSelection: ScannedItem['trackSelection']; readonly tags: ScannedItem['tags'] } {
+  const nextTrackSelection = patch.trackSelectionTemplate
+    ? buildMergedTrackSelection(current.trackSelection, patch.trackSelectionTemplate)
+    : (patch.trackSelection ?? current.trackSelection);
+  const trackSelection = patch.audioNormalization
+    ? { ...nextTrackSelection, audioNormalization: patch.audioNormalization }
+    : nextTrackSelection;
+  const tags = hasTrackOverridePatch(patch)
+    ? extractPlexTags(baseNoExt, current.probe, { trackSelection })
+    : current.tags;
+  return { trackSelection, tags };
+}
+
+function resolvePatchedUserOverrides(
+  current: ScannedItem,
+  patch: ItemPatch,
+  kindChanged: boolean
+): UserItemOverrides {
+  return {
+    mediaKind: kindChanged ? true : current.userOverrides?.mediaKind,
+    category: patch.category !== undefined ? true : current.userOverrides?.category,
+    selectedMetadata:
+      patch.selectedMetadata !== undefined
+        ? true
+        : kindChanged
+          ? false
+          : current.userOverrides?.selectedMetadata
+  };
+}
+
+function resolvePatchedCandidates(
+  current: ScannedItem,
+  patch: ItemPatch,
+  kindChanged: boolean
+): readonly MetadataCandidate[] {
+  if (patch.candidates || patch.selectedMetadata) {
+    return mergeDeduplicatedCandidates(
+      patch.selectedMetadata ? [patch.selectedMetadata] : [],
+      patch.candidates ?? [],
+      kindChanged ? [] : current.candidates
+    );
+  }
+  return kindChanged ? [] : current.candidates;
+}
+
 export async function applyPatchToItem(
   current: ScannedItem,
   patch: ItemPatch,
   tvdbApiKey: string | undefined,
-  prefetchedEpisodeMap?: ReadonlyMap<string, string>
+  prefetchedEpisodeMap?: ReadonlyMap<string, string>,
+  preferredLanguages?: readonly MetadataLanguageCode[],
+  corroboratedEpisode?: number
 ): Promise<ScannedItem> {
-  let nextEpisode = current.episode;
-  const nextMeta = patch.selectedMetadata ?? current.selectedMetadata;
-  const nextOrder = patch.episodeOrder ?? current.episodeOrder;
   const nextKind = patch.mediaKind ?? current.mediaKind;
-
-  if (
-    nextKind === 'tv' &&
-    nextMeta?.tvdbId &&
-    nextEpisode &&
-    (patch.selectedMetadata !== undefined || patch.episodeOrder !== undefined)
-  ) {
-    if (prefetchedEpisodeMap) {
-      const title = prefetchedEpisodeMap.get(
-        `${String(nextEpisode.seasonNumber)}:${String(nextEpisode.episodeStart)}`
-      );
-      nextEpisode = title ? { ...nextEpisode, episodeTitle: title } : nextEpisode;
-    } else {
-      nextEpisode = await enrichEpisodeTitle(nextMeta.tvdbId, nextOrder, nextEpisode, tvdbApiKey);
-    }
-  }
-
-  let nextCandidates = current.candidates;
-  if (patch.candidates || patch.selectedMetadata) {
-    nextCandidates = mergeDeduplicatedCandidates(
-      patch.selectedMetadata ? [patch.selectedMetadata] : [],
-      patch.candidates ?? [],
-      current.candidates
-    );
-  }
-
-  const nextEdition =
-    patch.edition !== undefined ? patch.edition.trim() || undefined : current.edition;
-
-  const nextTrackSelection = patch.trackSelectionTemplate
-    ? buildMergedTrackSelection(current.trackSelection, patch.trackSelectionTemplate)
-    : (patch.trackSelection ?? current.trackSelection);
-  const updatedTrackSelection = patch.audioNormalization
-    ? { ...nextTrackSelection, audioNormalization: patch.audioNormalization }
-    : nextTrackSelection;
+  const kindChanged = patch.mediaKind !== undefined && patch.mediaKind !== current.mediaKind;
   const baseNoExt = path.basename(current.fileName, path.extname(current.fileName));
-  const nextTags = hasTrackOverridePatch(patch)
-    ? extractPlexTags(baseNoExt, current.probe, {
-        trackSelection: updatedTrackSelection
-      })
-    : current.tags;
 
-  const nextCategory =
-    patch.category ??
-    (patch.selectedMetadata !== undefined || patch.mediaKind !== undefined
-      ? resolveCategoryFromMetadata(nextKind, nextMeta, current.category)
-      : current.category);
+  const derived = kindChanged
+    ? deriveItemTitleAndEpisode({
+        relativePath: current.relativePath ?? current.fileName,
+        fileNameNoExt: baseNoExt,
+        mediaKind: nextKind,
+        corroboratedEpisode
+      })
+    : undefined;
+
+  const nextMeta =
+    patch.selectedMetadata !== undefined
+      ? patch.selectedMetadata
+      : kindChanged
+        ? undefined
+        : current.selectedMetadata;
+  const nextOrder = patch.episodeOrder ?? current.episodeOrder;
+  const nextEpisode = await resolvePatchedEpisodeTitle(
+    nextKind,
+    nextMeta,
+    derived ? derived.episode : current.episode,
+    nextOrder,
+    patch.selectedMetadata !== undefined || patch.episodeOrder !== undefined || kindChanged,
+    tvdbApiKey,
+    prefetchedEpisodeMap,
+    preferredLanguages
+  );
+
+  const { trackSelection, tags } = resolvePatchedTrackAndTags(current, patch, baseNoExt);
 
   return {
     ...current,
     mediaKind: nextKind,
-    category: nextCategory,
-    edition: nextEdition,
+    category: resolvePatchedCategory(current, nextKind, nextMeta, kindChanged, patch),
+    parsedTitle: derived?.parsedTitle ?? current.parsedTitle,
+    parsedYear: derived ? derived.parsedYear : current.parsedYear,
+    edition: patch.edition !== undefined ? patch.edition.trim() || undefined : current.edition,
     include: patch.include ?? current.include,
-    tags: nextTags,
-    candidates: nextCandidates,
+    tags,
+    candidates: resolvePatchedCandidates(current, patch, kindChanged),
     selectedMetadata: nextMeta,
     episodeOrder: nextOrder,
     episode: nextEpisode,
-    trackSelection: updatedTrackSelection
+    trackSelection,
+    userOverrides: resolvePatchedUserOverrides(current, patch, kindChanged)
   };
 }
 
@@ -564,19 +679,38 @@ export async function applyBulkPatchToItems(
     throw new Error('Bulk patch requires at least one item ID.');
   }
 
-  let prefetchedEpisodeMap: ReadonlyMap<string, string> | undefined;
-  if (
-    patch.selectedMetadata?.tvdbId &&
-    items.some((i) => idSet.has(i.id) && (patch.mediaKind ?? i.mediaKind) === 'tv' && i.episode)
-  ) {
-    const order = patch.episodeOrder ?? 'aired';
-    prefetchedEpisodeMap = await fetchEpisodeTitleMap(
-      patch.selectedMetadata.tvdbId,
-      order,
-      tvdbApiKey,
-      fetch,
-      { preferredLanguages }
-    );
+  const affectedItems = items.filter((i) => idSet.has(i.id));
+  const siblingEpisodes =
+    patch.mediaKind === 'tv'
+      ? buildSiblingAnimeEpisodeMap(
+          affectedItems.map((i) => ({
+            name: i.fileName,
+            parentPath: path.dirname(i.sourcePath)
+          }))
+        )
+      : undefined;
+
+  const episodeMapsByOrder = new Map<EpisodeOrderMode, ReadonlyMap<string, string>>();
+  if (patch.selectedMetadata?.tvdbId) {
+    const ordersToFetch = new Set<EpisodeOrderMode>();
+    for (const item of affectedItems) {
+      const nextKind = patch.mediaKind ?? item.mediaKind;
+      if (nextKind === 'tv' && (item.episode !== undefined || patch.mediaKind === 'tv')) {
+        ordersToFetch.add(patch.episodeOrder ?? item.episodeOrder);
+      }
+    }
+    for (const order of ordersToFetch) {
+      try {
+        episodeMapsByOrder.set(
+          order,
+          await fetchEpisodeTitleMap(patch.selectedMetadata.tvdbId, order, tvdbApiKey, fetch, {
+            preferredLanguages
+          })
+        );
+      } catch {
+        // Non-fatal: continue applying patch if episode title map lookup fails.
+      }
+    }
   }
 
   let updatedCount = 0;
@@ -586,7 +720,21 @@ export async function applyBulkPatchToItems(
       nextItems.push(current);
       continue;
     }
-    nextItems.push(await applyPatchToItem(current, patch, tvdbApiKey, prefetchedEpisodeMap));
+    const order = patch.episodeOrder ?? current.episodeOrder;
+    const prefetched = episodeMapsByOrder.get(order);
+    const corroboratedEp = siblingEpisodes?.get(
+      path.join(path.dirname(current.sourcePath), current.fileName)
+    );
+    nextItems.push(
+      await applyPatchToItem(
+        current,
+        patch,
+        tvdbApiKey,
+        prefetched,
+        preferredLanguages,
+        corroboratedEp
+      )
+    );
     updatedCount += 1;
   }
 
@@ -662,11 +810,22 @@ function unifyTvSeriesMetadataByTvdbId(
     if (!unified) {
       return item;
     }
+    if (item.userOverrides?.selectedMetadata) {
+      return {
+        ...item,
+        candidates: mergeDeduplicatedCandidates(
+          item.selectedMetadata ? [item.selectedMetadata] : [],
+          unified.candidates
+        )
+      };
+    }
     return {
       ...item,
       selectedMetadata: unified.selected,
       candidates: unified.candidates,
-      category: resolveCategoryFromMetadata(item.mediaKind, unified.selected, item.category)
+      category: item.userOverrides?.category
+        ? item.category
+        : resolveCategoryFromMetadata(item.mediaKind, unified.selected, item.category)
     };
   });
 }
@@ -835,6 +994,8 @@ export interface ExecuteScanWorkflowOptions {
   readonly previousItemsByPath?: ReadonlyMap<string, ScannedItem>;
   readonly persistedTrackOverrides?: ReadonlyMap<string, ItemTrackOverride>;
   readonly onTouchTrackOverrides?: (relativePaths: readonly string[]) => void;
+  readonly persistedManualOverrides?: ReadonlyMap<string, ItemManualOverride>;
+  readonly onTouchManualOverrides?: (relativePaths: readonly string[]) => void;
   readonly persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>;
   readonly onRecordAutoDownloadedSubtitle?: (
     entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>
@@ -1042,6 +1203,31 @@ async function searchItemFallbackMetadata(
   });
 }
 
+function isAutoSelectableCandidate(
+  candidate: MetadataCandidate | undefined,
+  index: number,
+  parsedTitle: string,
+  parsedYear: number | undefined,
+  isDirectMatch: boolean
+): boolean {
+  if (!candidate) {
+    return false;
+  }
+  if (isDirectMatch || candidate.presentInLibrary) {
+    return true;
+  }
+  if (hasPlausibleTitleMatch(parsedTitle, candidate.title)) {
+    return true;
+  }
+  if (candidate.source === 'tvdb' || candidate.source === 'tvmaze') {
+    return yearsAreCompatible(candidate.year, parsedYear);
+  }
+  if (candidate.source === 'imdb' || candidate.source === 'omdb') {
+    return index === 0 && parsedYear !== undefined && candidate.year === parsedYear;
+  }
+  return false;
+}
+
 async function resolveSingleItemMetadata(
   item: ScannedItem,
   config: AppConfig,
@@ -1052,6 +1238,40 @@ async function resolveSingleItemMetadata(
   onLog: (level: LogLevel, message: string) => void,
   metadataGuard?: ApiRateLimitGuard
 ): Promise<ScannedItem> {
+  if (item.userOverrides?.selectedMetadata && item.selectedMetadata) {
+    const preservedMeta =
+      annotateSelectedMetadata(item.selectedMetadata, mountLookup, item.mediaKind) ??
+      item.selectedMetadata;
+    const candidates = annotateAndPrioritizeCandidates(
+      mergeDeduplicatedCandidates([preservedMeta], item.candidates),
+      {
+        mountLookup,
+        mediaKind: item.mediaKind,
+        parsedTitle: item.parsedTitle,
+        parsedYear: item.parsedYear
+      }
+    );
+    let episode = item.episode;
+    if (!metadataGuard?.isAborted() && item.mediaKind === 'tv' && preservedMeta.tvdbId && episode) {
+      episode = await enrichEpisodeTitle(
+        preservedMeta.tvdbId,
+        item.episodeOrder,
+        episode,
+        config.tvdbApiKey,
+        { preferredLanguages, onLog }
+      );
+    }
+    return {
+      ...item,
+      category: item.userOverrides.category
+        ? item.category
+        : resolveCategoryFromMetadata(item.mediaKind, preservedMeta, item.category),
+      episode,
+      candidates,
+      selectedMetadata: preservedMeta
+    };
+  }
+
   const itemDiagnostics: MetadataDiagnostic[] = [];
   const lookupOptions: MetadataLookupOptions = {
     preferredLanguages,
@@ -1109,7 +1329,16 @@ async function resolveSingleItemMetadata(
         itemDiagnostics,
         metadataGuard
       );
-  const selectedMetadata = annotateSelectedMetadata(candidates[0], mountLookup, item.mediaKind);
+  const autoCandidate = isAutoSelectableCandidate(
+    candidates[0],
+    0,
+    item.parsedTitle,
+    item.parsedYear,
+    Boolean(directMatch)
+  )
+    ? candidates[0]
+    : undefined;
+  const selectedMetadata = annotateSelectedMetadata(autoCandidate, mountLookup, item.mediaKind);
   let episode = item.episode;
   if (
     !metadataGuard?.isAborted() &&
@@ -1140,7 +1369,9 @@ async function resolveSingleItemMetadata(
 
   return {
     ...item,
-    category: resolveCategoryFromMetadata(item.mediaKind, selectedMetadata, item.category),
+    category: item.userOverrides?.category
+      ? item.category
+      : resolveCategoryFromMetadata(item.mediaKind, selectedMetadata, item.category),
     episode,
     candidates,
     selectedMetadata,
@@ -1858,19 +2089,28 @@ function mergePreservedCandidatesOnRescan(
   }
   return items.map((item) => {
     const prev = previousItemsByPath.get(normalizePosixRelativePath(item.relativePath));
-    if (!prev || prev.probe.sizeBytes !== item.probe.sizeBytes || prev.candidates.length === 0) {
+    if (
+      !prev ||
+      prev.probe.sizeBytes !== item.probe.sizeBytes ||
+      (prev.mediaKind !== undefined && prev.mediaKind !== item.mediaKind) ||
+      prev.candidates.length === 0
+    ) {
       return item;
     }
     const prevPool = mergeDeduplicatedCandidates(
       prev.selectedMetadata ? [prev.selectedMetadata] : [],
       prev.candidates
     );
-    const merged = mergeDeduplicatedCandidates(item.candidates, prevPool).map(
+    const merged = (
+      item.userOverrides?.selectedMetadata && item.selectedMetadata
+        ? mergeDeduplicatedCandidates([item.selectedMetadata], item.candidates, prevPool)
+        : mergeDeduplicatedCandidates(item.candidates, prevPool)
+    ).map(
       (candidate) => annotateSelectedMetadata(candidate, mountLookup, item.mediaKind) ?? candidate
     );
     const selectedMetadata = item.selectedMetadata
-      ? annotateSelectedMetadata(merged[0], mountLookup, item.mediaKind)
-      : item.selectedMetadata;
+      ? annotateSelectedMetadata(item.selectedMetadata, mountLookup, item.mediaKind)
+      : undefined;
     return {
       ...item,
       candidates: merged,
@@ -1946,21 +2186,172 @@ function hydrateAutoDownloadedSubtitles(
   return changed ? nextSubs : item.externalSubtitles;
 }
 
+function mergeRestoredExternalSubtitleOrder(
+  savedOrder: readonly string[],
+  validExternalNames: ReadonlySet<string>
+): readonly string[] {
+  const kept = savedOrder.filter((name) => validExternalNames.has(name));
+  const keptSet = new Set(kept);
+  const appended: string[] = [];
+  for (const name of validExternalNames) {
+    if (!keptSet.has(name)) {
+      appended.push(name);
+    }
+  }
+  return [...kept, ...appended];
+}
+
+export function buildItemManualOverridePayload(item: ScannedItem): ItemManualOverridePayload {
+  return {
+    mediaKind: item.mediaKind,
+    category: item.category,
+    selectedMetadata: item.selectedMetadata ?? null,
+    candidates: [...item.candidates],
+    edition: item.edition ?? null,
+    episodeOrder: item.episodeOrder,
+    include: item.include,
+    userOverrides: item.userOverrides
+  };
+}
+
+function buildManualOverrideFromItem(item: ScannedItem): ItemManualOverridePayload | null {
+  const overrides = item.userOverrides;
+  if (!overrides?.mediaKind && !overrides?.category && !overrides?.selectedMetadata) {
+    return null;
+  }
+  return buildItemManualOverridePayload(item);
+}
+
+function restoreManualItemOverrides(
+  item: ScannedItem,
+  baseNoExt: string,
+  validPrevManual: ScannedItem | undefined,
+  validDbManual: ItemManualOverridePayload | undefined,
+  corroboratedEpisode?: number
+): ScannedItem {
+  const manualSource: ItemManualOverridePayload | null = validPrevManual
+    ? (buildManualOverrideFromItem(validPrevManual) ?? {
+        edition: validPrevManual.edition ?? null,
+        episodeOrder: validPrevManual.episodeOrder,
+        include: validPrevManual.include
+      })
+    : (validDbManual ?? null);
+
+  if (!manualSource) {
+    return item;
+  }
+  const restoredKind = manualSource.mediaKind ?? item.mediaKind;
+  let restoredTitle = item.parsedTitle;
+  let restoredYear = item.parsedYear;
+  let restoredEpisode = item.episode;
+  if (restoredKind !== item.mediaKind) {
+    const derived = deriveItemTitleAndEpisode({
+      relativePath: item.relativePath,
+      fileNameNoExt: baseNoExt,
+      mediaKind: restoredKind,
+      corroboratedEpisode
+    });
+    restoredTitle = derived.parsedTitle;
+    restoredYear = derived.parsedYear;
+    restoredEpisode = derived.episode;
+  }
+  return {
+    ...item,
+    mediaKind: restoredKind,
+    category: manualSource.category ?? item.category,
+    parsedTitle: restoredTitle,
+    parsedYear: restoredYear,
+    episode: restoredEpisode,
+    edition:
+      manualSource.edition !== undefined ? (manualSource.edition ?? undefined) : item.edition,
+    episodeOrder: manualSource.episodeOrder ?? item.episodeOrder,
+    include: manualSource.include ?? item.include,
+    selectedMetadata:
+      manualSource.selectedMetadata !== undefined
+        ? (manualSource.selectedMetadata ?? undefined)
+        : item.selectedMetadata,
+    candidates: manualSource.candidates ?? item.candidates,
+    userOverrides: manualSource.userOverrides ?? item.userOverrides
+  };
+}
+
+function applySavedTrackAndSubtitleSelection(
+  baseTrackSelection: ScannedItem['trackSelection'],
+  saved: ScannedItem['trackSelection'],
+  nextExternalSubtitles: readonly ExternalSubtitleFile[],
+  probeSubtitleStreams: ScannedItem['probe']['subtitleStreams']
+): ScannedItem['trackSelection'] {
+  const validInternalOrders = new Set(probeSubtitleStreams.map((s) => s.streamOrder));
+  const validExternalNames = new Set(nextExternalSubtitles.map((s) => s.path));
+  const restoredInternalSubtitles = saved.includedInternalSubtitles.filter((ord) =>
+    validInternalOrders.has(ord)
+  );
+  const restoredExternalOrder = mergeRestoredExternalSubtitleOrder(
+    saved.externalSubtitleOrder,
+    validExternalNames
+  );
+
+  let updated = baseTrackSelection;
+  if (saved.audioFilterCustomized) {
+    const merged = buildMergedTrackSelection(updated, saved);
+    updated = {
+      ...merged,
+      subtitlesCustomized: saved.subtitlesCustomized ?? merged.subtitlesCustomized,
+      includedInternalSubtitles: restoredInternalSubtitles,
+      externalSubtitleOrder: restoredExternalOrder
+    };
+  } else if (saved.subtitlesCustomized) {
+    updated = {
+      ...updated,
+      subtitleMergeMode: saved.subtitleMergeMode,
+      subtitlesCustomized: true,
+      includedInternalSubtitles: restoredInternalSubtitles,
+      externalSubtitleOrder: restoredExternalOrder,
+      skipAutoSubtitles: saved.skipAutoSubtitles ?? updated.skipAutoSubtitles
+    };
+  } else if (saved.skipAutoSubtitles !== undefined) {
+    updated = {
+      ...updated,
+      skipAutoSubtitles: saved.skipAutoSubtitles
+    };
+  }
+  if (saved.audioNormalization) {
+    updated = {
+      ...updated,
+      audioNormalization: saved.audioNormalization
+    };
+  }
+  return updated;
+}
+
 function preserveUserTrackSelectionsOnRescan(
   items: readonly ScannedItem[],
   config: Pick<AppConfig, 'inputDir' | 'configDir'>,
   previousItemsByPath?: ReadonlyMap<string, ScannedItem>,
   persistedTrackOverrides?: ReadonlyMap<string, ItemTrackOverride>,
-  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>
-): { readonly items: readonly ScannedItem[]; readonly touchedPaths: readonly string[] } {
+  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>,
+  persistedManualOverrides?: ReadonlyMap<string, ItemManualOverride>
+): {
+  readonly items: readonly ScannedItem[];
+  readonly touchedPaths: readonly string[];
+  readonly touchedManualPaths: readonly string[];
+} {
   if (
     (!previousItemsByPath || previousItemsByPath.size === 0) &&
     (!persistedTrackOverrides || persistedTrackOverrides.size === 0) &&
-    (!persistedAutoSubtitles || persistedAutoSubtitles.size === 0)
+    (!persistedAutoSubtitles || persistedAutoSubtitles.size === 0) &&
+    (!persistedManualOverrides || persistedManualOverrides.size === 0)
   ) {
-    return { items, touchedPaths: [] };
+    return { items, touchedPaths: [], touchedManualPaths: [] };
   }
   const touchedPaths: string[] = [];
+  const touchedManualPaths: string[] = [];
+  const siblingEpisodes = buildSiblingAnimeEpisodeMap(
+    items.map((i) => ({
+      name: i.fileName,
+      parentPath: path.dirname(i.sourcePath)
+    }))
+  );
   const nextItems = items.map((item) => {
     const nextExternalSubtitles = hydrateAutoDownloadedSubtitles(
       item,
@@ -1977,60 +2368,59 @@ function preserveUserTrackSelectionsOnRescan(
         ? dbOverride.trackSelection
         : undefined;
     const saved = validPrev ?? validDb;
-    if (!saved) {
-      return nextExternalSubtitles === item.externalSubtitles
-        ? item
-        : { ...item, externalSubtitles: nextExternalSubtitles };
-    }
     if (validDb) {
       touchedPaths.push(relKey);
     }
 
-    let updatedTrackSelection = item.trackSelection;
-    if (saved.audioFilterCustomized) {
-      const merged = buildMergedTrackSelection(updatedTrackSelection, saved);
-      const validInternalOrders = new Set(item.probe.subtitleStreams.map((s) => s.streamOrder));
-      const validExternalNames = new Set(nextExternalSubtitles.map((s) => s.path));
-      updatedTrackSelection = {
-        ...merged,
-        includedInternalSubtitles: saved.includedInternalSubtitles.filter((ord) =>
-          validInternalOrders.has(ord)
-        ),
-        externalSubtitleOrder: saved.externalSubtitleOrder.filter((name) =>
-          validExternalNames.has(name)
+    const updatedTrackSelection = saved
+      ? applySavedTrackAndSubtitleSelection(
+          item.trackSelection,
+          saved,
+          nextExternalSubtitles,
+          item.probe.subtitleStreams
         )
-      };
-    } else if (saved.skipAutoSubtitles !== undefined) {
-      updatedTrackSelection = {
-        ...updatedTrackSelection,
-        skipAutoSubtitles: saved.skipAutoSubtitles
-      };
-    }
-    if (saved.audioNormalization) {
-      updatedTrackSelection = {
-        ...updatedTrackSelection,
-        audioNormalization: saved.audioNormalization
-      };
-    }
-    if (
-      updatedTrackSelection === item.trackSelection &&
-      nextExternalSubtitles === item.externalSubtitles
-    ) {
-      return item;
+      : item.trackSelection;
+
+    const validPrevManual =
+      prev && prev.probe.sizeBytes === item.probe.sizeBytes ? prev : undefined;
+    const dbManual = persistedManualOverrides?.get(relKey);
+    const validDbManual =
+      dbManual && dbManual.sizeBytes === item.probe.sizeBytes ? dbManual.payload : undefined;
+    if (validDbManual) {
+      touchedManualPaths.push(relKey);
     }
 
     const baseNoExt = path.basename(item.fileName, path.extname(item.fileName));
-    const tags = extractPlexTags(baseNoExt, item.probe, {
-      trackSelection: updatedTrackSelection
-    });
-    return {
-      ...item,
-      externalSubtitles: nextExternalSubtitles,
-      trackSelection: updatedTrackSelection,
-      tags
-    };
+    const tags =
+      updatedTrackSelection === item.trackSelection
+        ? item.tags
+        : extractPlexTags(baseNoExt, item.probe, {
+            trackSelection: updatedTrackSelection
+          });
+
+    const nextItem: ScannedItem =
+      updatedTrackSelection === item.trackSelection &&
+      nextExternalSubtitles === item.externalSubtitles
+        ? item
+        : {
+            ...item,
+            externalSubtitles: nextExternalSubtitles,
+            trackSelection: updatedTrackSelection,
+            tags
+          };
+
+    const corroboratedEp = siblingEpisodes.get(
+      path.join(path.dirname(item.sourcePath), item.fileName)
+    );
+    return restoreManualItemOverrides(
+      nextItem,
+      baseNoExt,
+      validPrevManual,
+      validDbManual,
+      corroboratedEp
+    );
   });
-  return { items: nextItems, touchedPaths };
+  return { items: nextItems, touchedPaths, touchedManualPaths };
 }
 
 export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): Promise<void> {
@@ -2066,15 +2456,23 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
         }
       }
     );
-    const { items: restoredScanned, touchedPaths } = preserveUserTrackSelectionsOnRescan(
+    const {
+      items: restoredScanned,
+      touchedPaths,
+      touchedManualPaths
+    } = preserveUserTrackSelectionsOnRescan(
       rawScanned,
       options.config,
       options.previousItemsByPath,
       options.persistedTrackOverrides,
-      options.persistedAutoSubtitles
+      options.persistedAutoSubtitles,
+      options.persistedManualOverrides
     );
     if (touchedPaths.length > 0) {
       options.onTouchTrackOverrides?.(touchedPaths);
+    }
+    if (touchedManualPaths.length > 0) {
+      options.onTouchManualOverrides?.(touchedManualPaths);
     }
     if (options.isCancelled()) {
       options.onCancelledItems(restoredScanned);

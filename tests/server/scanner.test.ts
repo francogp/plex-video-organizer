@@ -11,6 +11,7 @@ import {
   type MediaProbeSummary
 } from '../../src/domain/types.ts';
 import {
+  deriveItemTitleAndEpisode,
   enrichItemsWithAudioAnalysis,
   scanInputDirectory
 } from '../../src/server/services/scanner.ts';
@@ -1051,6 +1052,77 @@ describe('scanner', () => {
         'Clip.vob',
         'Malcolm - s04e03 - Family Reunion.mpg'
       ]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects anime absolute episode numbering (- 01, Ep.12, sibling batches) without false positives on movies', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-anime-'));
+    try {
+      const gasarakiDir = path.join(tmpDir, 'Gasaraki (1998) VOSTFR (ATX) 720p AAC x265-GundamGuy');
+      await fs.mkdir(gasarakiDir, { recursive: true });
+      await fs.writeFile(
+        path.join(gasarakiDir, 'Gasaraki (1998) - 01 VOSTFR TV (ATX) 720p AAC x265-GundamGuy.mkv'),
+        'v'
+      );
+      await fs.writeFile(
+        path.join(gasarakiDir, 'Gasaraki (1998) - 02 VOSTFR TV (ATX) 720p AAC x265-GundamGuy.mkv'),
+        'v'
+      );
+      await fs.writeFile(path.join(tmpDir, '[SubsPlease] Frieren - 01 (1080p).mkv'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Show Ep.12 Final.mkv'), 'v');
+
+      // Negative movie cases that must stay mediaKind === 'movie'
+      await fs.writeFile(path.join(tmpDir, '2001 - A Space Odyssey (1968).mkv'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Mad Max 2 - The Road Warrior (1981).mkv'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Kill Bill - Vol 1 (2003).mkv'), 'v');
+      await fs.writeFile(path.join(tmpDir, 'Something - 12 Angry Men (1957).mkv'), 'v');
+
+      const items = await scanInputDirectory(tmpDir, async () => MOCK_PROBE);
+      const byName = new Map(items.map((i) => [i.fileName, i]));
+
+      const ep1 = byName.get('Gasaraki (1998) - 01 VOSTFR TV (ATX) 720p AAC x265-GundamGuy.mkv');
+      const ep2 = byName.get('Gasaraki (1998) - 02 VOSTFR TV (ATX) 720p AAC x265-GundamGuy.mkv');
+      expect(ep1?.mediaKind).toBe('tv');
+      expect(ep1?.parsedTitle).toBe('Gasaraki');
+      expect(ep1?.parsedYear).toBe(1998);
+      expect(ep1?.episode).toMatchObject({ seasonNumber: 1, episodeStart: 1 });
+      expect(ep2?.mediaKind).toBe('tv');
+      expect(ep2?.episode).toMatchObject({ seasonNumber: 1, episodeStart: 2 });
+
+      const frieren = byName.get('[SubsPlease] Frieren - 01 (1080p).mkv');
+      expect(frieren?.mediaKind).toBe('tv');
+      expect(frieren?.parsedTitle).toBe('[SubsPlease] Frieren');
+      expect(frieren?.episode).toMatchObject({ seasonNumber: 1, episodeStart: 1 });
+
+      const epWord = byName.get('Show Ep.12 Final.mkv');
+      expect(epWord?.mediaKind).toBe('tv');
+      expect(epWord?.parsedTitle).toBe('Show');
+      expect(epWord?.episode).toMatchObject({ seasonNumber: 1, episodeStart: 12 });
+
+      for (const movieName of [
+        '2001 - A Space Odyssey (1968).mkv',
+        'Mad Max 2 - The Road Warrior (1981).mkv',
+        'Kill Bill - Vol 1 (2003).mkv',
+        'Something - 12 Angry Men (1957).mkv'
+      ]) {
+        const movie = byName.get(movieName);
+        expect(movie?.mediaKind).toBe('movie');
+        expect(movie?.episode).toBeUndefined();
+      }
+
+      // deriveItemTitleAndEpisode skips generic wrapper and season folders
+      const derived = deriveItemTitleAndEpisode({
+        relativePath: path.join('Anime', 'Gasaraki (1998)', 'Season 01', 'Gasaraki - 05.mkv'),
+        fileNameNoExt: 'Gasaraki - 05',
+        mediaKind: 'tv'
+      });
+      expect(derived).toMatchObject({
+        parsedTitle: 'Gasaraki',
+        parsedYear: 1998,
+        episode: { seasonNumber: 1, episodeStart: 5 }
+      });
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

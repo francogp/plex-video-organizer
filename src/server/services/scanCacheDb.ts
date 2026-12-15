@@ -16,6 +16,7 @@ import {
 import {
   EtaChannelProfileSchema,
   EtaWorkTypeSchema,
+  ItemManualOverridePayloadSchema,
   SubtitleProviderIdSchema,
   SubtitleSyncReportSchema,
   asItemId,
@@ -27,6 +28,7 @@ import {
   type EtaChannelProfile,
   type EtaWorkType,
   type ItemId,
+  type ItemManualOverridePayload,
   type JobId,
   type LogLevel,
   type MediaProbeSummary,
@@ -166,6 +168,13 @@ export interface PersistedSubtitleProviderState {
   readonly updatedAt: number;
 }
 
+export interface ItemManualOverride {
+  readonly relativePath: string;
+  readonly sizeBytes: number;
+  readonly payload: ItemManualOverridePayload;
+  readonly updatedAt: number;
+}
+
 const MIGRATION_ETA_SAMPLES = '20261116195000_add_eta_samples_table';
 const MIGRATION_SERVER_LOGS = '20261117201500_add_server_logs_table';
 const MIGRATION_ITEM_TRACK_OVERRIDES = '20261210220000_add_item_track_overrides_table';
@@ -174,6 +183,7 @@ const MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH =
   '20261212160000_refresh_probe_cache_for_pix_fmt_bit_depth';
 const MIGRATION_SUBTITLE_PROVIDER_STATE = '20261213010000_add_subtitle_provider_state_table';
 const MIGRATION_SUBTITLE_SYNC_CACHE = '20261213230000_add_subtitle_sync_cache_table';
+const MIGRATION_ITEM_MANUAL_OVERRIDES = '20261214223000_add_manual_overrides_column';
 
 interface MigrationSpec {
   readonly id: string;
@@ -336,6 +346,12 @@ const MIGRATIONS: readonly MigrationSpec[] = [
       CREATE INDEX IF NOT EXISTS idx_subtitle_sync_cache_updated_at
         ON subtitle_sync_cache(updated_at);
     `
+  },
+  {
+    id: MIGRATION_ITEM_MANUAL_OVERRIDES,
+    upSql: `
+      ALTER TABLE item_track_overrides ADD COLUMN manual_overrides_json TEXT;
+    `
   }
 ];
 
@@ -409,6 +425,10 @@ export class ScanCacheDb {
   readonly #touchTrackOverrideStmt: Statement;
   readonly #deleteTrackOverrideStmt: Statement;
   readonly #pruneTrackOverridesStmt: Statement;
+  readonly #getAllManualOverridesStmt: Statement;
+  readonly #upsertManualOverrideStmt: Statement;
+  readonly #clearManualOverrideStmt: Statement;
+  readonly #pruneEmptyManualOverrideStmt: Statement;
   readonly #getSubtitleSyncCacheStmt: Statement;
   readonly #upsertSubtitleSyncCacheStmt: Statement;
   readonly #deleteSubtitleSyncCacheStmt: Statement;
@@ -530,6 +550,23 @@ export class ScanCacheDb {
     );
     this.#pruneTrackOverridesStmt = this.#db.prepare(
       'DELETE FROM item_track_overrides WHERE updated_at < ?'
+    );
+    this.#getAllManualOverridesStmt = this.#db.prepare(
+      'SELECT relative_path, size_bytes, manual_overrides_json, updated_at FROM item_track_overrides WHERE manual_overrides_json IS NOT NULL'
+    );
+    this.#upsertManualOverrideStmt = this.#db.prepare(`
+      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, manual_overrides_json, updated_at)
+      VALUES (?, ?, '', ?, ?)
+      ON CONFLICT(relative_path) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        manual_overrides_json = excluded.manual_overrides_json,
+        updated_at = excluded.updated_at
+    `);
+    this.#clearManualOverrideStmt = this.#db.prepare(
+      'UPDATE item_track_overrides SET manual_overrides_json = NULL WHERE relative_path = ?'
+    );
+    this.#pruneEmptyManualOverrideStmt = this.#db.prepare(
+      "DELETE FROM item_track_overrides WHERE relative_path = ? AND track_selection_json = '' AND manual_overrides_json IS NULL"
     );
     this.#getSubtitleSyncCacheStmt = this.#db.prepare(`
       SELECT report_json FROM subtitle_sync_cache
@@ -1328,6 +1365,9 @@ export class ScanCacheDb {
       readonly updated_at: number;
     }>;
     for (const row of rows) {
+      if (!row.track_selection_json) {
+        continue;
+      }
       try {
         const parsed = JSON.parse(row.track_selection_json) as TrackSelection;
         if (parsed && typeof parsed === 'object' && Array.isArray(parsed.audioTracks)) {
@@ -1390,6 +1430,70 @@ export class ScanCacheDb {
   public deleteItemTrackOverrides(relativePaths: readonly string[]): void {
     this.#runWriteBatch(relativePaths, (relPath) => {
       this.#deleteTrackOverrideStmt.run(relPath);
+    });
+  }
+
+  /** Returns all persisted per-item manual overrides validated by Valibot schema. */
+  public getAllItemManualOverrides(): Map<string, ItemManualOverride> {
+    const out = new Map<string, ItemManualOverride>();
+    if (this.#closed) {
+      return out;
+    }
+    const rows = this.#getAllManualOverridesStmt.all() as Array<{
+      readonly relative_path: string;
+      readonly size_bytes: number;
+      readonly manual_overrides_json: string;
+      readonly updated_at: number;
+    }>;
+    for (const row of rows) {
+      try {
+        const parsedJson: unknown = JSON.parse(row.manual_overrides_json);
+        const parsed = v.safeParse(ItemManualOverridePayloadSchema, parsedJson);
+        if (parsed.success) {
+          out.set(row.relative_path, {
+            relativePath: row.relative_path,
+            sizeBytes: row.size_bytes,
+            payload: parsed.output,
+            updatedAt: row.updated_at
+          });
+        } else {
+          console.warn(`Ignoring corrupt manual override row for ${row.relative_path}.`);
+        }
+      } catch {
+        console.warn(`Ignoring unparseable manual override row for ${row.relative_path}.`);
+      }
+    }
+    return out;
+  }
+
+  /** Persists per-item manual overrides inside a single transaction, preserving track selections. */
+  public upsertItemManualOverrides(
+    entries: readonly Omit<ItemManualOverride, 'updatedAt'>[],
+    nowMs: number = nowEpochMs()
+  ): void {
+    this.#runWriteBatch(entries, (entry) => {
+      this.#upsertManualOverrideStmt.run(
+        entry.relativePath,
+        entry.sizeBytes,
+        JSON.stringify(entry.payload),
+        nowMs
+      );
+    });
+  }
+
+  /** Refreshes updated_at for matched manual overrides during rescan so active files are not pruned. */
+  public touchItemManualOverrides(
+    relativePaths: readonly string[],
+    nowMs: number = nowEpochMs()
+  ): void {
+    this.touchItemTrackOverrides(relativePaths, nowMs);
+  }
+
+  /** Clears manual overrides for the given paths, deleting rows that also lack track overrides. */
+  public deleteItemManualOverrides(relativePaths: readonly string[]): void {
+    this.#runWriteBatch(relativePaths, (relPath) => {
+      this.#clearManualOverrideStmt.run(relPath);
+      this.#pruneEmptyManualOverrideStmt.run(relPath);
     });
   }
 

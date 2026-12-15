@@ -5,6 +5,7 @@ import {
   type MetadataLookupOptions
 } from '../../../domain/types.ts';
 import { HTTP_TOO_MANY_REQUESTS } from '../apiRateLimitGuard.ts';
+import { hasPlausibleTitleMatch, normalizeTitleForCollision } from '../libraryCollision.ts';
 import {
   BaseMetadataProvider,
   hasAnimationMetadata,
@@ -32,12 +33,12 @@ class ImdbSuggestionProvider extends BaseMetadataProvider {
     const normalized = query.toLowerCase().replaceAll(/[^a-z0-9]/g, '_');
     const firstChar = normalized[0] ?? 'a';
     const url = `https://v3.sg.media-imdb.com/suggestion/${encodeURIComponent(firstChar)}/${encodeURIComponent(query)}.json`;
-    return this.fetchAndParse(url, undefined, (raw) => this.#parseSearch(raw), fetchImpl, {
+    return this.fetchAndParse(url, undefined, (raw) => this.#parseSearch(raw, query), fetchImpl, {
       onLog
     });
   }
 
-  #parseSearch(raw: unknown): MetadataCandidate[] {
+  #parseSearch(raw: unknown, query: string): MetadataCandidate[] {
     const record = this.assertRecord(raw, 'IMDb suggestion root');
     if (record.d === undefined) {
       if (typeof record.v === 'number' || typeof record.q === 'string') {
@@ -49,6 +50,8 @@ class ImdbSuggestionProvider extends BaseMetadataProvider {
     const items = this.assertArray(record.d, 'IMDb suggestion "d"');
     const candidates: MetadataCandidate[] = [];
     const seenIds = new Set<string>();
+    const normalizedQuery = normalizeTitleForCollision(query);
+    let hasDiscardedExactSeriesMatch = false;
     let recognizedShapeCount = 0;
 
     for (const rawItem of items) {
@@ -65,9 +68,16 @@ class ImdbSuggestionProvider extends BaseMetadataProvider {
         continue;
       }
       if (qid && qid !== 'movie' && qid !== 'tvMovie') {
+        if (
+          (qid === 'tvSeries' || qid === 'tvMiniSeries') &&
+          normalizedQuery.length > 0 &&
+          normalizeTitleForCollision(title) === normalizedQuery
+        ) {
+          hasDiscardedExactSeriesMatch = true;
+        }
         continue;
       }
-      if (seenIds.has(id)) {
+      if (seenIds.has(id) || candidates.length >= MAX_CANDIDATES) {
         continue;
       }
       seenIds.add(id);
@@ -77,15 +87,14 @@ class ImdbSuggestionProvider extends BaseMetadataProvider {
         imdbId: asImdbId(id),
         source: 'imdb'
       });
-      if (candidates.length >= MAX_CANDIDATES) {
-        break;
-      }
     }
 
     if (items.length > 0 && recognizedShapeCount === 0) {
       throw this.schemaError('IMDb suggestion items missing "id" and "l" fields');
     }
-    return candidates;
+    return hasDiscardedExactSeriesMatch
+      ? candidates.filter((cand) => hasPlausibleTitleMatch(query, cand.title))
+      : candidates;
   }
 }
 

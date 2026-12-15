@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vite-plus/test';
 // @vitest-environment happy-dom
-import { reactive } from 'vue';
+import { nextTick, reactive } from 'vue';
 
 import {
   useOrganizerWorkflow,
@@ -337,5 +337,19 @@ describe('useOrganizerWorkflow', () => {
 
     await wf.handleFixVerifierSelected();
     expect(store.fixVerifier).toHaveBeenCalledWith([vId], { [vId]: 'ignore' });
+
+    // SSE update with same conflict signature must preserve verifierConflictResolutions & open modal
+    wf.handleResolveVerifierConflict(entry);
+    expect(wf.verifierConflictsOpen.value).toBe(true);
+    state.verifierEntries = [{ ...entry }];
+    await nextTick();
+    expect(wf.verifierConflictResolutions.value[vId]).toBe('ignore');
+    expect(wf.verifierConflictsOpen.value).toBe(true);
+
+    // SSE update removing the entry closes the modal and prunes the resolution
+    state.verifierEntries = [];
+    await nextTick();
+    expect(wf.verifierConflictResolutions.value[vId]).toBeUndefined();
+    expect(wf.verifierConflictsOpen.value).toBe(false);
   });
 });

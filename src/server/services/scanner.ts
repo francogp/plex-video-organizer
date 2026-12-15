@@ -64,11 +64,18 @@ const SEASON_FOLDER_REGEX = /\b(?:season|temporada|specials)\s*(\d{0,2})\b/i;
 const STANDALONE_SEASON_REGEX = /(?:^|[\s._-])s\d{1,2}(?=$|[\s._-])/i;
 const SXXEXX_REGEX = /\bs(\d{1,2})e(\d{1,3})(?:-?e(\d{1,3}))?\b/i;
 const NXNN_REGEX = /(?:^|[\s._-])(\d{1,2})x(\d{2,3})(?=$|[\s._-])/i;
+const EPISODE_WORD_REGEX = /\bep(?:isode)?\.?\s*(\d{1,3})(?:v\d)?\b/i;
+const ANIME_DASH_EPISODE_REGEX = /\s-\s+(\d{2,3})(?:v\d)?(?=$|[\s._[(-])/i;
+const PRE_DASH_NON_EPISODE_REGEX = /\b(?:part|disc|cd|vol)\.?\s*$/i;
+const ANIME_TAIL_DELIM_REGEX = /^(?:v\d)?(?:$|[\s._]*[[(-]|[\s._]+(?:vostfr|tv|bd|ova|raw)\b)/i;
+const SIBLING_ANIME_DASH_REGEX = /^(.+?)\s-\s+(\d{1,3})(?:v\d)?(?=$|[\s._[(-])/;
+const GENERIC_WRAPPER_DIR_RE =
+  /^(?:anime|series|tv|tv[\s._-]*shows?|movies?|peliculas?|animated[\s._-]*(?:series|movies?)|input|downloads?)$/i;
 const DATE_YMD_REGEX = /(?:^|[\s._-])(\d{4})[-.\s](\d{2})[-.\s](\d{2})(?=$|[\s._-])/;
 const DATE_DMY_REGEX = /(?:^|[\s._-])(\d{2})[-.\s](\d{2})[-.\s](\d{4})(?=$|[\s._-])/;
 const YEAR_REGEX = /\b(19\d{2}|20\d{2})\b/;
 const RELEASE_MARKER_REGEX =
-  /(?:^|[\s._-])(?:2160p|1080p|720p|480p|4k|uhd|hdr\d*|bluray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|remux|uncensored|x264|x265|h\.?264|h\.?265|hevc|av1|aac\d*(?:\.\d)?|ac3|eac3|dts|flac|dual|multi|esub|subbed|proper|repack|complete)(?=$|[\s._-])/i;
+  /(?:^|[\s._-])(?:2160p|1080p|720p|480p|4k|uhd|hdr\d*|bluray|bdrip|bd|brrip|web-?dl|webrip|hdtv|dvdrip|remux|uncensored|vostfr|ova|raw|x264|x265|h\.?264|h\.?265|hevc|av1|aac\d*(?:\.\d)?|ac3|eac3|dts|flac|dual|multi|esub|subbed|proper|repack|complete)(?=$|[\s._-])/i;
 const INLINE_EXTRA_REGEX = new RegExp(`-(?:${PLEX_INLINE_EXTRA_SUFFIXES.join('|')})\\d*$`, 'i');
 const MICRODVD_TEXT_REGEX = /^\{\d+\}\{\d+\}/;
 const SAMPLE_SNIFF_BYTES = 128;
@@ -495,10 +502,60 @@ async function collectExternalSubtitles(
   return results;
 }
 
+export function buildSiblingAnimeEpisodeMap(
+  candidateEntries: readonly { readonly name: string; readonly parentPath: string }[]
+): ReadonlyMap<string, number> {
+  const groups = new Map<string, Array<{ readonly fullPath: string; readonly epNum: number }>>();
+  for (const entry of candidateEntries) {
+    const baseNoExt = path.basename(entry.name, path.extname(entry.name));
+    const match = SIBLING_ANIME_DASH_REGEX.exec(baseNoExt);
+    if (!match?.[1] || !match[2]) {
+      continue;
+    }
+    const normalizedPrefix = match[1].toLowerCase().replaceAll(/[._]+/g, ' ').trim();
+    if (!normalizedPrefix) {
+      continue;
+    }
+    const epNum = Number(match[2]);
+    const key = `${entry.parentPath}::${normalizedPrefix}`;
+    const list = groups.get(key) ?? [];
+    list.push({ fullPath: path.join(entry.parentPath, entry.name), epNum });
+    groups.set(key, list);
+  }
+
+  const out = new Map<string, number>();
+  for (const list of groups.values()) {
+    const distinctEps = new Set(list.map((item) => item.epNum));
+    if (distinctEps.size < 2) {
+      continue;
+    }
+    for (const item of list) {
+      out.set(item.fullPath, item.epNum);
+    }
+  }
+  return out;
+}
+
+function resolveFolderSeasonNumber(relativePath: string): number | undefined {
+  const segments = path.dirname(relativePath).split(path.sep);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (!seg) {
+      continue;
+    }
+    const seasonMatch = SEASON_FOLDER_REGEX.exec(seg);
+    if (seasonMatch) {
+      return seg.toLowerCase().includes('special') ? 0 : Number(seasonMatch[1] || '1');
+    }
+  }
+  return undefined;
+}
+
 function parseEpisodeInfo(
   relativePath: string,
   fileNameNoExt: string,
-  plexmatchSeason?: number
+  plexmatchSeason?: number,
+  corroboratedEpisode?: number
 ): EpisodeInfo | undefined {
   const sxxExx = SXXEXX_REGEX.exec(fileNameNoExt);
   if (sxxExx?.[1] && sxxExx[2]) {
@@ -539,24 +596,112 @@ function parseEpisodeInfo(
     };
   }
 
-  const segments = path.dirname(relativePath).split(path.sep);
-  for (let i = segments.length - 1; i >= 0; i -= 1) {
-    const seg = segments[i];
-    if (!seg) {
-      continue;
-    }
-    const seasonMatch = SEASON_FOLDER_REGEX.exec(seg);
-    if (seasonMatch) {
-      const seasonNum = seg.toLowerCase().includes('special') ? 0 : Number(seasonMatch[1] || '1');
+  const folderSeason = resolveFolderSeasonNumber(relativePath);
+  const splitPart = extractSplitPart(fileNameNoExt);
+
+  const epWord = EPISODE_WORD_REGEX.exec(fileNameNoExt);
+  if (epWord?.[1]) {
+    return {
+      seasonNumber: plexmatchSeason ?? folderSeason ?? 1,
+      episodeStart: Number(epWord[1]),
+      splitPart
+    };
+  }
+
+  const dashEp = ANIME_DASH_EPISODE_REGEX.exec(fileNameNoExt);
+  if (dashEp?.[1]) {
+    const beforeDash = fileNameNoExt.slice(0, dashEp.index);
+    const afterEp = fileNameNoExt.slice(dashEp.index + dashEp[0].length);
+    if (
+      !PRE_DASH_NON_EPISODE_REGEX.test(beforeDash) &&
+      (ANIME_TAIL_DELIM_REGEX.test(afterEp) ||
+        RELEASE_MARKER_REGEX.test(afterEp) ||
+        corroboratedEpisode !== undefined)
+    ) {
       return {
-        seasonNumber: plexmatchSeason ?? seasonNum,
-        episodeStart: 1,
-        splitPart: extractSplitPart(fileNameNoExt)
+        seasonNumber: plexmatchSeason ?? folderSeason ?? 1,
+        episodeStart: Number(dashEp[1]),
+        splitPart
       };
     }
   }
 
+  if (corroboratedEpisode !== undefined) {
+    return {
+      seasonNumber: plexmatchSeason ?? folderSeason ?? 1,
+      episodeStart: corroboratedEpisode,
+      splitPart
+    };
+  }
+
+  if (folderSeason !== undefined) {
+    return {
+      seasonNumber: plexmatchSeason ?? folderSeason,
+      episodeStart: 1,
+      splitPart
+    };
+  }
+
   return undefined;
+}
+
+function pickSeriesTitleSegment(dirSegments: readonly string[]): string | undefined {
+  for (let i = dirSegments.length - 1; i >= 0; i -= 1) {
+    const seg = dirSegments[i];
+    if (!seg || SEASON_FOLDER_REGEX.test(seg) || GENERIC_WRAPPER_DIR_RE.test(seg.trim())) {
+      continue;
+    }
+    return seg;
+  }
+  return undefined;
+}
+
+/** Derives parsed title, year, and episode metadata for a given mediaKind. */
+export function deriveItemTitleAndEpisode(input: {
+  readonly relativePath: string;
+  readonly fileNameNoExt: string;
+  readonly mediaKind: MediaKind;
+  readonly plexmatchTitle?: string;
+  readonly plexmatchYear?: number;
+  readonly plexmatchSeason?: number;
+  readonly corroboratedEpisode?: number;
+}): {
+  readonly parsedTitle: string;
+  readonly parsedYear?: number;
+  readonly episode?: EpisodeInfo;
+} {
+  const dirSegments = path
+    .dirname(input.relativePath)
+    .split(path.sep)
+    .filter((s) => s && s !== '.');
+  const nameHintSource =
+    input.mediaKind === 'tv'
+      ? (pickSeriesTitleSegment(dirSegments) ?? input.fileNameNoExt)
+      : input.fileNameNoExt;
+  const parsedFromPath = cleanTitleFromName(nameHintSource);
+  const parsedTitle = input.plexmatchTitle ?? parsedFromPath.title;
+  const fallbackFileYear =
+    parsedFromPath.year === undefined && nameHintSource !== input.fileNameNoExt
+      ? cleanTitleFromName(input.fileNameNoExt).year
+      : undefined;
+  const parsedYear = input.plexmatchYear ?? parsedFromPath.year ?? fallbackFileYear;
+
+  if (input.mediaKind === 'movie') {
+    return { parsedTitle, parsedYear, episode: undefined };
+  }
+
+  const parsedEp = parseEpisodeInfo(
+    input.relativePath,
+    input.fileNameNoExt,
+    input.plexmatchSeason,
+    input.corroboratedEpisode
+  );
+  const episode: EpisodeInfo = parsedEp ?? {
+    seasonNumber: input.plexmatchSeason ?? 1,
+    episodeStart: 1,
+    splitPart: extractSplitPart(input.fileNameNoExt)
+  };
+  return { parsedTitle, parsedYear, episode };
 }
 
 export function cleanTitleFromName(rawName: string): {
@@ -569,6 +714,8 @@ export function cleanTitleFromName(rawName: string): {
   const cutCandidates = [
     SXXEXX_REGEX.exec(rawName)?.index,
     NXNN_REGEX.exec(rawName)?.index,
+    EPISODE_WORD_REGEX.exec(rawName)?.index,
+    ANIME_DASH_EPISODE_REGEX.exec(rawName)?.index,
     DATE_YMD_REGEX.exec(rawName)?.index,
     DATE_DMY_REGEX.exec(rawName)?.index,
     SEASON_FOLDER_REGEX.exec(rawName)?.index,
@@ -800,7 +947,8 @@ async function buildScannedItemFromEntry(
   probeFile: ProbeFn,
   plexignoreRules: readonly PlexignoreRule[],
   plexmatchByDir: ReadonlyMap<string, PlexmatchHints>,
-  audioPreferredLanguages?: readonly AudioLanguageCode[]
+  audioPreferredLanguages?: readonly AudioLanguageCode[],
+  corroboratedEpisode?: number
 ): Promise<ScannedItem | null> {
   const paths = resolveCandidateEntryPaths(entry, inputDir, plexignoreRules);
   if (!paths) {
@@ -814,7 +962,7 @@ async function buildScannedItemFromEntry(
   }
 
   const dirHints = resolveCascadedPlexmatchHints(entry.parentPath, inputDir, plexmatchByDir);
-  const parsedEpisode = parseEpisodeInfo(relPath, baseNoExt, dirHints?.season);
+  const parsedEpisode = parseEpisodeInfo(relPath, baseNoExt, dirHints?.season, corroboratedEpisode);
   const episode = applyPlexmatchEpisodeOverride(
     entry.name,
     baseNoExt,
@@ -831,14 +979,16 @@ async function buildScannedItemFromEntry(
     .map((sub) => sub.missingIdxWarning)
     .filter((w): w is string => Boolean(w));
 
-  const nameHintSource = mediaKind === 'tv' && dirSegments[0] ? dirSegments[0] : baseNoExt;
-  const parsedFromPath = cleanTitleFromName(nameHintSource);
-  const parsedTitle = dirHints?.title ?? parsedFromPath.title;
-  const fallbackFileYear =
-    parsedFromPath.year === undefined && nameHintSource !== baseNoExt
-      ? cleanTitleFromName(baseNoExt).year
-      : undefined;
-  const parsedYear = dirHints?.year ?? parsedFromPath.year ?? fallbackFileYear;
+  const derived = deriveItemTitleAndEpisode({
+    relativePath: relPath,
+    fileNameNoExt: baseNoExt,
+    mediaKind,
+    plexmatchTitle: dirHints?.title,
+    plexmatchYear: dirHints?.year,
+    plexmatchSeason: dirHints?.season,
+    corroboratedEpisode
+  });
+  const { parsedTitle, parsedYear } = derived;
 
   const seedCandidate = resolveSeedMetadataCandidate(
     baseNoExt,
@@ -915,6 +1065,7 @@ export async function scanInputDirectory(
   if (candidateEntries.length === 0) {
     return [];
   }
+  const siblingAnimeEpisodes = buildSiblingAnimeEpisodeMap(candidateEntries);
 
   const probeDb = options?.configDir ? await openScanCacheDb(options.configDir) : null;
   const cacheHitPaths = new Set<string>();
@@ -969,7 +1120,8 @@ export async function scanInputDirectory(
         cachedProbeFile,
         plexignoreRules,
         plexmatchByDir,
-        options?.audioPreferredLanguages
+        options?.audioPreferredLanguages,
+        siblingAnimeEpisodes.get(path.join(entry.parentPath, entry.name))
       );
       if (!shouldCancel?.()) {
         if (!item || cacheHitPaths.has(item.sourcePath)) {

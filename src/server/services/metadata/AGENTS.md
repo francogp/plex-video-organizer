@@ -11,6 +11,7 @@ Backend Maintainers.
 - Must operate cleanly without API keys via public IMDb Suggestions and TVmaze fallbacks.
 - `metadataCache.ts` persists entries in the `metadata_cache` SQLite table of `plex-video-organizer.sqlite` (via `scanCacheDb.ts`, which only imports legacy `metadata-cache.json` records when `version === 2` so entries missing `isAnimated` are cleanly invalidated).
 - Metadata providers (`baseMetadataProvider.ts` `hasAnimationMetadata`, `tvdbClient.ts`, `imdbClient.ts`) propagate `isAnimated` onto `MetadataCandidate` for automatic animated library classification.
+- `ImdbSuggestionProvider.#parseSearch` scans all raw entries in `d` before `MAX_CANDIDATES` truncation; when a discarded `tvSeries`/`tvMiniSeries` item matches `normalizeTitleForCollision(query)` exactly, remaining `movie`/`tvMovie` candidates are filtered through `hasPlausibleTitleMatch(query, candidate.title)` to suppress unrelated phonetic suggestions.
 
 ## Key Files
 

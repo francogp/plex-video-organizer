@@ -360,6 +360,18 @@ export interface PlexTagContext {
   readonly audioNormalization?: AudioNormalizationConfig;
 }
 
+const MetadataCandidateSchema = v.object({
+  title: v.string(),
+  year: v.optional(v.number()),
+  imdbId: v.optional(v.custom<ImdbId>((val) => typeof val === 'string' && /^tt\d+$/i.test(val))),
+  tvdbId: v.optional(v.custom<TvdbId>((val) => typeof val === 'string' && /^\d+$/.test(val))),
+  tmdbId: v.optional(v.custom<TmdbId>((val) => typeof val === 'string' && /^\d+$/.test(val))),
+  overview: v.optional(v.string()),
+  isAnimated: v.optional(v.boolean()),
+  presentInLibrary: v.optional(OutputCategorySchema),
+  source: MetadataCandidateSourceSchema
+});
+
 export interface MetadataCandidate {
   readonly title: string;
   readonly year?: number;
@@ -371,6 +383,25 @@ export interface MetadataCandidate {
   readonly presentInLibrary?: OutputCategory;
   readonly source: MetadataCandidateSource;
 }
+
+const UserItemOverridesSchema = v.object({
+  mediaKind: v.optional(v.boolean()),
+  category: v.optional(v.boolean()),
+  selectedMetadata: v.optional(v.boolean())
+});
+export type UserItemOverrides = v.InferOutput<typeof UserItemOverridesSchema>;
+
+export const ItemManualOverridePayloadSchema = v.object({
+  mediaKind: v.optional(MediaKindSchema),
+  category: v.optional(OutputCategorySchema),
+  selectedMetadata: v.nullish(MetadataCandidateSchema),
+  candidates: v.optional(v.array(MetadataCandidateSchema)),
+  edition: v.nullish(v.string()),
+  episodeOrder: v.optional(EpisodeOrderModeSchema),
+  include: v.optional(v.boolean()),
+  userOverrides: v.optional(UserItemOverridesSchema)
+});
+export type ItemManualOverridePayload = v.InferOutput<typeof ItemManualOverridePayloadSchema>;
 
 export interface ItemPatch {
   readonly mediaKind?: MediaKind;
@@ -408,6 +439,7 @@ export interface TrackSelection {
   readonly promptReason?: string;
   readonly audioNormalization?: AudioNormalizationConfig;
   readonly audioFilterCustomized?: boolean;
+  readonly subtitlesCustomized?: boolean;
   readonly skipAutoSubtitles?: boolean;
 }
 
@@ -434,6 +466,7 @@ export interface ScannedItem {
   readonly warnings: readonly string[];
   readonly projectedDestination?: string;
   readonly subtitleStatus?: AutoSubtitleInfo;
+  readonly userOverrides?: UserItemOverrides;
 }
 
 export interface ConflictComparison<TId extends string = ItemId> {

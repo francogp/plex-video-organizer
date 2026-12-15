@@ -1803,4 +1803,99 @@ describe('Client Modals & App', () => {
     expect(wrapper.find('#sub-ext-up-0').classes()).toContain('vo-sub-ctrl-btn');
     wrapper.unmount();
   });
+
+  it('TrackInspectorModal emits subtitlesCustomized on subtitle edits and preserves draft across SSE updates for the same item', async () => {
+    const item: ScannedItem = {
+      id: asItemId('sub-sse-1'),
+      sourcePath: '/in/Movie.mkv',
+      relativePath: 'Movie.mkv',
+      fileName: 'Movie.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'Movie',
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 1200,
+        sizeBytes: 1000,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [
+          {
+            index: 0,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: '/in/Movie.spa.srt',
+          relativePath: 'Movie.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: ['/in/Movie.spa.srt'],
+        needsUserPrompt: false,
+        subtitlesCustomized: false
+      },
+      warnings: []
+    };
+    const wrapper = mount(TrackInspectorModal, {
+      props: { item, mode: 'subtitles' }
+    });
+
+    const skipCheckbox = wrapper.find<HTMLInputElement>('input[type="checkbox"]');
+    expect(skipCheckbox.exists()).toBe(true);
+    // Toggle subtitleMergeMode via select
+    const select = wrapper.find<HTMLSelectElement>('select');
+    await select.setValue('selected-only');
+
+    // Simulate SSE update arriving for the same item.id with a newly downloaded external subtitle
+    const sseUpdated: ScannedItem = {
+      ...item,
+      externalSubtitles: [
+        ...item.externalSubtitles,
+        {
+          path: '/in/Movie.eng.srt',
+          relativePath: 'Movie.eng.srt',
+          extension: '.srt',
+          language: asIso639_2Code('eng'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ]
+    };
+    await (wrapper.setProps as (props: { readonly item: ScannedItem }) => Promise<void>)({
+      item: sseUpdated
+    });
+
+    // Local draft subtitleMergeMode must NOT be overwritten by SSE
+    expect(wrapper.find<HTMLSelectElement>('select').element.value).toBe('selected-only');
+
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    const emitted = wrapper.emitted('save')?.[0]?.[0] as TrackSelection | undefined;
+    expect(emitted?.subtitlesCustomized).toBe(true);
+    expect(emitted?.subtitleMergeMode).toBe('selected-only');
+    expect(emitted?.externalSubtitleOrder).toEqual(['/in/Movie.spa.srt', '/in/Movie.eng.srt']);
+    wrapper.unmount();
+  });
 });

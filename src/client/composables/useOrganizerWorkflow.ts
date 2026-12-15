@@ -1,29 +1,30 @@
 import { computed, ref, watch, type ComputedRef, type Ref } from 'vue';
 
-import type {
-  AudioNormalizationConfig,
-  ConflictComparison,
-  ConflictDecision,
-  DiskSpaceCheck,
-  EpisodeOrderMode,
-  EtaSimulationSnapshot,
-  ItemId,
-  ItemPatch,
-  MediaKind,
-  MetadataCandidate,
-  OutputCategory,
-  ScannedItem,
-  SubtitleCandidate,
-  SubtitleProviderQuotaInfo,
-  SubtitleProviderSearchSummary,
-  SubtitleSearchResult,
-  SubtitleSyncBusyState,
-  SubtitleSyncReport,
-  TrackSelection,
-  TrackInspectorMode,
-  VerifierEntry,
-  VerifierEntryId,
-  VerifierState
+import {
+  asVerifierEntryId,
+  type AudioNormalizationConfig,
+  type ConflictComparison,
+  type ConflictDecision,
+  type DiskSpaceCheck,
+  type EpisodeOrderMode,
+  type EtaSimulationSnapshot,
+  type ItemId,
+  type ItemPatch,
+  type MediaKind,
+  type MetadataCandidate,
+  type OutputCategory,
+  type ScannedItem,
+  type SubtitleCandidate,
+  type SubtitleProviderQuotaInfo,
+  type SubtitleProviderSearchSummary,
+  type SubtitleSearchResult,
+  type SubtitleSyncBusyState,
+  type SubtitleSyncReport,
+  type TrackSelection,
+  type TrackInspectorMode,
+  type VerifierEntry,
+  type VerifierEntryId,
+  type VerifierState
 } from '../../domain/types.ts';
 
 export interface WorkflowStorePort {
@@ -218,13 +219,49 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
       .filter((c): c is ConflictComparison<VerifierEntryId> => c !== undefined)
   );
 
+  function verifierConflictSignature(entry: VerifierEntry): string {
+    return `${entry.expectedRootName}|${entry.collisionComparison?.existingPath ?? ''}|${entry.collisionComparison?.destinationPath ?? ''}`;
+  }
+
   watch(
     () => store.verifierState.entries,
-    (): void => {
-      verifierConflictResolutions.value = {};
-      verifierConflictsOpen.value = false;
-      verifierConflictEntries.value = [];
-      verifierFixAfterResolve.value = false;
+    (entries): void => {
+      const byId = new Map(entries.map((entry) => [entry.id, entry]));
+      const prevEntryById = new Map(verifierConflictEntries.value.map((e) => [e.id, e]));
+      const nextResolutions: Partial<Record<VerifierEntryId, ConflictDecision>> = {};
+      for (const [rawId, decision] of Object.entries(verifierConflictResolutions.value)) {
+        const entryId = asVerifierEntryId(rawId);
+        const currentEntry = byId.get(entryId);
+        const prevEntry = prevEntryById.get(entryId);
+        if (
+          currentEntry &&
+          decision &&
+          (!prevEntry ||
+            verifierConflictSignature(prevEntry) === verifierConflictSignature(currentEntry))
+        ) {
+          nextResolutions[entryId] = decision;
+        }
+      }
+      verifierConflictResolutions.value = nextResolutions;
+
+      const nextConflictEntries = verifierConflictEntries.value
+        .map((prevEntry) => {
+          const currentEntry = byId.get(prevEntry.id);
+          if (
+            currentEntry &&
+            currentEntry.collisionComparison &&
+            verifierConflictSignature(prevEntry) === verifierConflictSignature(currentEntry)
+          ) {
+            return currentEntry;
+          }
+          return null;
+        })
+        .filter((e): e is VerifierEntry => e !== null);
+      verifierConflictEntries.value = nextConflictEntries;
+      if (nextConflictEntries.length === 0) {
+        verifierConflictsOpen.value = false;
+        verifierFixAfterResolve.value = false;
+      }
     }
   );
 

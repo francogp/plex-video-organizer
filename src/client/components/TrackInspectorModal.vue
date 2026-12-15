@@ -75,6 +75,26 @@ watch(
   { immediate: true }
 );
 
+watch(
+  () => props.item?.externalSubtitles.map((s) => s.path),
+  (nextPaths, prevPaths): void => {
+    if (!draft.value || !props.item || !nextPaths) {
+      return;
+    }
+    const prevSet = new Set(prevPaths ?? []);
+    const nextSet = new Set(nextPaths);
+    const kept = draft.value.externalSubtitleOrder.filter((p) => nextSet.has(p));
+    const keptSet = new Set(kept);
+    const added = nextPaths.filter((p) => !prevSet.has(p) && !keptSet.has(p));
+    if (kept.length !== draft.value.externalSubtitleOrder.length || added.length > 0) {
+      draft.value = {
+        ...draft.value,
+        externalSubtitleOrder: [...kept, ...added]
+      };
+    }
+  }
+);
+
 function updateAudioLang(idx: number, raw: string): void {
   if (!draft.value) {
     return;
@@ -199,7 +219,8 @@ function handleSave(): void {
   if (!draft.value || !props.item) {
     return;
   }
-  const origAudio = props.item.trackSelection.audioTracks;
+  const origTrack = props.item.trackSelection;
+  const origAudio = origTrack.audioTracks;
   const nextAudio = draft.value.audioTracks;
   const hasAudioChanges =
     origAudio.length !== nextAudio.length ||
@@ -212,12 +233,20 @@ function handleSave(): void {
         prev.isDefault !== track.isDefault
       );
     });
+  const hasSubtitleChanges =
+    draft.value.subtitleMergeMode !== origTrack.subtitleMergeMode ||
+    Boolean(draft.value.skipAutoSubtitles) !== Boolean(origTrack.skipAutoSubtitles) ||
+    draft.value.includedInternalSubtitles.length !== origTrack.includedInternalSubtitles.length ||
+    draft.value.includedInternalSubtitles.some(
+      (id, idx) => origTrack.includedInternalSubtitles[idx] !== id
+    ) ||
+    draft.value.externalSubtitleOrder.length !== origTrack.externalSubtitleOrder.length ||
+    draft.value.externalSubtitleOrder.some((p, idx) => origTrack.externalSubtitleOrder[idx] !== p);
   emit('save', {
     ...draft.value,
     needsUserPrompt: false,
-    audioFilterCustomized: Boolean(
-      props.item.trackSelection.audioFilterCustomized || hasAudioChanges
-    ),
+    audioFilterCustomized: Boolean(origTrack.audioFilterCustomized || hasAudioChanges),
+    subtitlesCustomized: Boolean(origTrack.subtitlesCustomized || hasSubtitleChanges),
     skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
   });
 }

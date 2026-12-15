@@ -1602,4 +1602,119 @@ describe('JobRunner & HTTP routes', () => {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it('invalidates conflictResolutions on destination-affecting patch, preserves prior queue on Cancel Scan, and resolves portable path in setItemSubtitleSyncIgnored', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-runner-preserve-'));
+    const configDir = path.join(tmpDir, 'config');
+    const oldInputDir = path.join(tmpDir, 'old-input');
+    const newInputDir = path.join(tmpDir, 'new-input');
+    const outputDir = path.join(tmpDir, 'output');
+    await Promise.all([
+      fs.mkdir(configDir, { recursive: true }),
+      fs.mkdir(oldInputDir, { recursive: true }),
+      fs.mkdir(newInputDir, { recursive: true }),
+      fs.mkdir(outputDir, { recursive: true })
+    ]);
+
+    const videoPath = path.join(newInputDir, 'Show - s01e01.mkv');
+    const subPath = path.join(newInputDir, 'Show - s01e01.spa.srt');
+    const staleOldSubPath = path.join(oldInputDir, 'Show - s01e01.spa.srt');
+    await fs.writeFile(videoPath, 'video');
+    await fs.writeFile(subPath, '1\n00:00:01,000 --> 00:00:02,000\nHola\n', 'utf8');
+
+    const item = {
+      id: asItemId('keep-1'),
+      sourcePath: videoPath,
+      relativePath: 'Show - s01e01.mkv',
+      fileName: 'Show - s01e01.mkv',
+      mediaKind: 'tv',
+      category: 'tv-shows',
+      include: true,
+      parsedTitle: 'Show',
+      tags: [],
+      episode: { seasonNumber: 1, episodeStart: 1 },
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 5,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: staleOldSubPath,
+          relativePath: 'Show - s01e01.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
+      candidates: [],
+      episodeOrder: 'aired',
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    await fs.writeFile(
+      path.join(configDir, 'queue.json'),
+      JSON.stringify({ revision: 1, items: [item] })
+    );
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: newInputDir,
+      OUTPUT_MOVIES_DIR: outputDir,
+      OUTPUT_DOCUMENTARIES_DIR: outputDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputDir,
+      OUTPUT_TV_SHOWS_DIR: outputDir,
+      OUTPUT_ANIMATED_SERIES_DIR: outputDir
+    });
+    const runner = new JobRunner(cfg);
+    await runner.init();
+    const cid = asClientId('client-preserve:1');
+
+    try {
+      // 1. setItemSubtitleSyncIgnored resolves portable input path when stored path pointed to old INPUT_DIR
+      const ignoredRes = await runner.setItemSubtitleSyncIgnored(
+        cid,
+        runner.getState().revision,
+        asItemId('keep-1'),
+        true
+      );
+      expect(ignoredRes.state.items[0]?.id).toBe('keep-1');
+
+      // 2. Patching episodeOrder invalidates conflictResolutions for that item
+      await runner.updateConflictResolutions(cid, runner.getState().revision, {
+        [asItemId('keep-1')]: 'overwrite'
+      });
+      expect(runner.getState().conflictResolutions?.[asItemId('keep-1')]).toBe('overwrite');
+
+      const afterPatch = await runner.patchItem(
+        cid,
+        runner.getState().revision,
+        asItemId('keep-1'),
+        { episodeOrder: 'dvd' }
+      );
+      expect(afterPatch.conflictResolutions?.[asItemId('keep-1')]).toBeUndefined();
+
+      // 3. Cancel Scan preserves existing queue items that still exist on disk
+      runner.startScan(cid);
+      const unlocked = await runner.unlock(cid, false);
+      expect(unlocked.items).toHaveLength(1);
+      expect(unlocked.items[0]?.episodeOrder).toBe('dvd');
+      expect(unlocked.phase).toBe('READY');
+    } finally {
+      await runner.unlock(cid, true);
+    }
+  });
 });

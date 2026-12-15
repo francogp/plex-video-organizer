@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
   asImdbId,
   asIso639_2Code,
+  asItemId,
   asTvdbId,
   type LogLevel,
   type ScannedItem,
@@ -19,6 +20,8 @@ import {
 import type { AppConfig } from '../../src/server/config.ts';
 import { ApiRateLimitError } from '../../src/server/services/apiRateLimitGuard.ts';
 import {
+  applyBulkPatchToItems,
+  applyPatchToItem,
   executeScanWorkflow,
   searchMetadataCatalog
 } from '../../src/server/services/scanMetadataService.ts';
@@ -409,5 +412,182 @@ describe('scanMetadataService subtitle failover & cancellation', () => {
     expect(
       progressStageLabels.some((label) => label.startsWith('Fetching Spanish subtitles'))
     ).toBe(false);
+  });
+
+  it('handles Movie <-> Series Set Type transitions cleanly and preserves manual overrides + subtitlesCustomized across rescan', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-meta-overrides-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const showDir = path.join(inputDir, 'Gasaraki (1998)');
+    await fs.mkdir(showDir, { recursive: true });
+    const ep1Path = path.join(showDir, 'Gasaraki (1998) - 01.mkv');
+    await createDummyMkv(ep1Path);
+    const srt1Path = path.join(showDir, 'Gasaraki (1998) - 01.spa.srt');
+    await fs.writeFile(srt1Path, '1\n00:00:01,000 --> 00:00:02,000\nHola\n', 'utf8');
+    const ep1Size = (await fs.stat(ep1Path)).size;
+
+    const config = makeTestConfig(dir);
+
+    // 1. Movie -> Series via applyBulkPatchToItems re-derives title/year/episode, migrates category, clears old metadata
+    const baseMovieItem: ScannedItem = {
+      id: asItemId('gasaraki-1'),
+      sourcePath: ep1Path,
+      relativePath: path.join('Gasaraki (1998)', 'Gasaraki (1998) - 01.mkv'),
+      fileName: 'Gasaraki (1998) - 01.mkv',
+      mediaKind: 'movie',
+      category: 'animated-movies',
+      include: true,
+      parsedTitle: 'Gasaraki (1998) - 01',
+      parsedYear: 1998,
+      tags: ['1080p'],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 120,
+        sizeBytes: ep1Size,
+        bitrateBps: 500_000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [
+        { title: 'Moonlight Whispers', year: 1999, imdbId: asImdbId('tt0208178'), source: 'imdb' }
+      ],
+      selectedMetadata: {
+        title: 'Moonlight Whispers',
+        year: 1999,
+        imdbId: asImdbId('tt0208178'),
+        source: 'imdb'
+      },
+      episodeOrder: 'aired',
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const { nextItems: switchedToSeries } = await applyBulkPatchToItems(
+      [baseMovieItem],
+      [baseMovieItem.id],
+      { mediaKind: 'tv' },
+      undefined,
+      ['eng', 'spa']
+    );
+    const tvItem = switchedToSeries[0]!;
+    expect(tvItem.mediaKind).toBe('tv');
+    expect(tvItem.category).toBe('animated-series');
+    expect(tvItem.parsedTitle).toBe('Gasaraki');
+    expect(tvItem.parsedYear).toBe(1998);
+    expect(tvItem.episode).toMatchObject({ seasonNumber: 1, episodeStart: 1 });
+    expect(tvItem.selectedMetadata).toBeUndefined();
+    expect(tvItem.candidates).toEqual([]);
+    expect(tvItem.userOverrides?.mediaKind).toBe(true);
+
+    // Series -> Movie clears episode and migrates animated-series -> animated-movies
+    const backToMovie = await applyPatchToItem(tvItem, { mediaKind: 'movie' }, undefined);
+    expect(backToMovie.mediaKind).toBe('movie');
+    expect(backToMovie.category).toBe('animated-movies');
+    expect(backToMovie.episode).toBeUndefined();
+
+    // 2. Rescan restores persistedManualOverrides (even with empty previousItemsByPath) and subtitlesCustomized (appending new .srt)
+    const srt2Path = path.join(showDir, 'Gasaraki (1998) - 01.eng.srt');
+    await fs.writeFile(srt2Path, '1\n00:00:01,000 --> 00:00:02,000\nHello\n', 'utf8');
+
+    const imdbMod = await import('../../src/server/services/metadata/imdbClient.ts');
+    // Unrelated IMDb candidate with mismatched year must NOT auto-select
+    vi.spyOn(imdbMod, 'searchMovies').mockResolvedValue([
+      { title: 'Moonlight Whispers', year: 1999, imdbId: asImdbId('tt0208178'), source: 'imdb' }
+    ]);
+    const tvdbMod = await import('../../src/server/services/metadata/tvdbClient.ts');
+    vi.spyOn(tvdbMod, 'searchTvShows').mockResolvedValue([
+      { title: 'Gasaraki', year: 1998, tvdbId: asTvdbId('72222'), source: 'tvdb' }
+    ]);
+
+    const manualMeta = {
+      title: 'Gasaraki Custom',
+      year: 1998,
+      tvdbId: asTvdbId('72222'),
+      source: 'tvdb' as const
+    };
+    const relKey = 'Gasaraki (1998)/Gasaraki (1998) - 01.mkv';
+    let completed: readonly ScannedItem[] = [];
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      persistedManualOverrides: new Map([
+        [
+          relKey,
+          {
+            relativePath: relKey,
+            sizeBytes: ep1Size,
+            updatedAt: 1,
+            payload: {
+              mediaKind: 'tv',
+              category: 'animated-series',
+              selectedMetadata: manualMeta,
+              candidates: [manualMeta],
+              edition: 'Uncut',
+              episodeOrder: 'dvd',
+              include: false,
+              userOverrides: { mediaKind: true, category: true, selectedMetadata: true }
+            }
+          }
+        ]
+      ]),
+      persistedTrackOverrides: new Map([
+        [
+          relKey,
+          {
+            relativePath: relKey,
+            sizeBytes: ep1Size,
+            updatedAt: 1,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'replace',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [srt1Path],
+              needsUserPrompt: false,
+              subtitlesCustomized: true
+            }
+          }
+        ]
+      ]),
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    expect(completed).toHaveLength(1);
+    const res = completed[0]!;
+    expect(res.mediaKind).toBe('tv');
+    expect(res.category).toBe('animated-series');
+    expect(res.selectedMetadata?.title).toBe('Gasaraki Custom');
+    expect(res.edition).toBe('Uncut');
+    expect(res.episodeOrder).toBe('dvd');
+    expect(res.include).toBe(false);
+    expect(res.trackSelection.subtitlesCustomized).toBe(true);
+    expect(res.trackSelection.subtitleMergeMode).toBe('replace');
+    // Saved externalSubtitleOrder is preserved and newly discovered .srt on disk is appended
+    expect(res.trackSelection.externalSubtitleOrder).toEqual([srt1Path, srt2Path]);
   });
 });

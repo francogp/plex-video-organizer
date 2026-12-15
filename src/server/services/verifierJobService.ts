@@ -59,6 +59,7 @@ export async function executeVerifierFix(options: {
   readonly preferredLanguages: readonly MetadataLanguageCode[];
   readonly selected: readonly VerifierEntry[];
   readonly conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>;
+  readonly recalculateTags?: boolean;
   readonly etaPredictor?: EtaPredictor;
   readonly onLog: (level: LogLevel, message: string) => void;
   readonly onProgress: (progress: NonNullable<VerifierState['progress']>) => void;
@@ -90,7 +91,7 @@ export async function executeVerifierFix(options: {
         });
       },
       options.preferredLanguages,
-      false,
+      options.recalculateTags ?? false,
       options.etaPredictor
     );
     options.onComplete({

@@ -52,7 +52,7 @@ describe('scanCacheDb (node:sqlite)', () => {
   it('initializes versioned STRICT tables in-memory, supports upsert/touch, and prunes expired rows', async () => {
     const db = await openScanCacheDb('', ':memory:');
     try {
-      expect(db.getDbVersion()).toBe('20261213230000_add_subtitle_sync_cache_table');
+      expect(db.getDbVersion()).toBe('20261214223000_add_manual_overrides_column');
 
       const t0 = 1_700_000_000_000;
       db.setProbe(
@@ -111,6 +111,37 @@ describe('scanCacheDb (node:sqlite)', () => {
       expect(db.getAllItemTrackOverrides().has('Show/ep1.mp4')).toBe(true);
       db.deleteItemTrackOverrides(['Show/ep1.mp4']);
       expect(db.getAllItemTrackOverrides().has('Show/ep1.mp4')).toBe(false);
+
+      // Manual overrides: standalone insert (without track selection), co-existence, touch, and delete
+      db.upsertItemManualOverrides(
+        [
+          {
+            relativePath: 'Anime/Gasaraki - 01.mkv',
+            sizeBytes: 4096,
+            payload: {
+              mediaKind: 'tv',
+              category: 'animated-series',
+              edition: null,
+              episodeOrder: 'absolute',
+              include: false,
+              userOverrides: { mediaKind: true, category: true }
+            }
+          }
+        ],
+        t0
+      );
+      expect(db.getAllItemTrackOverrides().has('Anime/Gasaraki - 01.mkv')).toBe(false);
+      const loadedManual = db.getAllItemManualOverrides().get('Anime/Gasaraki - 01.mkv');
+      expect(loadedManual?.sizeBytes).toBe(4096);
+      expect(loadedManual?.payload.category).toBe('animated-series');
+      expect(loadedManual?.payload.edition).toBeNull();
+      expect(loadedManual?.payload.userOverrides?.category).toBe(true);
+
+      db.touchItemManualOverrides(['Anime/Gasaraki - 01.mkv'], t10Days);
+      db.pruneExpired(SCAN_CACHE_RETENTION_MS, t15Days);
+      expect(db.getAllItemManualOverrides().has('Anime/Gasaraki - 01.mkv')).toBe(true);
+      db.deleteItemManualOverrides(['Anime/Gasaraki - 01.mkv']);
+      expect(db.getAllItemManualOverrides().has('Anime/Gasaraki - 01.mkv')).toBe(false);
     } finally {
       db.close();
     }

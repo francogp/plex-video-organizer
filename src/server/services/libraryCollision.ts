@@ -101,6 +101,78 @@ export function yearsAreCompatible(a: number | undefined, b: number | undefined)
   return Math.abs(a - b) <= 1;
 }
 
+const TITLE_STOPWORDS: ReadonlySet<string> = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'that',
+  'this',
+  'las',
+  'los',
+  'una',
+  'uno',
+  'con',
+  'por',
+  'para',
+  'del',
+  'des',
+  'les',
+  'une',
+  'der',
+  'die',
+  'das',
+  'und'
+]);
+
+const MIN_PLAUSIBLE_DICE_SCORE = 0.35;
+const MIN_SIGNIFICANT_TOKEN_LEN = 3;
+
+function computeBigramDice(a: string, b: string): number {
+  if (a.length < 2 || b.length < 2) {
+    return 0;
+  }
+  const counts = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const bg = a.slice(i, i + 2);
+    counts.set(bg, (counts.get(bg) ?? 0) + 1);
+  }
+  let intersection = 0;
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const bg = b.slice(i, i + 2);
+    const prev = counts.get(bg) ?? 0;
+    if (prev > 0) {
+      intersection += 1;
+      counts.set(bg, prev - 1);
+    }
+  }
+  return (2 * intersection) / (a.length - 1 + (b.length - 1));
+}
+
+/** Returns true when two titles share an exact, prefix, token, or bigram-Dice match. */
+export function hasPlausibleTitleMatch(parsedTitle: string, candidateTitle: string): boolean {
+  const normA = normalizeTitleForCollision(parsedTitle);
+  const normB = normalizeTitleForCollision(candidateTitle);
+  if (!normA || !normB) {
+    return false;
+  }
+  if (normA === normB || normA.startsWith(`${normB} `) || normB.startsWith(`${normA} `)) {
+    return true;
+  }
+  const tokensA = new Set(
+    normA.split(' ').filter((t) => t.length >= MIN_SIGNIFICANT_TOKEN_LEN && !TITLE_STOPWORDS.has(t))
+  );
+  if (tokensA.size > 0) {
+    for (const token of normB.split(' ')) {
+      if (token.length >= MIN_SIGNIFICANT_TOKEN_LEN && tokensA.has(token)) {
+        return true;
+      }
+    }
+  }
+  return computeBigramDice(normA, normB) >= MIN_PLAUSIBLE_DICE_SCORE;
+}
+
 function hasConflictingExternalId(
   meta: ScannedItem['selectedMetadata'],
   entry: Pick<LibraryRootEntry, 'tvdbId' | 'tmdbId' | 'imdbId'>

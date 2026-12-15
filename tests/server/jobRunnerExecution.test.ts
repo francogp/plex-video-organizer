@@ -87,8 +87,8 @@ vi.mock('../../src/server/services/media/ffmpegRunner.ts', async (importOriginal
 });
 
 vi.mock('../../src/server/services/metadata/imdbClient.ts', () => ({
-  searchMovies: vi.fn(async () => [
-    { title: 'Arrival', year: 2016, imdbId: 'tt2543164', source: 'imdb' }
+  searchMovies: vi.fn(async (query?: string, year?: number) => [
+    { title: query || 'Arrival', year: year ?? 2016, imdbId: 'tt2543164', source: 'imdb' }
   ]),
   lookupMovieByImdbId: vi.fn(async () => ({
     title: 'Arrival',

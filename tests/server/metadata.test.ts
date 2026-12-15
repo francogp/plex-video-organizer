@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import { asImdbId, asTvdbId, type MetadataDiagnostic } from '../../src/domain/types.ts';
+import { hasPlausibleTitleMatch } from '../../src/server/services/libraryCollision.ts';
 import {
   BaseMetadataProvider,
   MetadataProviderError
@@ -998,5 +999,44 @@ describe('metadata clients', () => {
     expect(found?.title).toBe('Even the Student Council Has Its Holes!');
     expect(found?.imdbId).toBe('tt43650242');
     expect(found?.tvdbId).toBe('463051');
+  });
+
+  it('filters unrelated IMDb fuzzy movie suggestions when an exact tvSeries match was discarded (Gasaraki) while keeping translated movie hits', async () => {
+    expect(hasPlausibleTitleMatch('Gasaraki', 'Moonlight Whispers')).toBe(false);
+    expect(hasPlausibleTitleMatch('Gasaraki', 'Gasaraki')).toBe(true);
+    expect(hasPlausibleTitleMatch('A', 'B')).toBe(false);
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('Gasaraki')) {
+        return new Response(
+          JSON.stringify({
+            d: [
+              { id: 'tt0250155', l: 'Gasaraki', qid: 'tvSeries', y: 1998 },
+              { id: 'tt0208178', l: 'Moonlight Whispers', qid: 'movie', y: 1999 },
+              { id: 'tt11306014', l: 'Tactical Armor Custom Gasaraki', qid: 'videoGame', y: 2000 },
+              { id: 'tt1728196', l: 'Hara-Kiri: Death of a Samurai', qid: 'movie', y: 2011 }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('Padrino')) {
+        return new Response(
+          JSON.stringify({
+            d: [{ id: 'tt0068646', l: 'The Godfather', qid: 'movie', y: 1972 }]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ d: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    const gasarakiMovies = await searchMovies('Gasaraki', 1998, undefined, mockFetch);
+    expect(gasarakiMovies).toEqual([]);
+
+    const godfatherMovies = await searchMovies('El Padrino', 1972, undefined, mockFetch);
+    expect(godfatherMovies).toHaveLength(1);
+    expect(godfatherMovies[0]?.title).toBe('The Godfather');
   });
 });

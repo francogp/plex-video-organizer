@@ -918,18 +918,18 @@ export async function findBestSubtitleCandidateForItem(
           existing.relativePath
         );
         await fs.rm(existingBackupPath, { force: true });
+        db?.deleteAutoDownloadedSubtitlesByKeys([
+          { storageScope: existingScope, relativePath: existing.relativePath }
+        ]);
       }
       const postStat = await fs.stat(target.targetPath);
       db?.setSubtitleSyncCache(
         buildSubtitleSyncCacheKey(target.scope, target.relativePath, postStat, videoStat),
         finalReport
       );
-      db?.upsertAutoDownloadedSubtitle({
-        storageScope: target.scope,
-        relativePath: target.relativePath,
-        itemRelativePath: item.relativePath,
-        provider: candidate.provider
-      });
+      db?.deleteAutoDownloadedSubtitlesByKeys([
+        { storageScope: target.scope, relativePath: target.relativePath }
+      ]);
 
       const nextSub: ExternalSubtitleFile = {
         path: target.targetPath,
@@ -940,7 +940,7 @@ export async function findBestSubtitleCandidateForItem(
         isHearingImpaired: false,
         isLanguageAmbiguous: false,
         downloadedFrom: candidate.provider,
-        downloadOrigin: 'auto',
+        downloadOrigin: 'manual',
         syncReport: finalReport
       };
       return {

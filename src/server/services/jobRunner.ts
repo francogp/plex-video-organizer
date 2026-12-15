@@ -87,6 +87,7 @@ import {
   withAppDbPathSync,
   type AutoDownloadedSubtitleKey,
   type AutoDownloadedSubtitleRecord,
+  type ItemManualOverride,
   type ItemTrackOverride,
   type PersistedActiveRun,
   type PersistedSubtitleProviderState,
@@ -98,6 +99,7 @@ import {
   applyPatchToItem,
   attachDownloadedSubtitle,
   buildAutoSubtitleKey,
+  buildItemManualOverridePayload,
   executeScanWorkflow,
   hasTrackOverridePatch,
   normalizePosixRelativePath,
@@ -168,6 +170,28 @@ function createMissingSpanishSubtitleError(): SubtitleSyncValidationError {
   return new SubtitleSyncValidationError('No active non-forced Spanish subtitle found for item.');
 }
 
+function hasManualOverridePatch(patch: ItemPatch): boolean {
+  return (
+    patch.mediaKind !== undefined ||
+    patch.category !== undefined ||
+    patch.selectedMetadata !== undefined ||
+    patch.candidates !== undefined ||
+    patch.edition !== undefined ||
+    patch.episodeOrder !== undefined ||
+    patch.include !== undefined
+  );
+}
+
+function shouldResetConflictResolution(patch: ItemPatch): boolean {
+  return (
+    patch.mediaKind !== undefined ||
+    patch.category !== undefined ||
+    patch.selectedMetadata !== undefined ||
+    patch.edition !== undefined ||
+    patch.episodeOrder !== undefined
+  );
+}
+
 export class JobRunner {
   readonly #config: AppConfig;
   #initStatus: ServerInitStatus = 'initializing';
@@ -203,6 +227,7 @@ export class JobRunner {
     entries: [],
     lastFixResult: null
   };
+  #lastVerifierRecalculateTags = false;
   #preferredLanguages: readonly MetadataLanguageCode[] = [...DEFAULT_PREFERRED_LANGUAGES];
   #audioPreferredLanguages: readonly AudioLanguageCode[] = [...DEFAULT_AUDIO_PREFERRED_LANGUAGES];
   readonly #autoDownloadSubtitles: boolean;
@@ -791,17 +816,44 @@ export class JobRunner {
     }
   }
 
-  #persistItemTrackOverrides(items: readonly ScannedItem[]): void {
+  #persistPortableItemOverrides<T>(
+    items: readonly ScannedItem[],
+    buildEntry: (item: ScannedItem, relativePath: string) => T,
+    persist: (db: ScanCacheDb, entries: readonly T[]) => void,
+    actionLabel: string
+  ): void {
     const entries = items
       .filter((item) => Boolean(item.relativePath))
-      .map((item) => ({
-        relativePath: normalizePosixRelativePath(item.relativePath),
+      .map((item) => buildEntry(item, normalizePosixRelativePath(item.relativePath)));
+    this.#withLogDb((db) => {
+      persist(db, entries);
+    }, actionLabel);
+  }
+
+  #persistItemTrackOverrides(items: readonly ScannedItem[]): void {
+    this.#persistPortableItemOverrides(
+      items,
+      (item, relativePath) => ({
+        relativePath,
         sizeBytes: item.probe.sizeBytes,
         trackSelection: item.trackSelection
-      }));
-    this.#withLogDb((db) => {
-      db.upsertItemTrackOverrides(entries);
-    }, 'persist item track overrides');
+      }),
+      (db, entries) => db.upsertItemTrackOverrides(entries),
+      'persist item track overrides'
+    );
+  }
+
+  #persistItemManualOverrides(items: readonly ScannedItem[]): void {
+    this.#persistPortableItemOverrides(
+      items,
+      (item, relativePath) => ({
+        relativePath,
+        sizeBytes: item.probe.sizeBytes,
+        payload: buildItemManualOverridePayload(item)
+      }),
+      (db, entries) => db.upsertItemManualOverrides(entries),
+      'persist item manual overrides'
+    );
   }
 
   #deleteItemTrackOverrides(items: readonly ScannedItem[]): void {
@@ -1144,9 +1196,11 @@ export class JobRunner {
         .map((item) => [normalizePosixRelativePath(item.relativePath), item])
     );
     let persistedTrackOverrides = new Map<string, ItemTrackOverride>();
+    let persistedManualOverrides = new Map<string, ItemManualOverride>();
     let persistedAutoSubtitles = new Map<string, AutoDownloadedSubtitleRecord>();
     this.#withLogDb((db) => {
       persistedTrackOverrides = db.getAllItemTrackOverrides();
+      persistedManualOverrides = db.getAllItemManualOverrides();
       persistedAutoSubtitles = db.getAllAutoDownloadedSubtitles();
     }, 'load persisted track and subtitle overrides');
     const session = await this.#createEtaPredictorSession();
@@ -1163,12 +1217,18 @@ export class JobRunner {
         etaPredictor: session.etaPredictor,
         previousItemsByPath: previousByPath,
         persistedTrackOverrides,
+        persistedManualOverrides,
         persistedAutoSubtitles,
         scanCacheDb: syncDb,
         onTouchTrackOverrides: (relativePaths) => {
           this.#withLogDb((db) => {
             db.touchItemTrackOverrides(relativePaths);
           }, 'touch item track overrides');
+        },
+        onTouchManualOverrides: (relativePaths) => {
+          this.#withLogDb((db) => {
+            db.touchItemManualOverrides(relativePaths);
+          }, 'touch item manual overrides');
         },
         onRecordAutoDownloadedSubtitle: (entry) => {
           this.#withLogDb((db) => {
@@ -1191,7 +1251,9 @@ export class JobRunner {
           this.#updateProgress(progress);
         },
         onCancelledItems: (items) => {
-          this.#items = [...items];
+          if (previousByPath.size === 0) {
+            this.#items = [...items];
+          }
         },
         onCompleted: async (withSubtitles) => {
           this.#activeJob = null;
@@ -1718,8 +1780,13 @@ export class JobRunner {
       if (!activeSub) {
         throw createMissingSpanishSubtitleError();
       }
-      const stat = await fs.stat(activeSub.path);
-      const scope = resolveSubtitleStorageScope(activeSub.path, this.#config.configDir);
+      const resolvedSubPath = await resolvePortableInputPath(
+        this.#config,
+        activeSub.path,
+        activeSub.relativePath
+      );
+      const stat = await fs.stat(resolvedSubPath);
+      const scope = resolveSubtitleStorageScope(resolvedSubPath, this.#config.configDir);
       this.#withLogDb((db) => {
         db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, ignored);
       }, 'persist subtitle sync ignore override');
@@ -1822,12 +1889,21 @@ export class JobRunner {
       providerRegistry: this.#subtitleRegistry
     });
     const targetIdx = this.#requireIdleItemIndex(revision, itemId);
-    this.#items[targetIdx] = attachDownloadedSubtitle(
+    const attached = attachDownloadedSubtitle(
       this.#items[targetIdx]!,
       downloaded,
       chosen,
       'manual'
     );
+    const updatedItem: ScannedItem = {
+      ...attached,
+      trackSelection: {
+        ...attached.trackSelection,
+        subtitlesCustomized: true
+      }
+    };
+    this.#items[targetIdx] = updatedItem;
+    this.#persistItemTrackOverrides([updatedItem]);
     const manualKey = buildAutoSubtitleKey(this.#config, downloaded);
     this.#withLogDb((db) => {
       db.deleteAutoDownloadedSubtitlesByKeys([manualKey]);
@@ -1852,7 +1928,13 @@ export class JobRunner {
     this.#assertLockOwner(clientId);
     const idx = this.#requireIdleItemIndex(revision, itemId);
 
-    let updatedItem = await applyPatchToItem(this.#items[idx]!, patch, this.#config.tvdbApiKey);
+    let updatedItem = await applyPatchToItem(
+      this.#items[idx]!,
+      patch,
+      this.#config.tvdbApiKey,
+      undefined,
+      this.#preferredLanguages
+    );
     if (hasTrackOverridePatch(patch)) {
       const [cleanedItem] = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded([updatedItem]);
       updatedItem = cleanedItem ?? updatedItem;
@@ -1865,6 +1947,15 @@ export class JobRunner {
     }
     if (hasTrackOverridePatch(patch)) {
       this.#persistItemTrackOverrides([updatedItem]);
+    }
+    if (hasManualOverridePatch(patch)) {
+      this.#persistItemManualOverrides([updatedItem]);
+    }
+    if (shouldResetConflictResolution(patch) && this.#conflictResolutions[itemId] !== undefined) {
+      const nextResolutions = { ...this.#conflictResolutions };
+      delete nextResolutions[itemId];
+      this.#conflictResolutions = nextResolutions;
+      await this.#persistConflictResolutions();
     }
     this.#revision += 1;
     await this.#persistQueue();
@@ -1892,9 +1983,9 @@ export class JobRunner {
     this.#assertIdleRevision(revision);
 
     let finalItems = nextItems;
+    const idSet = new Set(itemIds);
     const isTrackPatch = hasTrackOverridePatch(patch);
     if (isTrackPatch) {
-      const idSet = new Set(itemIds);
       const affected = nextItems.filter((item) => idSet.has(item.id));
       const cleanedAffected = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded(affected);
       const cleanedById = new Map(cleanedAffected.map((item) => [item.id, item]));
@@ -1904,6 +1995,24 @@ export class JobRunner {
       this.#persistItemTrackOverrides(cleanedAffected);
     } else {
       this.#items = finalItems;
+    }
+    if (hasManualOverridePatch(patch)) {
+      const affected = finalItems.filter((item) => idSet.has(item.id));
+      this.#persistItemManualOverrides(affected);
+    }
+    if (shouldResetConflictResolution(patch)) {
+      let resolutionChanged = false;
+      const nextResolutions = { ...this.#conflictResolutions };
+      for (const id of itemIds) {
+        if (nextResolutions[id] !== undefined) {
+          delete nextResolutions[id];
+          resolutionChanged = true;
+        }
+      }
+      if (resolutionChanged) {
+        this.#conflictResolutions = nextResolutions;
+        await this.#persistConflictResolutions();
+      }
     }
     if (this.#phase === 'PREFLIGHT_BLOCKED') {
       this.#phase = 'READY';
@@ -2223,6 +2332,19 @@ export class JobRunner {
       serverTag: this.#serverTag,
       jobId: activeJobId && activeJobId !== 'scan' ? activeJobId : undefined
     });
+    if (wasRunning && activeJobId === 'scan' && this.#items.length > 0) {
+      const existingItems: ScannedItem[] = [];
+      for (const item of this.#items) {
+        try {
+          await fs.access(item.sourcePath);
+          existingItems.push(item);
+        } catch {
+          // Drop files that were removed from disk before the cancelled rescan.
+        }
+      }
+      this.#items = existingItems;
+      await this.#pruneConflictResolutionsToCurrentItems();
+    }
     this.#lockOwnerClientId = null;
     this.#activeJob = null;
     this.#phase = wasRunning && this.#items.length > 0 ? 'READY' : 'IDLE';
@@ -2244,6 +2366,7 @@ export class JobRunner {
     this.#assertLockOwner(clientId);
     this.#assertNoActiveJob();
     this.#assertVerifierIdle();
+    this.#lastVerifierRecalculateTags = recalculateTags;
     this.#verifier = {
       ...this.#verifier,
       scanning: true,
@@ -2347,7 +2470,8 @@ export class JobRunner {
   public startVerifierFix(
     clientId: ClientId,
     entryIds: readonly VerifierEntryId[],
-    conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>
+    conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>,
+    recalculateTags?: boolean
   ): number {
     this.#assertInitialized();
     this.#assertLockOwner(clientId);
@@ -2382,13 +2506,18 @@ export class JobRunner {
       `Applying bottom-up Plex renames for ${String(selected.length)} selected item(s)...`
     );
     this.#emitState();
-    void this.#runVerifierFix(selected, conflictResolutions);
+    void this.#runVerifierFix(
+      selected,
+      conflictResolutions,
+      recalculateTags ?? this.#lastVerifierRecalculateTags
+    );
     return this.#revision;
   }
 
   async #runVerifierFix(
     selected: readonly VerifierEntry[],
-    conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>
+    conflictResolutions?: Readonly<Partial<Record<VerifierEntryId, ConflictDecision>>>,
+    recalculateTags = false
   ): Promise<void> {
     await this.#withVerifierSession('fix', (ctx) =>
       executeVerifierFix({
@@ -2396,6 +2525,7 @@ export class JobRunner {
         preferredLanguages: this.#preferredLanguages,
         selected,
         conflictResolutions,
+        recalculateTags,
         ...ctx,
         onComplete: (nextState): void => {
           this.#verifier = nextState;
