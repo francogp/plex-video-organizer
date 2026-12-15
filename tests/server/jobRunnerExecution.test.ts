@@ -225,7 +225,7 @@ describe('JobRunner execution pipeline', () => {
       progressEvents.some(
         (evt) =>
           (evt.stageLabel?.startsWith('Analyzing audio') ||
-            evt.secondaryProgress?.label.startsWith('Analyzing audio')) &&
+            (evt.activeGroups?.some((g) => g.groupId === 'audio') ?? false)) &&
           evt.activeTasks.length > 0 &&
           evt.activeTasks.every((task) => typeof task.slot === 'number' && task.fileName.length > 0)
       )
@@ -1981,11 +1981,11 @@ describe('JobRunner execution pipeline', () => {
           if (event === 'progress') {
             const p = data as {
               readonly audioAnalysisActive?: boolean;
-              readonly secondaryProgress?: unknown;
+              readonly activeGroups?: readonly { readonly groupId: string }[];
             };
             progressEvents.push({
               audioAnalysisActive: p.audioAnalysisActive,
-              hasSecondary: Boolean(p.secondaryProgress)
+              hasSecondary: p.activeGroups?.some((g) => g.groupId === 'audio') ?? false
             });
           }
         }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { nextTick, ref, useId, watch } from 'vue';
+import { inject, nextTick, ref, useId, watch } from 'vue';
 
 import { formatTitleWithYear } from '../../domain/plexFormatter.ts';
 import type { MediaKind, MetadataCandidate } from '../../domain/types.ts';
 import { animateStaggerList } from '../composables/useGsapMotion.ts';
+import { MODAL_BUSY_KEY } from '../types.ts';
 import { extractCandidateLinks } from '../utils/formatters.ts';
 import MountBadge from './MountBadge.vue';
 import ProviderLinks from './ProviderLinks.vue';
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 
 const listId = useId();
 const listRef = ref<HTMLElement | null>(null);
+const modalBusy = inject(MODAL_BUSY_KEY, null);
 
 watch(
   () => props.results,
@@ -47,7 +49,7 @@ watch(
         type="button"
         class="vo-btn vo-result-item__btn"
         :class="{ 'vo-btn--primary': props.isSelected(cand) }"
-        :disabled="props.isSelected(cand)"
+        :disabled="props.isSelected(cand) || Boolean(modalBusy?.value)"
         @click="emit('select', cand)"
       >
         {{ props.isSelected(cand) ? '✓ Selected' : 'Select' }}

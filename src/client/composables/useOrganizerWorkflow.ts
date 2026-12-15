@@ -1,5 +1,6 @@
 import { computed, ref, watch, type ComputedRef, type Ref } from 'vue';
 
+import { selectActiveSpanishSubtitle } from '../../domain/subtitleSync.ts';
 import {
   asVerifierEntryId,
   type AudioNormalizationConfig,
@@ -53,6 +54,10 @@ export interface WorkflowStorePort {
   repairItemSubtitleSync(itemId: ItemId): Promise<SubtitleSyncReport | null>;
   findBestItemSubtitle(itemId: ItemId): Promise<SubtitleSyncReport | null>;
   setItemSubtitleSyncIgnored(itemId: ItemId, ignored: boolean): Promise<SubtitleSyncReport | null>;
+  setItemSubtitleSyncManualVerified(
+    itemId: ItemId,
+    manualVerified: boolean
+  ): Promise<SubtitleSyncReport | null>;
   deleteItemSubtitleShadow(itemId: ItemId): Promise<void>;
   bulkRecheckSubtitleSync(itemIds: readonly ItemId[]): Promise<void>;
   bulkRepairSubtitleSync(itemIds: readonly ItemId[]): Promise<void>;
@@ -104,6 +109,10 @@ export interface OrganizerWorkflow {
   readonly etaSimulationData: Ref<EtaSimulationSnapshot | null>;
   readonly etaSimulationLoading: Ref<boolean>;
   readonly etaSimulationError: Ref<string | null>;
+  readonly isSavingTracks: Ref<boolean>;
+  readonly isApplyingMetadata: Ref<boolean>;
+  readonly isSavingConflicts: Ref<boolean>;
+  readonly hasOpenModal: ComputedRef<boolean>;
   openEtaSimulation(verifierEntryIds?: readonly VerifierEntryId[]): Promise<void>;
   refreshEtaSimulation(): Promise<void>;
   closeEtaSimulation(): void;
@@ -120,11 +129,16 @@ export interface OrganizerWorkflow {
   handleTestSubtitleInPlayer(item: ScannedItem): void;
   handleProcess(): Promise<void>;
   handleOpenOrganizerConflictModal(itemId: ItemId): void;
-  handleSaveOrganizerConflicts(resolutions: Partial<Record<ItemId, ConflictDecision>>): void;
+  handleSaveOrganizerConflicts(
+    resolutions: Partial<Record<ItemId, ConflictDecision>>
+  ): Promise<void>;
   handleResolveAllConflicts(decision: ConflictDecision): void;
   patchItemAndRefresh(itemId: ItemId, patch: ItemPatch): Promise<void>;
   handleConfirmConflicts(resolutions: Partial<Record<ItemId, ConflictDecision>>): Promise<void>;
-  handleSaveTracks(selection: TrackSelection): Promise<void>;
+  handleSaveTracks(
+    selection: TrackSelection,
+    syncFlags?: { readonly ignoreSyncWarning?: boolean; readonly manualVerified?: boolean }
+  ): Promise<void>;
   handleOpenBulkTracks(items: readonly ScannedItem[]): void;
   handleOpenBulkMetadata(items: readonly ScannedItem[]): void;
   handleBulkInclude(itemIds: readonly ItemId[], include: boolean): Promise<void>;
@@ -147,7 +161,7 @@ export interface OrganizerWorkflow {
   handleFixVerifierSelected(): Promise<void>;
   handleSaveVerifierConflicts(
     resolutions: Partial<Record<VerifierEntryId, ConflictDecision>>
-  ): void;
+  ): Promise<void>;
   handleConfirmVerifierConflicts(
     resolutions: Partial<Record<VerifierEntryId, ConflictDecision>>
   ): Promise<void>;
@@ -180,6 +194,21 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
   const etaSimulationData = ref<EtaSimulationSnapshot | null>(null);
   const etaSimulationLoading = ref(false);
   const etaSimulationError = ref<string | null>(null);
+  const isSavingTracks = ref(false);
+  const isApplyingMetadata = ref(false);
+  const isSavingConflicts = ref(false);
+
+  const hasOpenModal = computed((): boolean =>
+    Boolean(
+      inspectingItem.value ||
+      searchingItem.value ||
+      conflictsOpen.value ||
+      verifierConflictsOpen.value ||
+      previewingSubtitleItem.value ||
+      subtitlePickerItem.value ||
+      etaSimulationOpen.value
+    )
+  );
   const isDrainingJob = ref(false);
   const organizerModalConflictItemId = ref<ItemId | null>(null);
   const verifierConflictResolutions = ref<Partial<Record<VerifierEntryId, ConflictDecision>>>({});
@@ -382,15 +411,26 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     conflictsOpen.value = true;
   }
 
-  function handleSaveOrganizerConflicts(
+  async function saveAndCloseOrganizerConflicts(
     resolutions: Partial<Record<ItemId, ConflictDecision>>
-  ): void {
-    void store.setConflictResolutions({
+  ): Promise<void> {
+    await store.setConflictResolutions({
       ...store.savedConflictResolutions,
       ...resolutions
     });
     conflictsOpen.value = false;
     organizerModalConflictItemId.value = null;
+  }
+
+  async function handleSaveOrganizerConflicts(
+    resolutions: Partial<Record<ItemId, ConflictDecision>>
+  ): Promise<void> {
+    isSavingConflicts.value = true;
+    try {
+      await saveAndCloseOrganizerConflicts(resolutions);
+    } finally {
+      isSavingConflicts.value = false;
+    }
   }
 
   function handleResolveAllConflicts(decision: ConflictDecision): void {
@@ -409,26 +449,59 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
   async function handleConfirmConflicts(
     resolutions: Partial<Record<ItemId, ConflictDecision>>
   ): Promise<void> {
-    handleSaveOrganizerConflicts(resolutions);
-    await store.startJob(store.savedConflictResolutions);
+    isSavingConflicts.value = true;
+    try {
+      await saveAndCloseOrganizerConflicts(resolutions);
+      await store.startJob(store.savedConflictResolutions);
+    } finally {
+      isSavingConflicts.value = false;
+    }
   }
 
-  async function handleSaveTracks(selection: TrackSelection): Promise<void> {
-    if (bulkTrackItems.value && bulkTrackItems.value.length > 0) {
-      const ids = bulkTrackItems.value.map((item) => item.id);
-      await store.applyTracksToItems(ids, selection);
-      bulkTrackItems.value = null;
+  async function handleSaveTracks(
+    selection: TrackSelection,
+    syncFlags?: {
+      readonly ignoreSyncWarning?: boolean;
+      readonly manualVerified?: boolean;
+    }
+  ): Promise<void> {
+    isSavingTracks.value = true;
+    try {
+      if (bulkTrackItems.value && bulkTrackItems.value.length > 0) {
+        const ids = bulkTrackItems.value.map((item) => item.id);
+        await store.applyTracksToItems(ids, selection);
+        bulkTrackItems.value = null;
+        inspectingItemSnapshot.value = null;
+        await store.refreshPreflightSafely();
+        return;
+      }
+      const target = inspectingItem.value;
+      if (!target) {
+        return;
+      }
+      if (JSON.stringify(selection) !== JSON.stringify(target.trackSelection)) {
+        await store.patchItem(target.id, { trackSelection: selection });
+      }
+      const activeSyncReport = selectActiveSpanishSubtitle(target.externalSubtitles)?.syncReport;
+      const currentIgnored = Boolean(activeSyncReport?.ignoredByUser);
+      if (
+        syncFlags?.ignoreSyncWarning !== undefined &&
+        syncFlags.ignoreSyncWarning !== currentIgnored
+      ) {
+        await store.setItemSubtitleSyncIgnored(target.id, syncFlags.ignoreSyncWarning);
+      }
+      const currentManualVerified = Boolean(activeSyncReport?.manualVerified);
+      if (
+        syncFlags?.manualVerified !== undefined &&
+        syncFlags.manualVerified !== currentManualVerified
+      ) {
+        await store.setItemSubtitleSyncManualVerified(target.id, syncFlags.manualVerified);
+      }
       inspectingItemSnapshot.value = null;
       await store.refreshPreflightSafely();
-      return;
+    } finally {
+      isSavingTracks.value = false;
     }
-    const target = inspectingItem.value;
-    if (!target) {
-      return;
-    }
-    await store.patchItem(target.id, { trackSelection: selection });
-    inspectingItemSnapshot.value = null;
-    await store.refreshPreflightSafely();
   }
 
   function handleOpenBulkTracks(items: readonly ScannedItem[]): void {
@@ -492,29 +565,34 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     episodeOrder: EpisodeOrderMode,
     candidates?: readonly MetadataCandidate[]
   ): Promise<void> {
-    const metadataPatch: ItemPatch =
-      candidates && candidates.length > 0
-        ? { selectedMetadata: candidate, candidates, episodeOrder }
-        : { selectedMetadata: candidate, episodeOrder };
-    const bulkTargets = bulkSearchingItems.value;
-    if (bulkTargets && bulkTargets.length > 0) {
-      await store.patchItemsBulk(
-        bulkTargets.map((item) => item.id),
-        metadataPatch,
-        'Applying metadata'
-      );
-      bulkSearchingItems.value = null;
+    isApplyingMetadata.value = true;
+    try {
+      const metadataPatch: ItemPatch =
+        candidates && candidates.length > 0
+          ? { selectedMetadata: candidate, candidates, episodeOrder }
+          : { selectedMetadata: candidate, episodeOrder };
+      const bulkTargets = bulkSearchingItems.value;
+      if (bulkTargets && bulkTargets.length > 0) {
+        await store.patchItemsBulk(
+          bulkTargets.map((item) => item.id),
+          metadataPatch,
+          'Applying metadata'
+        );
+        bulkSearchingItems.value = null;
+        searchingItem.value = null;
+        await store.refreshPreflightSafely();
+        return;
+      }
+      const target = searchingItem.value;
+      if (!target) {
+        return;
+      }
+      await store.patchItem(target.id, metadataPatch);
       searchingItem.value = null;
       await store.refreshPreflightSafely();
-      return;
+    } finally {
+      isApplyingMetadata.value = false;
     }
-    const target = searchingItem.value;
-    if (!target) {
-      return;
-    }
-    await store.patchItem(target.id, metadataPatch);
-    searchingItem.value = null;
-    await store.refreshPreflightSafely();
   }
 
   async function handleCancelJob(): Promise<void> {
@@ -582,9 +660,9 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     };
   }
 
-  function handleSaveVerifierConflicts(
+  async function handleSaveVerifierConflicts(
     resolutions: Partial<Record<VerifierEntryId, ConflictDecision>>
-  ): void {
+  ): Promise<void> {
     applyVerifierConflictMap(resolutions);
     verifierConflictsOpen.value = false;
     verifierFixAfterResolve.value = false;
@@ -593,12 +671,17 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
   async function handleConfirmVerifierConflicts(
     resolutions: Partial<Record<VerifierEntryId, ConflictDecision>>
   ): Promise<void> {
-    applyVerifierConflictMap(resolutions);
-    const shouldFix = verifierFixAfterResolve.value;
-    verifierConflictsOpen.value = false;
-    verifierFixAfterResolve.value = false;
-    if (shouldFix) {
-      await store.fixVerifier(selectedVerifierIds.value, verifierConflictResolutions.value);
+    isSavingConflicts.value = true;
+    try {
+      applyVerifierConflictMap(resolutions);
+      const shouldFix = verifierFixAfterResolve.value;
+      if (shouldFix) {
+        await store.fixVerifier(selectedVerifierIds.value, verifierConflictResolutions.value);
+      }
+      verifierConflictsOpen.value = false;
+      verifierFixAfterResolve.value = false;
+    } finally {
+      isSavingConflicts.value = false;
     }
   }
 
@@ -652,6 +735,10 @@ export function useOrganizerWorkflow(store: WorkflowStorePort): OrganizerWorkflo
     etaSimulationData,
     etaSimulationLoading,
     etaSimulationError,
+    isSavingTracks,
+    isApplyingMetadata,
+    isSavingConflicts,
+    hasOpenModal,
     openEtaSimulation,
     refreshEtaSimulation,
     closeEtaSimulation,

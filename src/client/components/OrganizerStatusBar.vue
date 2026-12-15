@@ -52,12 +52,14 @@ const overallBarLabel = computed((): string => {
       fallbackStage
     });
   }
+  const hasGroups = (job.activeGroups?.length ?? 0) > 0;
   return formatOverallBarLabel({
     percent: job.currentPercent,
     completed: job.completedItems,
     total: job.totalItems,
     stageLabel: job.stageLabel,
-    fallbackStage
+    fallbackStage,
+    hideItemCount: hasGroups && job.jobId === 'scan'
   });
 });
 </script>
@@ -158,15 +160,25 @@ const overallBarLabel = computed((): string => {
           @skip="emit('skip-task', $event)"
         />
         <OverallProgressBar
-          :label="overallBarLabel"
-          :percent="props.activeJob?.currentPercent"
-          :indeterminate="!props.activeJob || props.activeJob.totalItems <= 0"
+          v-for="group in props.activeJob?.activeGroups ?? []"
+          :key="group.groupId"
+          variant="stage"
+          :badge-text="group.badgeText"
+          :badge-tone="group.badgeKey"
+          :label="`${group.label} (${String(group.completedItems)}/${String(group.totalItems)}) · ${String(group.percent)}%`"
+          :percent="group.percent"
+          :indeterminate="group.totalItems <= 0"
         />
         <OverallProgressBar
-          v-if="props.activeJob?.secondaryProgress"
-          :label="`${props.activeJob.secondaryProgress.label} · ${String(props.activeJob.secondaryProgress.percent)}%`"
-          :percent="props.activeJob.secondaryProgress.percent"
-          :indeterminate="props.activeJob.secondaryProgress.totalItems <= 0"
+          variant="total"
+          :badge-text="(props.activeJob?.activeGroups?.length ?? 0) > 0 ? 'TOTAL' : undefined"
+          badge-tone="total"
+          :label="overallBarLabel"
+          :percent="props.activeJob?.currentPercent"
+          :indeterminate="
+            !props.activeJob ||
+            (props.activeJob.totalItems <= 0 && (props.activeJob.activeGroups?.length ?? 0) === 0)
+          "
         />
       </div>
 

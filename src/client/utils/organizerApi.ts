@@ -2,7 +2,8 @@ import type {
   OrganizerStatePayload,
   SseLogEvent,
   SseProgressEvent,
-  SseSubtitleProvidersEvent
+  SseSubtitleProvidersEvent,
+  VerifierProgress
 } from '../../domain/types.ts';
 
 export interface ApiErrorEnvelope {
@@ -41,6 +42,7 @@ export interface OrganizerSseCallbacks {
   readonly onProgress: (progress: SseProgressEvent) => void;
   readonly onLog: (log: SseLogEvent) => void;
   readonly onSubtitleProviders?: (payload: SseSubtitleProvidersEvent) => void;
+  readonly onVerifierProgress?: (progress: VerifierProgress) => void;
 }
 
 export interface OrganizerSseConnection {
@@ -76,12 +78,17 @@ export function createOrganizerSseSource(
     const payload = JSON.parse((evt as MessageEvent<string>).data) as SseSubtitleProvidersEvent;
     callbacks.onSubtitleProviders?.(payload);
   };
+  const onVerifierProgress = (evt: Event): void => {
+    const progress = JSON.parse((evt as MessageEvent<string>).data) as VerifierProgress;
+    callbacks.onVerifierProgress?.(progress);
+  };
   source.addEventListener('open', onOpen);
   source.addEventListener('error', onError);
   source.addEventListener('state', onState);
   source.addEventListener('progress', onProgress);
   source.addEventListener('log', onLog);
   source.addEventListener('subtitle-providers', onSubtitleProviders);
+  source.addEventListener('verifier-progress', onVerifierProgress);
   return {
     close(): void {
       if (typeof source.removeEventListener === 'function') {
@@ -91,6 +98,7 @@ export function createOrganizerSseSource(
         source.removeEventListener('progress', onProgress);
         source.removeEventListener('log', onLog);
         source.removeEventListener('subtitle-providers', onSubtitleProviders);
+        source.removeEventListener('verifier-progress', onVerifierProgress);
       }
       source.close();
     }

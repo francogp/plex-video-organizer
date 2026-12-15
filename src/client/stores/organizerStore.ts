@@ -1,6 +1,6 @@
 import gsap from 'gsap';
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import { APP_DEFAULT_TIMEZONE, MAX_SERVER_LOG_ENTRIES } from '../../domain/constants.ts';
 import {
@@ -44,7 +44,7 @@ import type {
   VerifierEntryId,
   VerifierState
 } from '../../domain/types.ts';
-import type { ErrorToastState } from '../types.ts';
+import type { ErrorToastState, PendingServerAction } from '../types.ts';
 import {
   createOrganizerSseSource,
   executeJsonFetch,
@@ -64,6 +64,8 @@ import {
 
 const HTTP_CONFLICT_STATUS = 409;
 const MAX_STALE_REVISION_ATTEMPTS = 2;
+const GLOBAL_WAIT_CHROME_DELAY_MS = 300;
+const WAIT_TICK_INTERVAL_MS = 1000;
 
 function logsMatch(a: readonly SseLogEvent[], b: readonly SseLogEvent[]): boolean {
   if (a.length !== b.length) {
@@ -108,6 +110,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const refreshingSubtitleProviders = ref<boolean>(false);
   const subtitleSyncBusyById = ref<Partial<Record<ItemId, SubtitleSyncBusyState>>>({});
   const bulkMutationLabel = ref<string | null>(null);
+  const pendingActions = ref<PendingServerAction[]>([]);
+  const scanWaitStartedAtMs = ref<number | null>(null);
+  const pendingElapsedSeconds = ref<number>(0);
+  const showGlobalWaitChrome = ref<boolean>(false);
+  let waitChromeCall: gsap.core.Tween | null = null;
+  let waitTickCall: gsap.core.Tween | null = null;
+  let pendingActionSeq = 0;
   const logs = ref<SseLogEvent[]>([]);
   const preflightConflicts = ref<ConflictComparison[]>([]);
   const preflightDiskSpace = ref<DiskSpaceCheck[]>([]);
@@ -136,6 +145,113 @@ export const useOrganizerStore = defineStore('organizer', () => {
     (): boolean =>
       phase.value === 'SCANNING' || phase.value === 'PROCESSING' || activeJob.value !== null
   );
+
+  function isActionPending(key: string): boolean {
+    return pendingActions.value.some((entry) => entry.key === key);
+  }
+
+  const isWaitingScanStart = computed(
+    (): boolean =>
+      isActionPending('scan-input') || (phase.value === 'SCANNING' && activeJob.value === null)
+  );
+
+  const hasPendingServerAction = computed(
+    (): boolean => pendingActions.value.length > 0 || isWaitingScanStart.value
+  );
+
+  const pendingWaitLabel = computed((): string | null => {
+    if (!showGlobalWaitChrome.value || !hasPendingServerAction.value) {
+      return null;
+    }
+    return `Waiting server · ${String(pendingElapsedSeconds.value)}s`;
+  });
+
+  function clearWaitTimers(): void {
+    waitChromeCall?.kill();
+    waitChromeCall = null;
+    waitTickCall?.kill();
+    waitTickCall = null;
+  }
+
+  function updatePendingElapsed(): void {
+    const earliestAction = pendingActions.value.reduce(
+      (min, entry) => Math.min(min, entry.startedAtMs),
+      Number.POSITIVE_INFINITY
+    );
+    const origin = Math.min(earliestAction, scanWaitStartedAtMs.value ?? Number.POSITIVE_INFINITY);
+    if (!Number.isFinite(origin)) {
+      pendingElapsedSeconds.value = 0;
+      return;
+    }
+    pendingElapsedSeconds.value = Math.max(
+      0,
+      Math.floor((performance.now() - origin) / MS_PER_SECOND)
+    );
+  }
+
+  function scheduleWaitTick(): void {
+    if (waitTickCall !== null || !hasPendingServerAction.value) {
+      return;
+    }
+    waitTickCall = gsap.delayedCall(WAIT_TICK_INTERVAL_MS / MS_PER_SECOND, () => {
+      waitTickCall = null;
+      if (!hasPendingServerAction.value) {
+        return;
+      }
+      updatePendingElapsed();
+      scheduleWaitTick();
+    });
+  }
+
+  function syncWaitTimers(): void {
+    if (!isWaitingScanStart.value) {
+      scanWaitStartedAtMs.value = null;
+    }
+    if (!hasPendingServerAction.value) {
+      clearWaitTimers();
+      showGlobalWaitChrome.value = false;
+      pendingElapsedSeconds.value = 0;
+      return;
+    }
+    updatePendingElapsed();
+    if (waitChromeCall === null && !showGlobalWaitChrome.value) {
+      waitChromeCall = gsap.delayedCall(GLOBAL_WAIT_CHROME_DELAY_MS / MS_PER_SECOND, () => {
+        waitChromeCall = null;
+        if (hasPendingServerAction.value) {
+          showGlobalWaitChrome.value = true;
+        }
+      });
+    }
+    scheduleWaitTick();
+  }
+
+  watch([() => pendingActions.value.length, isWaitingScanStart], () => {
+    syncWaitTimers();
+  });
+
+  async function trackPendingAction<T>(
+    key: string,
+    label: string,
+    fn: () => Promise<T>,
+    options: { readonly deduplicate?: boolean } = {}
+  ): Promise<T> {
+    if (options.deduplicate && isActionPending(key)) {
+      return undefined as T;
+    }
+    pendingActionSeq += 1;
+    const id = `${key}:${String(pendingActionSeq)}`;
+    pendingActions.value = [
+      ...pendingActions.value,
+      { id, key, label, startedAtMs: performance.now() }
+    ];
+    syncWaitTimers();
+    try {
+      return await fn();
+    } finally {
+      pendingActions.value = pendingActions.value.filter((entry) => entry.id !== id);
+      syncWaitTimers();
+    }
+  }
 
   const isVerifierActive = computed(
     (): boolean => verifierState.value.scanning || verifierState.value.fixing
@@ -520,7 +636,8 @@ export const useOrganizerStore = defineStore('organizer', () => {
             audioAnalysisActive: prog.audioAnalysisActive ?? activeJob.value.audioAnalysisActive,
             subtitlesDownloadActive:
               prog.subtitlesDownloadActive ?? activeJob.value.subtitlesDownloadActive,
-            secondaryProgress: prog.secondaryProgress
+            subtitleSyncActive: prog.subtitleSyncActive ?? activeJob.value.subtitleSyncActive,
+            activeGroups: prog.activeGroups
           };
           if (!prog.audioAnalysisActive) {
             isCancellingAudio.value = false;
@@ -540,6 +657,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
       onSubtitleProviders: (payload): void => {
         lastSseActivityAt = performance.now();
         subtitleProviders.value = payload.providers;
+      },
+      onVerifierProgress: (progress): void => {
+        lastSseActivityAt = performance.now();
+        verifierState.value = {
+          ...verifierState.value,
+          progress
+        };
       }
     });
   }
@@ -548,6 +672,11 @@ export const useOrganizerStore = defineStore('organizer', () => {
     eventSource?.close();
     eventSource = null;
     stopSyncFallback();
+    clearWaitTimers();
+    pendingActions.value = [];
+    scanWaitStartedAtMs.value = null;
+    showGlobalWaitChrome.value = false;
+    pendingElapsedSeconds.value = 0;
   }
 
   async function setConflictResolutions(
@@ -557,19 +686,21 @@ export const useOrganizerStore = defineStore('organizer', () => {
     const next = { ...resolutions };
     savedConflictResolutions.value = next;
     try {
-      await enqueueMutation(async () => {
-        const state = await requestRevisionMutation<OrganizerStatePayload>(
-          '/api/conflict-resolutions',
-          () => ({
-            method: 'POST',
-            body: JSON.stringify({
-              revision: revision.value,
-              conflictResolutions: next
+      await trackPendingAction('queue-mutation', 'Saving changes', () =>
+        enqueueMutation(async () => {
+          const state = await requestRevisionMutation<OrganizerStatePayload>(
+            '/api/conflict-resolutions',
+            () => ({
+              method: 'POST',
+              body: JSON.stringify({
+                revision: revision.value,
+                conflictResolutions: next
+              })
             })
-          })
-        );
-        applyServerState(state, { allowRevisionRollback: false });
-      });
+          );
+          applyServerState(state, { allowRevisionRollback: false });
+        })
+      );
     } catch (err: unknown) {
       savedConflictResolutions.value = previous;
       errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -598,12 +729,20 @@ export const useOrganizerStore = defineStore('organizer', () => {
   }
 
   async function startScan(): Promise<void> {
-    lastSseActivityAt = performance.now();
-    await requestJson<{ readonly revision: number }>('/api/scan', { method: 'POST' });
-    if (phase.value !== 'SCANNING') {
-      phase.value = 'SCANNING';
-    }
-    ensureSyncFallback();
+    await trackPendingAction(
+      'scan-input',
+      'Starting Scan',
+      async () => {
+        lastSseActivityAt = performance.now();
+        scanWaitStartedAtMs.value ??= performance.now();
+        await requestJson<{ readonly revision: number }>('/api/scan', { method: 'POST' });
+        if (phase.value !== 'SCANNING') {
+          phase.value = 'SCANNING';
+        }
+        ensureSyncFallback();
+      },
+      { deduplicate: true }
+    );
   }
 
   async function skipScanTask(itemId: ItemId): Promise<void> {
@@ -627,7 +766,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
         activeJob.value = {
           ...activeJob.value,
           audioAnalysisActive: false,
-          secondaryProgress: undefined
+          activeGroups: activeJob.value.activeGroups?.filter((g) => g.groupId !== 'audio')
         };
       }
     } finally {
@@ -648,7 +787,8 @@ export const useOrganizerStore = defineStore('organizer', () => {
       if (activeJob.value) {
         activeJob.value = {
           ...activeJob.value,
-          subtitlesDownloadActive: false
+          subtitlesDownloadActive: false,
+          activeGroups: activeJob.value.activeGroups?.filter((g) => g.groupId !== 'subtitles')
         };
       }
     } finally {
@@ -700,24 +840,31 @@ export const useOrganizerStore = defineStore('organizer', () => {
   }
 
   async function scanVerifier(recalculateTags = false): Promise<void> {
-    lastSseActivityAt = performance.now();
-    verifierState.value = {
-      ...verifierState.value,
-      scanning: true,
-      progress: {
-        completed: 0,
-        total: 0,
-        percent: 0,
-        stageLabel: 'Discovering libraries...',
-        activeTasks: []
+    await trackPendingAction(
+      'verifier-action',
+      'Starting Verifier',
+      async () => {
+        lastSseActivityAt = performance.now();
+        verifierState.value = {
+          ...verifierState.value,
+          scanning: true,
+          progress: {
+            completed: 0,
+            total: 0,
+            percent: 0,
+            stageLabel: 'Discovering libraries...',
+            activeTasks: []
+          },
+          lastFixResult: null
+        };
+        await requestJson<{ readonly revision: number }>('/api/verifier/scan', {
+          method: 'POST',
+          body: JSON.stringify({ recalculateTags })
+        });
+        ensureSyncFallback();
       },
-      lastFixResult: null
-    };
-    await requestJson<{ readonly revision: number }>('/api/verifier/scan', {
-      method: 'POST',
-      body: JSON.stringify({ recalculateTags })
-    });
-    ensureSyncFallback();
+      { deduplicate: true }
+    );
   }
 
   async function fixVerifier(
@@ -727,38 +874,47 @@ export const useOrganizerStore = defineStore('organizer', () => {
     if (entryIds.length === 0) {
       return;
     }
-    lastSseActivityAt = performance.now();
-    verifierState.value = {
-      ...verifierState.value,
-      fixing: true,
-      progress: {
-        completed: 0,
-        total: entryIds.length,
-        percent: 0,
-        stageLabel: 'Applying bottom-up renames...',
-        activeTasks: []
+    await trackPendingAction(
+      'verifier-action',
+      'Starting Verifier',
+      async () => {
+        lastSseActivityAt = performance.now();
+        verifierState.value = {
+          ...verifierState.value,
+          fixing: true,
+          progress: {
+            completed: 0,
+            total: entryIds.length,
+            percent: 0,
+            stageLabel: 'Applying bottom-up renames...',
+            activeTasks: []
+          },
+          lastFixResult: null
+        };
+        await requestJson<{ readonly revision: number }>('/api/verifier/fix', {
+          method: 'POST',
+          body: JSON.stringify({ entryIds, conflictResolutions })
+        });
+        ensureSyncFallback();
       },
-      lastFixResult: null
-    };
-    await requestJson<{ readonly revision: number }>('/api/verifier/fix', {
-      method: 'POST',
-      body: JSON.stringify({ entryIds, conflictResolutions })
-    });
-    ensureSyncFallback();
+      { deduplicate: true }
+    );
   }
 
   async function patchItem(itemId: ItemId, patch: ItemPatch): Promise<void> {
-    await enqueueMutation(async () => {
-      clearConflictResolutions();
-      const next = await requestRevisionMutation<OrganizerStatePayload>(
-        `/api/queue/items/${itemId}`,
-        () => ({
-          method: 'PATCH',
-          body: JSON.stringify({ revision: revision.value, patch })
-        })
-      );
-      applyServerState(next, { allowRevisionRollback: false });
-    });
+    await trackPendingAction('queue-mutation', 'Saving changes', () =>
+      enqueueMutation(async () => {
+        clearConflictResolutions();
+        const next = await requestRevisionMutation<OrganizerStatePayload>(
+          `/api/queue/items/${itemId}`,
+          () => ({
+            method: 'PATCH',
+            body: JSON.stringify({ revision: revision.value, patch })
+          })
+        );
+        applyServerState(next, { allowRevisionRollback: false });
+      })
+    );
   }
 
   async function patchItemsBulk(
@@ -769,22 +925,25 @@ export const useOrganizerStore = defineStore('organizer', () => {
     if (itemIds.length === 0) {
       return;
     }
-    await enqueueMutation(async () => {
-      bulkMutationLabel.value = label ?? 'Applying changes';
-      try {
-        clearConflictResolutions();
-        const next = await requestRevisionMutation<OrganizerStatePayload>(
-          '/api/queue/items/bulk',
-          () => ({
-            method: 'PATCH',
-            body: JSON.stringify({ revision: revision.value, itemIds, patch })
-          })
-        );
-        applyServerState(next, { allowRevisionRollback: false });
-      } finally {
-        bulkMutationLabel.value = null;
-      }
-    });
+    const effectiveLabel = label ?? 'Applying changes';
+    await trackPendingAction('queue-mutation', effectiveLabel, () =>
+      enqueueMutation(async () => {
+        bulkMutationLabel.value = effectiveLabel;
+        try {
+          clearConflictResolutions();
+          const next = await requestRevisionMutation<OrganizerStatePayload>(
+            '/api/queue/items/bulk',
+            () => ({
+              method: 'PATCH',
+              body: JSON.stringify({ revision: revision.value, itemIds, patch })
+            })
+          );
+          applyServerState(next, { allowRevisionRollback: false });
+        } finally {
+          bulkMutationLabel.value = null;
+        }
+      })
+    );
   }
 
   async function applyTracksToSeries(sourceItem: ScannedItem): Promise<void> {
@@ -890,12 +1049,21 @@ export const useOrganizerStore = defineStore('organizer', () => {
   async function startJob(
     conflictResolutions: Readonly<Partial<Record<ItemId, ConflictDecision>>> = {}
   ): Promise<void> {
-    await enqueueMutation(async () => {
-      await requestJson<{ readonly jobId: JobId; readonly revision: number }>('/api/jobs/start', {
-        method: 'POST',
-        body: JSON.stringify({ revision: revision.value, conflictResolutions })
-      });
-    });
+    await trackPendingAction(
+      'process-queue',
+      'Starting Queue',
+      () =>
+        enqueueMutation(async () => {
+          await requestJson<{ readonly jobId: JobId; readonly revision: number }>(
+            '/api/jobs/start',
+            {
+              method: 'POST',
+              body: JSON.stringify({ revision: revision.value, conflictResolutions })
+            }
+          );
+        }),
+      { deduplicate: true }
+    );
   }
 
   async function unlock(force: boolean): Promise<void> {
@@ -934,21 +1102,18 @@ export const useOrganizerStore = defineStore('organizer', () => {
     if (subtitleSyncBusyById.value[itemId]) {
       return null;
     }
-    subtitleSyncBusyById.value = { ...subtitleSyncBusyById.value, [itemId]: 'queued' };
+    subtitleSyncBusyById.value = { ...subtitleSyncBusyById.value, [itemId]: 'running' };
     try {
-      return await enqueueMutation(async () => {
-        subtitleSyncBusyById.value = { ...subtitleSyncBusyById.value, [itemId]: 'running' };
-        const res = await requestRevisionMutation<{
-          readonly item: ScannedItem;
-          readonly report?: SubtitleSyncReport | null;
-          readonly state: OrganizerStatePayload;
-        }>(endpoint, () => ({
-          method,
-          body: JSON.stringify({ revision: revision.value, ...buildBody() })
-        }));
-        applyServerState(res.state, { allowRevisionRollback: false });
-        return res.report ?? null;
-      });
+      const res = await requestRevisionMutation<{
+        readonly item: ScannedItem;
+        readonly report?: SubtitleSyncReport | null;
+        readonly state: OrganizerStatePayload;
+      }>(endpoint, () => ({
+        method,
+        body: JSON.stringify({ revision: revision.value, ...buildBody() })
+      }));
+      applyServerState(res.state, { allowRevisionRollback: false });
+      return res.report ?? null;
     } finally {
       const next = { ...subtitleSyncBusyById.value };
       delete next[itemId];
@@ -986,16 +1151,42 @@ export const useOrganizerStore = defineStore('organizer', () => {
     );
   }
 
+  async function setItemSubtitleSyncFlag(
+    itemId: ItemId,
+    endpointSuffix: 'ignore' | 'manual-verified',
+    payload: Readonly<Record<string, unknown>>
+  ): Promise<SubtitleSyncReport | null> {
+    return trackPendingAction('queue-mutation', 'Saving changes', () =>
+      enqueueMutation(async () => {
+        const res = await requestRevisionMutation<{
+          readonly item: ScannedItem;
+          readonly report?: SubtitleSyncReport | null;
+          readonly state: OrganizerStatePayload;
+        }>(
+          `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/${endpointSuffix}`,
+          () => ({
+            method: 'POST',
+            body: JSON.stringify({ revision: revision.value, ...payload })
+          })
+        );
+        applyServerState(res.state, { allowRevisionRollback: false });
+        return res.report ?? null;
+      })
+    );
+  }
+
   function setItemSubtitleSyncIgnored(
     itemId: ItemId,
     ignored: boolean
   ): Promise<SubtitleSyncReport | null> {
-    return runItemSubtitleSyncMutation(
-      itemId,
-      `/api/queue/items/${encodeURIComponent(itemId)}/subtitle-sync/ignore`,
-      'POST',
-      () => ({ ignored })
-    );
+    return setItemSubtitleSyncFlag(itemId, 'ignore', { ignored });
+  }
+
+  function setItemSubtitleSyncManualVerified(
+    itemId: ItemId,
+    manualVerified: boolean
+  ): Promise<SubtitleSyncReport | null> {
+    return setItemSubtitleSyncFlag(itemId, 'manual-verified', { manualVerified });
   }
 
   async function deleteItemSubtitleShadow(itemId: ItemId): Promise<void> {
@@ -1093,6 +1284,11 @@ export const useOrganizerStore = defineStore('organizer', () => {
     subtitleSyncBusyById,
     unresolvedSubtitleSyncCount,
     bulkMutationLabel,
+    showGlobalWaitChrome,
+    pendingWaitLabel,
+    isWaitingScanStart,
+    hasPendingServerAction,
+    isActionPending,
     logs,
     preflightConflicts,
     preflightDiskSpace,
@@ -1140,6 +1336,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     repairItemSubtitleSync,
     findBestItemSubtitle,
     setItemSubtitleSyncIgnored,
+    setItemSubtitleSyncManualVerified,
     deleteItemSubtitleShadow,
     bulkRecheckSubtitleSync,
     bulkRepairSubtitleSync,

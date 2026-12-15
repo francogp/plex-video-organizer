@@ -129,6 +129,7 @@ function createStubStore(items: ScannedItem[] = [makeItem('m1')]): {
     repairItemSubtitleSync: vi.fn(async () => null),
     findBestItemSubtitle: vi.fn(async () => null),
     setItemSubtitleSyncIgnored: vi.fn(async () => null),
+    setItemSubtitleSyncManualVerified: vi.fn(async () => null),
     deleteItemSubtitleShadow: vi.fn(async () => undefined),
     bulkRecheckSubtitleSync: vi.fn(async () => undefined),
     bulkRepairSubtitleSync: vi.fn(async () => undefined),
@@ -254,10 +255,21 @@ describe('useOrganizerWorkflow', () => {
     const wf = useOrganizerWorkflow(store);
 
     wf.openSingleTrackInspector(item1);
-    await wf.handleSaveTracks(item1.trackSelection);
+    const updatedSelection = {
+      ...item1.trackSelection,
+      subtitleMergeMode: 'selected-only' as const
+    };
+    await wf.handleSaveTracks(updatedSelection);
     expect(store.patchItem).toHaveBeenCalledWith(item1.id, {
-      trackSelection: item1.trackSelection
+      trackSelection: updatedSelection
     });
+
+    // Dirty-check: toggling only manualVerified skips patchItem
+    vi.mocked(store.patchItem).mockClear();
+    wf.openSingleTrackInspector(item1);
+    await wf.handleSaveTracks(item1.trackSelection, { manualVerified: true });
+    expect(store.patchItem).not.toHaveBeenCalled();
+    expect(store.setItemSubtitleSyncManualVerified).toHaveBeenCalledWith(item1.id, true);
 
     wf.handleOpenBulkTracks([item1, item2]);
     await wf.handleSaveTracks(item1.trackSelection);

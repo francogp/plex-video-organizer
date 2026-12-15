@@ -433,8 +433,8 @@ export class ScanCacheDb {
   readonly #upsertSubtitleSyncCacheStmt: Statement;
   readonly #deleteSubtitleSyncCacheStmt: Statement;
   readonly #pruneSubtitleSyncCacheStmt: Statement;
-  readonly #getSubtitleSyncOverridesStmt: Statement;
-  readonly #upsertSubtitleSyncOverridesStmt: Statement;
+  readonly #getSystemConfigStmt: Statement;
+  readonly #upsertSystemConfigStmt: Statement;
   readonly #getAllAutoSubtitlesStmt: Statement;
   readonly #upsertAutoSubtitleStmt: Statement;
   readonly #deleteAutoSubtitleByKeyStmt: Statement;
@@ -596,11 +596,9 @@ export class ScanCacheDb {
     this.#pruneSubtitleSyncCacheStmt = this.#db.prepare(
       'DELETE FROM subtitle_sync_cache WHERE updated_at < ?'
     );
-    this.#getSubtitleSyncOverridesStmt = this.#db.prepare(
-      "SELECT value FROM system_config WHERE key = 'subtitle_sync_overrides'"
-    );
-    this.#upsertSubtitleSyncOverridesStmt = this.#db.prepare(`
-      INSERT INTO system_config (key, value) VALUES ('subtitle_sync_overrides', ?)
+    this.#getSystemConfigStmt = this.#db.prepare('SELECT value FROM system_config WHERE key = ?');
+    this.#upsertSystemConfigStmt = this.#db.prepare(`
+      INSERT INTO system_config (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
     this.#getAllAutoSubtitlesStmt = this.#db.prepare(
@@ -1555,12 +1553,12 @@ export class ScanCacheDb {
     this.#deleteSubtitleSyncCacheStmt.run(subStorageScope, subRelativePath);
   }
 
-  #readSubtitleSyncOverridesMap(): Map<string, boolean> {
+  #readSubtitleSyncFlagMap(configKey: string): Map<string, boolean> {
     const out = new Map<string, boolean>();
     if (this.#closed) {
       return out;
     }
-    const row = this.#getSubtitleSyncOverridesStmt.get();
+    const row = this.#getSystemConfigStmt.get(configKey);
     if (!row || typeof row.value !== 'string') {
       return out;
     }
@@ -1580,14 +1578,70 @@ export class ScanCacheDb {
     }
   }
 
+  #getSubtitleSyncFlag(
+    configKey: string,
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number
+  ): boolean {
+    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
+    return Boolean(this.#readSubtitleSyncFlagMap(configKey).get(key));
+  }
+
+  #setSubtitleSyncFlag(
+    configKey: string,
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number,
+    enabled: boolean
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
+    const map = this.#readSubtitleSyncFlagMap(configKey);
+    if (enabled) {
+      map.set(key, true);
+    } else {
+      map.delete(key);
+    }
+    this.#upsertSystemConfigStmt.run(configKey, JSON.stringify(Object.fromEntries(map)));
+  }
+
+  #deleteSubtitleSyncFlagByPrefix(
+    configKey: string,
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    const prefix = `${subStorageScope}:${subRelativePath}:`;
+    const map = this.#readSubtitleSyncFlagMap(configKey);
+    let changed = false;
+    for (const k of map.keys()) {
+      if (k.startsWith(prefix)) {
+        map.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.#upsertSystemConfigStmt.run(configKey, JSON.stringify(Object.fromEntries(map)));
+    }
+  }
+
   /** Reads whether user explicitly ignored sync warnings for a subtitle file across algo upgrades. */
   public getSubtitleSyncOverride(
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
     subSizeBytes: number
   ): boolean {
-    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
-    return Boolean(this.#readSubtitleSyncOverridesMap().get(key));
+    return this.#getSubtitleSyncFlag(
+      'subtitle_sync_overrides',
+      subStorageScope,
+      subRelativePath,
+      subSizeBytes
+    );
   }
 
   /** Persists or clears user ignore override in `system_config` outside `algo_version`. */
@@ -1597,17 +1651,13 @@ export class ScanCacheDb {
     subSizeBytes: number,
     ignored: boolean
   ): void {
-    if (this.#closed) {
-      return;
-    }
-    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
-    const map = this.#readSubtitleSyncOverridesMap();
-    if (ignored) {
-      map.set(key, true);
-    } else {
-      map.delete(key);
-    }
-    this.#upsertSubtitleSyncOverridesStmt.run(JSON.stringify(Object.fromEntries(map)));
+    this.#setSubtitleSyncFlag(
+      'subtitle_sync_overrides',
+      subStorageScope,
+      subRelativePath,
+      subSizeBytes,
+      ignored
+    );
   }
 
   /** Deletes any persisted ignore override matching `(subStorageScope, subRelativePath)`. */
@@ -1615,21 +1665,53 @@ export class ScanCacheDb {
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string
   ): void {
-    if (this.#closed) {
-      return;
-    }
-    const prefix = `${subStorageScope}:${subRelativePath}:`;
-    const map = this.#readSubtitleSyncOverridesMap();
-    let changed = false;
-    for (const k of map.keys()) {
-      if (k.startsWith(prefix)) {
-        map.delete(k);
-        changed = true;
-      }
-    }
-    if (changed) {
-      this.#upsertSubtitleSyncOverridesStmt.run(JSON.stringify(Object.fromEntries(map)));
-    }
+    this.#deleteSubtitleSyncFlagByPrefix(
+      'subtitle_sync_overrides',
+      subStorageScope,
+      subRelativePath
+    );
+  }
+
+  /** Reads whether user manually verified an unverifiable (`No ref`) subtitle file. */
+  public getSubtitleSyncManualVerified(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number
+  ): boolean {
+    return this.#getSubtitleSyncFlag(
+      'subtitle_sync_manual_verified',
+      subStorageScope,
+      subRelativePath,
+      subSizeBytes
+    );
+  }
+
+  /** Persists or clears manual verification in `system_config` outside `algo_version`. */
+  public setSubtitleSyncManualVerified(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string,
+    subSizeBytes: number,
+    manualVerified: boolean
+  ): void {
+    this.#setSubtitleSyncFlag(
+      'subtitle_sync_manual_verified',
+      subStorageScope,
+      subRelativePath,
+      subSizeBytes,
+      manualVerified
+    );
+  }
+
+  /** Deletes any persisted manual verification matching `(subStorageScope, subRelativePath)`. */
+  public deleteSubtitleSyncManualVerified(
+    subStorageScope: AutoDownloadedSubtitleScope,
+    subRelativePath: string
+  ): void {
+    this.#deleteSubtitleSyncFlagByPrefix(
+      'subtitle_sync_manual_verified',
+      subStorageScope,
+      subRelativePath
+    );
   }
 
   /** Loads all tracked auto-downloaded subtitles keyed by `storageScope:relativePath`. */

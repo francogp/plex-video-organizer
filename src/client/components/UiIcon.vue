@@ -46,9 +46,15 @@ const ICON_SPECS: Readonly<Record<UiIconName, IconSpec>> = {
   refresh: { d: 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6' }
 };
 
-const props = defineProps<{
-  name: UiIconName;
-}>();
+const props = withDefaults(
+  defineProps<{
+    name: UiIconName;
+    size?: number;
+  }>(),
+  {
+    size: 14
+  }
+);
 
 const spec = computed<IconSpec>(() => ICON_SPECS[props.name]);
 </script>
@@ -57,8 +63,8 @@ const spec = computed<IconSpec>(() => ICON_SPECS[props.name]);
   <svg
     class="vo-icon"
     :class="{ 'vo-icon--spin': spec.spin }"
-    width="14"
-    height="14"
+    :width="props.size"
+    :height="props.size"
     viewBox="0 0 24 24"
     :fill="spec.filled ? 'currentColor' : 'none'"
     :stroke="spec.filled ? 'none' : 'currentColor'"
@@ -79,10 +85,12 @@ const spec = computed<IconSpec>(() => ICON_SPECS[props.name]);
 }
 
 .vo-icon--spin {
-  animation: vo-spin 0.9s linear infinite;
+  --vo-spin-duration: 0.9s;
+
+  animation: vo-spin var(--vo-spin-duration) linear infinite;
 
   @media (prefers-reduced-motion: reduce) {
-    animation: none;
+    --vo-spin-duration: 6s;
   }
 }
 

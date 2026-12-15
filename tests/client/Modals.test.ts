@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { defineComponent, nextTick, ref } from 'vue';
 
 import App from '../../src/client/App.vue';
+import AsyncActionButton from '../../src/client/components/AsyncActionButton.vue';
 import BaseModalShell from '../../src/client/components/BaseModalShell.vue';
 import ConflictResolutionModal from '../../src/client/components/ConflictResolutionModal.vue';
 import EtaSimulationModal from '../../src/client/components/EtaSimulationModal.vue';
@@ -1061,7 +1062,7 @@ describe('Client Modals & App', () => {
     expect(wrapper.find('#apply-series').exists()).toBe(false);
   });
 
-  it('TrackInspectorModal isolates audio-only and subtitles-only modes', () => {
+  it('TrackInspectorModal isolates audio-only and subtitles-only modes', async () => {
     const baseItem = {
       id: asItemId('t-mode-1'),
       sourcePath: '/in/Movie.mkv',
@@ -1107,13 +1108,57 @@ describe('Client Modals & App', () => {
 
     const audioOnly = mount(TrackInspectorModal, { props: { item: baseItem, mode: 'audio' } });
     expect(audioOnly.text()).toContain('Audio Tracks');
-    expect(audioOnly.text()).toContain('Save Audio');
+    expect(audioOnly.text()).toContain('Save Changes');
     expect(audioOnly.text()).not.toContain('Subtitle Merge Strategy');
 
     const subsOnly = mount(TrackInspectorModal, { props: { item: baseItem, mode: 'subtitles' } });
     expect(subsOnly.text()).toContain('Subtitles & Sync Inspector');
-    expect(subsOnly.text()).toContain('Save Subtitles');
+    expect(subsOnly.text()).toContain('Save Changes');
     expect(subsOnly.text()).not.toContain('Audio Tracks');
+
+    const syncTargetItem = {
+      ...baseItem,
+      externalSubtitles: [
+        {
+          path: '/in/Movie.spa.srt',
+          relativePath: 'Movie.spa.srt',
+          extension: '.srt' as const,
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            classification: 'LOW_CONFIDENCE' as const,
+            confidencePercent: 30,
+            meanCorr: 0.3,
+            offsetSec: -5,
+            scaleFactor: 1,
+            maxMidResSec: 0,
+            referenceSource: 'embedded_text' as const,
+            windows: [],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-15T00:00:00Z'
+          }
+        }
+      ],
+      trackSelection: {
+        ...baseItem.trackSelection,
+        externalSubtitleOrder: ['/in/Movie.spa.srt']
+      }
+    };
+    const syncModal = mount(TrackInspectorModal, {
+      props: { item: syncTargetItem, mode: 'subtitles' }
+    });
+    expect(syncModal.text()).toContain('Sync Target');
+    expect(syncModal.text()).toContain('Target: Movie.spa.srt');
+    const ignoreCb = syncModal.find('#sub-sync-ignore-checkbox');
+    expect(ignoreCb.exists()).toBe(true);
+    await ignoreCb.setValue(true);
+    expect(syncModal.emitted('save')).toBeUndefined();
+    await syncModal.find('#track-inspector-save-btn').trigger('click');
+    const saved = syncModal.emitted('save');
+    expect(saved?.[0]?.[1]).toEqual({ ignoreSyncWarning: true, manualVerified: false });
   });
 
   it('BaseModalShell focuses native dialog on open, emits close on Escape, and enforces safe light-dismiss', async () => {
@@ -1896,6 +1941,99 @@ describe('Client Modals & App', () => {
     expect(emitted?.subtitlesCustomized).toBe(true);
     expect(emitted?.subtitleMergeMode).toBe('selected-only');
     expect(emitted?.externalSubtitleOrder).toEqual(['/in/Movie.spa.srt', '/in/Movie.eng.srt']);
+    wrapper.unmount();
+  });
+
+  it('AsyncActionButton preserves keyboard focus with aria-disabled and blocks clicks when pending', async () => {
+    const wrapper = mount(AsyncActionButton, {
+      props: { pending: false, pendingLabel: 'Saving…' },
+      slots: { default: 'Save Changes' },
+      attachTo: document.body
+    });
+    const btn = wrapper.find('button');
+    (btn.element as HTMLButtonElement).focus();
+    expect(document.activeElement).toBe(btn.element);
+
+    await (wrapper.setProps as (p: { pending: boolean }) => Promise<void>)({ pending: true });
+    expect(btn.attributes('aria-disabled')).toBe('true');
+    expect(btn.attributes('aria-busy')).toBe('true');
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false);
+    expect(btn.text()).toContain('Saving…');
+    expect(document.activeElement).toBe(btn.element);
+
+    await btn.trigger('click');
+    expect(wrapper.emitted('click')).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it('TrackInspectorModal emits manualVerified draft on save and ignores on cancel', async () => {
+    const item: ScannedItem = {
+      id: asItemId('item-noref'),
+      sourcePath: '/in/NoRef.mkv',
+      relativePath: 'NoRef.mkv',
+      fileName: 'NoRef.mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      include: true,
+      parsedTitle: 'NoRef',
+      tags: [],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 1200,
+        sizeBytes: 1_000_000,
+        bitrateBps: 1_000_000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: '/in/NoRef.spa.srt',
+          relativePath: 'NoRef.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            classification: 'LOW_CONFIDENCE',
+            confidencePercent: 0,
+            meanCorr: 0,
+            offsetSec: 0,
+            scaleFactor: 1,
+            maxMidResSec: 0,
+            referenceSource: 'none',
+            firstVoiceSubSec: 12.5,
+            windows: [],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-15T00:00:00Z'
+          }
+        }
+      ],
+      candidates: [],
+      episodeOrder: 'aired',
+      warnings: [],
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: ['/in/NoRef.spa.srt'],
+        needsUserPrompt: false
+      }
+    };
+    const wrapper = mount(TrackInspectorModal, {
+      props: { item, mode: 'subtitles' }
+    });
+    expect(wrapper.find('#sub-sync-ignore-checkbox').exists()).toBe(false);
+    const manualBox = wrapper.find<HTMLInputElement>('#sub-sync-manual-verified-checkbox');
+    expect(manualBox.exists()).toBe(true);
+    await manualBox.setValue(true);
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    expect(
+      (wrapper.emitted('save')?.[0]?.[1] as { readonly manualVerified?: boolean } | undefined)
+        ?.manualVerified
+    ).toBe(true);
     wrapper.unmount();
   });
 });

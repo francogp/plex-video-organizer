@@ -4,6 +4,7 @@ import path from 'node:path';
 import * as v from 'valibot';
 
 import { runTrackedSlotPool } from '../../domain/concurrency.ts';
+import { PROGRESS_COALESCE_MS } from '../../domain/constants.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
 import { extractPlexTags } from '../../domain/plexTagExtractor.ts';
@@ -26,7 +27,6 @@ import {
   type ItemId,
   type ItemManualOverridePayload,
   type ItemPatch,
-  type JobId,
   type LogLevel,
   type MediaKind,
   type MetadataCandidate,
@@ -35,7 +35,6 @@ import {
   type MetadataLookupOptions,
   type OutputCategory,
   type ScannedItem,
-  type SecondaryJobProgress,
   type SseProgressEvent,
   type SubtitleCandidate,
   type SubtitleProviderId,
@@ -50,6 +49,7 @@ import {
   type ApiRateLimitGuard
 } from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
+import { JobProgressCoordinator } from './jobProgressCoordinator.ts';
 import {
   MOUNT_TIER_NONE,
   buildAllMountLibraryLookup,
@@ -90,13 +90,20 @@ import {
   downloadSubtitleCandidateForItem,
   searchSpanishSubtitlesForItem
 } from './subtitles/subtitleService.ts';
-import { verifyItemSubtitleSync } from './subtitles/subtitleSyncService.ts';
+import {
+  hydrateSkippedSubtitleSync,
+  verifyItemSubtitleSync
+} from './subtitles/subtitleSyncService.ts';
 
 const PERCENT_MAX = 100;
 const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
 const SUBTITLE_SYNC_CONCURRENCY = 2;
-const PROGRESS_COALESCE_MS = 75;
+const SCAN_DISCOVER_WEIGHT = 0.08;
+const SCAN_METADATA_WEIGHT = 0.14;
+const SCAN_SUBTITLES_WEIGHT = 0.14;
+const SCAN_SYNC_WEIGHT = 0.19;
+const SCAN_AUDIO_WEIGHT = 0.45;
 
 const PROVIDER_PRIORITY_TV: Readonly<Record<MetadataCandidate['source'], number>> = {
   tvdb: 0,
@@ -1001,6 +1008,7 @@ export interface ExecuteScanWorkflowOptions {
     entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>
   ) => void;
   readonly scanCacheDb?: ScanCacheDb | null;
+  readonly onCoordinatorCreated?: (coordinator: JobProgressCoordinator) => void;
 }
 
 async function cachedDirectLookup(
@@ -1411,224 +1419,121 @@ interface ParallelScanProgressEmitter {
   readonly dispose: () => void;
 }
 
-type NetworkStageKind = 'metadata' | 'subtitles' | 'sync';
-
-const NETWORK_STAGE_PREFIX: Readonly<Record<NetworkStageKind, string>> = {
-  metadata: 'meta',
-  subtitles: 'sub',
-  sync: 'sync'
-};
-
-const NETWORK_STAGE_LABEL: Readonly<Record<NetworkStageKind, string>> = {
-  metadata: 'Fetching metadata',
-  subtitles: 'Fetching Spanish subtitles',
-  sync: 'Verifying subtitle sync'
-};
-
 function createParallelScanProgressEmitter(
-  scanJobId: JobId,
-  totalItems: number,
+  coordinator: JobProgressCoordinator,
+  _totalItems: number,
   options: ExecuteScanWorkflowOptions
 ): ParallelScanProgressEmitter {
-  const audioState = {
-    active: totalItems > 0,
-    done: totalItems === 0,
-    completed: 0,
-    total: totalItems,
-    percent: 0,
-    etaSeconds: undefined as number | undefined,
-    etaState: undefined as EtaState | undefined,
-    activeTasks: [] as readonly ActiveParallelTask[]
-  };
-  const networkState = {
-    active: totalItems > 0,
-    done: totalItems === 0,
-    stageKind: 'metadata' as NetworkStageKind,
-    completed: 0,
-    total: totalItems,
-    percent: 0,
-    activeTasks: [] as readonly ActiveParallelTask[]
-  };
+  let metaInitialized = false;
+  let subsInitialized = false;
+  let syncInitialized = false;
 
-  let lastEmitAtMs = 0;
-  let lastActiveTaskCount = 0;
-  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
-
-  const clearPendingTimer = (): void => {
-    if (pendingTimer !== null) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-  };
-
-  const emitNow = (): void => {
-    clearPendingTimer();
-    if (disposed || options.isCancelled()) {
-      return;
-    }
-    lastEmitAtMs = performance.now();
-    const audioRunning = audioState.active && !audioState.done && !options.isAudioCancelled?.();
-    const networkRunning = networkState.active && !networkState.done;
-
-    const audioTasks: ActiveParallelTask[] = audioRunning
-      ? audioState.activeTasks.map((t) => ({
-          ...t,
-          taskKey: `audio:${String(t.slot)}`,
-          canSkip: true,
-          stageLabel: 'Analyzing audio'
-        }))
-      : [];
-    const netPrefix = NETWORK_STAGE_PREFIX[networkState.stageKind];
-    const netTaskStage = NETWORK_STAGE_LABEL[networkState.stageKind];
-    const netTasks: ActiveParallelTask[] = networkRunning
-      ? networkState.activeTasks.map((t) => ({
-          ...t,
-          taskKey: `${netPrefix}:${String(t.slot)}`,
-          canSkip: false,
-          stageLabel: netTaskStage
-        }))
-      : [];
-
-    const audioLabel = `Analyzing audio (${String(audioState.completed)}/${String(audioState.total)})`;
-    const networkLabel = `${netTaskStage} (${String(networkState.completed)}/${String(networkState.total)})`;
-
-    let total = networkState.total;
-    let completed = networkState.completed;
-    let percent = networkState.percent;
-    let stageLabel = networkLabel;
-    let etaSeconds: number | undefined;
-    let etaState: EtaState | undefined;
-    let secondaryProgress: SecondaryJobProgress | undefined;
-
-    if (networkRunning && audioRunning) {
-      secondaryProgress = {
-        label: audioLabel,
-        percent: audioState.percent,
-        completedItems: audioState.completed,
-        totalItems: audioState.total
-      };
-    } else if (audioRunning) {
-      total = audioState.total;
-      completed = audioState.completed;
-      percent = audioState.percent;
-      stageLabel = audioLabel;
-      etaSeconds = audioState.etaSeconds;
-      etaState = audioState.etaState;
-    }
-
-    const totalActiveTasks = audioTasks.length + netTasks.length;
-    lastActiveTaskCount = totalActiveTasks;
-
-    options.onProgress({
-      jobId: scanJobId,
-      activeTasks: [...audioTasks, ...netTasks],
-      totalItems: total,
-      completedItems: completed,
-      percent,
-      stage: 'scanning',
-      stageLabel,
-      etaSeconds,
-      etaState,
-      audioAnalysisActive: audioRunning,
-      subtitlesDownloadActive:
-        networkRunning &&
-        networkState.stageKind === 'subtitles' &&
-        !options.isSubtitlesCancelled?.(),
-      subtitleSyncActive: networkRunning && networkState.stageKind === 'sync',
-      secondaryProgress
-    });
-  };
-
-  const scheduleEmit = (currentActiveCount: number): void => {
-    if (disposed || options.isCancelled()) {
-      return;
-    }
-    const elapsed = performance.now() - lastEmitAtMs;
-    if (
-      lastEmitAtMs === 0 ||
-      (lastActiveTaskCount === 0 && currentActiveCount > 0) ||
-      elapsed >= PROGRESS_COALESCE_MS
-    ) {
-      emitNow();
-      return;
-    }
-    if (pendingTimer === null) {
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-        emitNow();
-      }, PROGRESS_COALESCE_MS - elapsed);
-    }
-  };
-
-  const applyNetworkStageProgress = (
-    stageKind: Exclude<NetworkStageKind, 'subtitles'>,
-    completed: number,
-    total: number,
-    activeTasks: readonly ActiveParallelTask[]
+  const initEtaInventory = (
+    workType: 'scan_metadata' | 'scan_subtitles' | 'scan_subtitle_sync',
+    count: number,
+    concurrency: number
   ): void => {
-    networkState.active = total > 0;
-    networkState.done = false;
-    networkState.stageKind = stageKind;
-    networkState.completed = completed;
-    networkState.total = total;
-    networkState.percent =
-      total > 0 ? Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)) : 0;
-    networkState.activeTasks = activeTasks;
-    scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
+    if (!options.etaPredictor || count <= 0) {
+      return;
+    }
+    const entries = Array.from({ length: count }, (_, idx) => ({
+      itemId: `${workType}:${String(idx)}` as ItemId,
+      fileName: `${workType} #${String(idx + 1)}`,
+      profile: 'default' as const,
+      units: 1
+    }));
+    options.etaPredictor.initStageInventory(workType, entries, concurrency);
+    options.etaPredictor.activateWorkType(workType);
   };
 
   return {
     updateAudio: (params): void => {
-      audioState.completed = params.completed;
-      audioState.total = params.total;
-      audioState.percent = params.percent;
-      audioState.activeTasks = params.activeTasks;
-      audioState.etaSeconds = params.etaSeconds;
-      audioState.etaState = params.etaState;
-      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
+      if (options.isAudioCancelled?.()) {
+        coordinator.cancelGroup('audio');
+        options.etaPredictor?.completeWorkType('volumedetect');
+        return;
+      }
+      coordinator.syncGroupTasks(
+        'audio',
+        params.activeTasks.map((t) => ({ ...t, canSkip: true, stageLabel: 'Analyzing audio' })),
+        params.completed,
+        params.total
+      );
     },
     completeAudio: (): void => {
-      audioState.done = true;
-      audioState.activeTasks = [];
-      emitNow();
+      if (options.isAudioCancelled?.()) {
+        coordinator.cancelGroup('audio');
+      } else {
+        coordinator.completeGroup('audio');
+      }
+      options.etaPredictor?.completeWorkType('volumedetect');
     },
     updateMetadata: (completed, total, activeTasks): void => {
-      applyNetworkStageProgress('metadata', completed, total, activeTasks);
+      if (!metaInitialized) {
+        metaInitialized = true;
+        initEtaInventory('scan_metadata', total, 4);
+      }
+      coordinator.syncGroupTasks(
+        'metadata',
+        activeTasks.map((t) => ({ ...t, canSkip: false, stageLabel: 'Fetching metadata' })),
+        completed,
+        total
+      );
     },
     completeMetadata: (): void => {
-      networkState.activeTasks = [];
+      coordinator.completeGroup('metadata');
+      options.etaPredictor?.completeWorkType('scan_metadata');
       if (!options.autoDownloadSubtitles || Boolean(options.isSubtitlesCancelled?.())) {
-        networkState.done = true;
+        coordinator.cancelGroup('subtitles');
       }
-      emitNow();
     },
-    updateSubtitles: (completed, total, percent, activeTasks): void => {
-      networkState.active = total > 0;
-      networkState.done = false;
-      networkState.stageKind = 'subtitles';
-      networkState.completed = completed;
-      networkState.total = total;
-      networkState.percent = percent;
-      networkState.activeTasks = activeTasks;
-      scheduleEmit(audioState.activeTasks.length + networkState.activeTasks.length);
+    updateSubtitles: (completed, total, _percent, activeTasks): void => {
+      if (options.isSubtitlesCancelled?.()) {
+        coordinator.cancelGroup('subtitles');
+        options.etaPredictor?.completeWorkType('scan_subtitles');
+        return;
+      }
+      if (!subsInitialized) {
+        subsInitialized = true;
+        initEtaInventory('scan_subtitles', total, SUBTITLE_DOWNLOAD_CONCURRENCY);
+      }
+      coordinator.syncGroupTasks(
+        'subtitles',
+        activeTasks.map((t) => ({
+          ...t,
+          canSkip: false,
+          stageLabel: 'Fetching Spanish subtitles'
+        })),
+        completed,
+        total
+      );
     },
     completeSubtitles: (): void => {
-      networkState.done = true;
-      networkState.activeTasks = [];
-      emitNow();
+      if (options.isSubtitlesCancelled?.()) {
+        coordinator.cancelGroup('subtitles');
+      } else {
+        coordinator.completeGroup('subtitles');
+      }
+      options.etaPredictor?.completeWorkType('scan_subtitles');
     },
     updateSubtitleSync: (completed, total, activeTasks): void => {
-      applyNetworkStageProgress('sync', completed, total, activeTasks);
+      if (!syncInitialized) {
+        syncInitialized = true;
+        initEtaInventory('scan_subtitle_sync', total, SUBTITLE_SYNC_CONCURRENCY);
+      }
+      coordinator.syncGroupTasks(
+        'sync',
+        activeTasks.map((t) => ({ ...t, canSkip: false, stageLabel: 'Verifying subtitle sync' })),
+        completed,
+        total
+      );
     },
     completeSubtitleSync: (): void => {
-      networkState.done = true;
-      networkState.activeTasks = [];
-      emitNow();
+      coordinator.completeGroup('sync');
+      options.etaPredictor?.completeWorkType('scan_subtitle_sync');
     },
     dispose: (): void => {
-      disposed = true;
-      clearPendingTimer();
+      coordinator.dispose();
     }
   };
 }
@@ -2029,15 +1934,39 @@ async function runSubtitleSyncVerificationPhase(
   const shadowPrefix = options.config.configDir
     ? formatConfigSubtitlesPrefix(options.config.configDir)
     : undefined;
-  const targets = deduped.filter((item) =>
+  const candidateTargets = deduped.filter((item) =>
     Boolean(selectActiveSpanishSubtitle(item.externalSubtitles ?? [], shadowPrefix))
   );
-  if (targets.length === 0 || options.isCancelled()) {
+  if (candidateTargets.length === 0 || options.isCancelled()) {
     return deduped;
   }
 
-  const acquireStage2Slot = createStage2Semaphore();
   const updatedById = new Map<ItemId, ScannedItem>();
+  const targets: ScannedItem[] = [];
+  for (const item of candidateTargets) {
+    if (options.isCancelled()) {
+      return deduped;
+    }
+    try {
+      const skipped = await hydrateSkippedSubtitleSync(
+        item,
+        options.config,
+        options.scanCacheDb ?? null
+      );
+      if (skipped) {
+        updatedById.set(item.id, skipped.item);
+        continue;
+      }
+    } catch {
+      // Fall back to queued verification if pre-hydration stat fails.
+    }
+    targets.push(item);
+  }
+  if (targets.length === 0 || options.isCancelled()) {
+    return deduped.map((item) => updatedById.get(item.id) ?? item);
+  }
+
+  const acquireStage2Slot = createStage2Semaphore();
   emitter.updateSubtitleSync(0, targets.length, []);
 
   try {
@@ -2426,6 +2355,68 @@ function preserveUserTrackSelectionsOnRescan(
 export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): Promise<void> {
   const scanJobId = asJobId('scan');
   const lookupCache = new Map<string, readonly MetadataCandidate[]>();
+  const coordinator = new JobProgressCoordinator((snap) => {
+    if (options.isCancelled()) {
+      return;
+    }
+    const etaEstimate = options.etaPredictor?.getEstimate();
+    const activeIds = new Set(snap.activeGroups.map((g) => g.groupId));
+    options.onProgress({
+      jobId: scanJobId,
+      activeTasks: snap.activeTasks,
+      totalItems: snap.totalItems,
+      completedItems: snap.completedItems,
+      percent: snap.overallPercent,
+      stage: 'scanning',
+      stageLabel: snap.stageLabel,
+      etaSeconds: etaEstimate?.etaSeconds,
+      etaState: etaEstimate?.etaState,
+      audioAnalysisActive: activeIds.has('audio') && !options.isAudioCancelled?.(),
+      subtitlesDownloadActive: activeIds.has('subtitles') && !options.isSubtitlesCancelled?.(),
+      subtitleSyncActive: activeIds.has('sync'),
+      activeGroups: snap.activeGroups
+    });
+  }, PROGRESS_COALESCE_MS);
+  coordinator.registerGroup({
+    groupId: 'discover',
+    badgeKey: 'probe',
+    label: 'Probing media',
+    totalItems: 0,
+    weight: SCAN_DISCOVER_WEIGHT,
+    active: true
+  });
+  coordinator.registerGroup({
+    groupId: 'metadata',
+    badgeKey: 'meta',
+    label: 'Fetching metadata',
+    totalItems: 0,
+    weight: SCAN_METADATA_WEIGHT
+  });
+  if (options.autoDownloadSubtitles) {
+    coordinator.registerGroup({
+      groupId: 'subtitles',
+      badgeKey: 'subs',
+      label: 'Fetching Spanish subtitles',
+      totalItems: 0,
+      weight: SCAN_SUBTITLES_WEIGHT
+    });
+  }
+  coordinator.registerGroup({
+    groupId: 'sync',
+    badgeKey: 'sync',
+    label: 'Verifying subtitle sync',
+    totalItems: 0,
+    weight: SCAN_SYNC_WEIGHT
+  });
+  coordinator.registerGroup({
+    groupId: 'audio',
+    badgeKey: 'audio',
+    label: 'Analyzing audio',
+    totalItems: 0,
+    weight: SCAN_AUDIO_WEIGHT
+  });
+  options.onCoordinatorCreated?.(coordinator);
+
   try {
     options.onLog('info', `Scanning ${options.config.inputDir}...`);
     const rawScanned = await scanInputDirectory(
@@ -2440,22 +2431,11 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
           if (options.isCancelled()) {
             return;
           }
-          const etaEstimate = options.etaPredictor?.getEstimate();
-          options.onProgress({
-            jobId: scanJobId,
-            activeTasks: [],
-            totalItems: total,
-            completedItems: completed,
-            percent:
-              total > 0 ? Math.min(PERCENT_MAX, Math.round((completed / total) * PERCENT_MAX)) : 0,
-            stage: 'scanning',
-            stageLabel: `Probing media (${String(completed)}/${String(total)})`,
-            etaSeconds: etaEstimate?.etaSeconds,
-            etaState: etaEstimate?.etaState
-          });
+          coordinator.updateGroupCount('discover', completed, total);
         }
       }
     );
+    coordinator.completeGroup('discover');
     const {
       items: restoredScanned,
       touchedPaths,
@@ -2482,17 +2462,11 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
       options.onLog('info', options.etaPredictor.formatBaselineSummaryLog());
     }
 
-    const emitter = createParallelScanProgressEmitter(scanJobId, restoredScanned.length, options);
-    let audioItems: readonly ScannedItem[];
-    let metadataAndSubItems: readonly ScannedItem[];
-    try {
-      [audioItems, metadataAndSubItems] = await Promise.all([
-        runScanAudioAnalysisPhase(restoredScanned, options, emitter),
-        runMetadataAndSubtitlesBranch(restoredScanned, lookupCache, options, emitter)
-      ]);
-    } finally {
-      emitter.dispose();
-    }
+    const emitter = createParallelScanProgressEmitter(coordinator, restoredScanned.length, options);
+    const [audioItems, metadataAndSubItems] = await Promise.all([
+      runScanAudioAnalysisPhase(restoredScanned, options, emitter),
+      runMetadataAndSubtitlesBranch(restoredScanned, lookupCache, options, emitter)
+    ]);
 
     if (options.isCancelled()) {
       options.onCancelledItems(
@@ -2509,5 +2483,7 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
     }
     const msg = err instanceof Error ? err.message : String(err);
     options.onError(msg);
+  } finally {
+    coordinator.dispose();
   }
 }

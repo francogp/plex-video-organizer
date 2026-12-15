@@ -20,6 +20,7 @@ import {
   ISO_639_2_PRESETS,
   JOB_PHASES,
   JOB_RETRY_ATTEMPTS,
+  JOB_STAGE_BADGE_KEYS,
   JOB_STAGE_KINDS,
   LOCK_ERROR_CODES,
   LOG_LEVELS,
@@ -276,6 +277,7 @@ export const SubtitleSyncReportSchema = v.object({
   windows: v.array(SubtitleSyncWindowSchema),
   repaired: v.boolean(),
   ignoredByUser: v.boolean(),
+  manualVerified: v.optional(v.boolean()),
   checkedAt: v.string()
 });
 export type SubtitleSyncReport = v.InferOutput<typeof SubtitleSyncReportSchema>;
@@ -502,11 +504,16 @@ export interface ActiveParallelTask {
   readonly stageLabel?: string;
 }
 
-export interface SecondaryJobProgress {
+export type JobStageBadgeKey = (typeof JOB_STAGE_BADGE_KEYS)[number];
+
+export interface JobGroupProgress {
+  readonly groupId: string;
+  readonly badgeKey: JobStageBadgeKey;
+  readonly badgeText: string;
   readonly label: string;
-  readonly percent: number;
   readonly completedItems: number;
   readonly totalItems: number;
+  readonly percent: number;
 }
 
 export interface SlotProgressSnapshot {
@@ -533,7 +540,7 @@ export interface ActiveJobProgress {
   readonly audioAnalysisActive?: boolean;
   readonly subtitlesDownloadActive?: boolean;
   readonly subtitleSyncActive?: boolean;
-  readonly secondaryProgress?: SecondaryJobProgress;
+  readonly activeGroups?: readonly JobGroupProgress[];
 }
 
 export interface BulkItemPatchRequest {
@@ -600,6 +607,7 @@ export interface VerifierProgress {
   readonly percent: number;
   readonly stageLabel: string;
   readonly activeTasks: readonly ActiveParallelTask[];
+  readonly activeGroups?: readonly JobGroupProgress[];
   readonly etaSeconds?: number;
   readonly etaState?: EtaState;
 }
@@ -669,7 +677,7 @@ export interface SseProgressEvent {
   readonly audioAnalysisActive?: boolean;
   readonly subtitlesDownloadActive?: boolean;
   readonly subtitleSyncActive?: boolean;
-  readonly secondaryProgress?: SecondaryJobProgress;
+  readonly activeGroups?: readonly JobGroupProgress[];
 }
 
 export const EtaWorkTypeSchema = v.picklist(ETA_WORK_TYPES);

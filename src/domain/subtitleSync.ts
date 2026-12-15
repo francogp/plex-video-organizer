@@ -944,7 +944,7 @@ export function isSubtitleSyncReportBlocking(report: SubtitleSyncReport | undefi
   if (report === undefined) {
     return true;
   }
-  if (report.ignoredByUser || isUnverifiableNoReference(report)) {
+  if (report.ignoredByUser || report.manualVerified) {
     return false;
   }
   if (report.classification === 'LOW_CONFIDENCE') {

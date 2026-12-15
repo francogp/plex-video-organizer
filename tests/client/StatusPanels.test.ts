@@ -669,6 +669,16 @@ describe('StatusPanels', () => {
 
     expect(
       formatOverallBarLabel({
+        percent: 44,
+        completed: 0,
+        total: 9,
+        stageLabel: 'Verifying subtitle sync',
+        fallbackStage: 'Discovering media files',
+        hideItemCount: true
+      })
+    ).toBe('Overall · 44%');
+    expect(
+      formatOverallBarLabel({
         percent: 40,
         completed: 2,
         total: 5,
@@ -838,23 +848,43 @@ describe('StatusPanels', () => {
           jobId: asJobId('scan'),
           totalItems: 10,
           completedItems: 4,
-          currentPercent: 40,
-          stageLabel: 'Fetching metadata (4/10)',
+          currentPercent: 44,
+          stageLabel: 'Verifying subtitle sync (0/9)',
           audioAnalysisActive: true,
-          secondaryProgress: {
-            label: 'Analyzing audio (2/10)',
-            percent: 20,
-            completedItems: 2,
-            totalItems: 10
-          },
+          activeGroups: [
+            {
+              groupId: 'sync',
+              badgeKey: 'sync',
+              badgeText: 'SYNC',
+              label: 'Verifying subtitle sync',
+              completedItems: 0,
+              totalItems: 9,
+              percent: 0
+            },
+            {
+              groupId: 'audio',
+              badgeKey: 'audio',
+              badgeText: 'AUDIO',
+              label: 'Analyzing audio',
+              completedItems: 2,
+              totalItems: 10,
+              percent: 20
+            }
+          ],
           activeTasks: []
         }
       }
     });
 
     const bars = wrapper.findAll('.vo-progress__bar');
-    expect(bars).toHaveLength(2);
+    expect(bars).toHaveLength(3);
+    expect(wrapper.text()).toContain('SYNC');
+    expect(wrapper.text()).toContain('AUDIO');
     expect(wrapper.text()).toContain('Analyzing audio (2/10)');
+    expect(wrapper.text()).toContain('TOTAL');
+    expect(wrapper.text()).toContain('Overall · 44%');
+    const tags = wrapper.findAll('.vo-progress__bar-tag');
+    expect(tags.at(-1)?.text()).toBe('Overall · 44%');
     const cancelAudioBtn = wrapper.find('#status-bar-cancel-audio-btn');
     expect(cancelAudioBtn.exists()).toBe(true);
     await cancelAudioBtn.trigger('click');
@@ -1036,5 +1066,43 @@ describe('StatusPanels', () => {
     } finally {
       matchMediaSpy.mockRestore();
     }
+  });
+
+  it('AppHeader renders 4px indeterminate progress bar, Waiting server pill, and Starting Scan button state', () => {
+    const wrapper = mount(AppHeader, {
+      props: {
+        appSemver: '1.12.5',
+        phase: 'IDLE',
+        clientId: 'c1:t1',
+        activeTab: 'organizer',
+        queueCount: 0,
+        verifierCount: 0,
+        theme: 'dark',
+        isInitializing: false,
+        isLockedByOther: false,
+        isBusy: false,
+        canProcessQueue: false,
+        hasUnresolvedConflicts: false,
+        includedQueueCount: 0,
+        verifierScanning: false,
+        verifierFixing: false,
+        selectedVerifierCount: 0,
+        recalculateVerifierTags: false,
+        mountPaths: null,
+        preferredLanguages: ['eng', 'spa'],
+        audioPreferredLanguages: ['spa', 'eng'],
+        pendingScan: true,
+        showGlobalWaitChrome: true,
+        pendingWaitLabel: 'Waiting server · 4s'
+      }
+    });
+
+    expect(wrapper.find('progress.vo-header-wait-progress').exists()).toBe(true);
+    expect(wrapper.find('.vo-wait-pill').text()).toContain('Waiting server · 4s');
+    const scanBtn = wrapper.find('.vo-btn--scan');
+    expect(scanBtn.text()).toContain('Starting Scan…');
+    expect(scanBtn.attributes('aria-disabled')).toBe('true');
+    expect(scanBtn.attributes('aria-busy')).toBe('true');
+    wrapper.unmount();
   });
 });

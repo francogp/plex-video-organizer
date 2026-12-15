@@ -69,6 +69,10 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   readonly logs: readonly SseLogEvent[];
   readonly items: readonly ScannedItem[];
   readonly verifierState: VerifierState;
+  readonly showGlobalWaitChrome?: boolean;
+  readonly pendingWaitLabel?: string | null;
+  readonly isWaitingScanStart?: boolean;
+  isActionPending?(key: string): boolean;
   toggleTheme(): void;
   startScan(): Promise<void>;
   scanVerifier(recalculateTags?: boolean): Promise<void>;
@@ -212,6 +216,10 @@ const activeJobSummaryText = computed<string>(() => {
     :subtitle-providers="store.subtitleProviders"
     :refreshing-subtitle-providers="store.refreshingSubtitleProviders"
     :app-time-zone="store.appTimeZone"
+    :pending-scan="Boolean(store.isWaitingScanStart || store.isActionPending?.('scan-input'))"
+    :pending-process="Boolean(store.isActionPending?.('process-queue'))"
+    :show-global-wait-chrome="Boolean(store.showGlobalWaitChrome)"
+    :pending-wait-label="wf.hasOpenModal.value ? null : (store.pendingWaitLabel ?? null)"
     @toggle-theme="store.toggleTheme()"
     @scan-input="void store.startScan().catch(() => undefined)"
     @process-queue="wf.handleProcess()"

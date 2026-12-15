@@ -10,6 +10,7 @@ import type {
   VerifierEntryId
 } from '../../domain/types.ts';
 import { formatBytesHuman } from '../utils/formatters.ts';
+import AsyncActionButton from './AsyncActionButton.vue';
 import BaseModalShell from './BaseModalShell.vue';
 import ConflictComparisonCard from './ConflictComparisonCard.vue';
 import UiIcon from './UiIcon.vue';
@@ -22,10 +23,12 @@ const props = withDefaults(
     readonly diskSpace?: readonly DiskSpaceCheck[];
     readonly initialResolutions?: Readonly<Partial<Record<TId, ConflictDecision>>>;
     readonly mode?: ConflictModalMode;
+    readonly saving?: boolean;
   }>(),
   {
     title: 'Pre-Flight Conflicts',
-    mode: 'confirm'
+    mode: 'confirm',
+    saving: false
   }
 );
 
@@ -114,6 +117,7 @@ const allResolved = computed((): boolean => resolvedCount.value === props.confli
     :title="title"
     :badge="String(conflicts.length)"
     :z-offset="1"
+    :busy="Boolean(props.saving)"
     @close="emit('close')"
   >
     <template #header-meta>
@@ -183,33 +187,41 @@ const allResolved = computed((): boolean => resolvedCount.value === props.confli
     </div>
 
     <template #footer>
-      <button id="conflict-back-btn" type="button" class="vo-btn" @click="emit('close')">
+      <button
+        id="conflict-back-btn"
+        type="button"
+        class="vo-btn"
+        :disabled="Boolean(props.saving)"
+        @click="emit('close')"
+      >
         <span aria-hidden="true">⬅️</span> Back
       </button>
       <div class="vo-modal-footer-actions">
-        <button
+        <AsyncActionButton
           v-if="mode !== 'confirm'"
           id="conflict-save-btn"
-          type="button"
           class="vo-btn"
           :class="{ 'vo-btn--primary': mode === 'save-only' }"
           :disabled="!allResolved"
+          :pending="Boolean(props.saving)"
+          pending-label="Saving…"
           @click="emit('save', decisions)"
         >
           <span aria-hidden="true">💾</span>
           {{ conflicts.length === 1 ? 'Save Decision' : 'Save Decisions' }}
-        </button>
-        <button
+        </AsyncActionButton>
+        <AsyncActionButton
           v-if="mode !== 'save-only'"
           id="conflict-confirm-btn"
-          type="button"
           class="vo-btn vo-btn--primary"
           :disabled="!allResolved"
+          :pending="Boolean(props.saving)"
+          pending-label="Saving…"
           @click="emit('confirm', decisions)"
         >
           <UiIcon name="bolt" />
           {{ mode === 'save-and-confirm' ? 'Confirm & Apply' : 'Confirm & Process' }}
-        </button>
+        </AsyncActionButton>
       </div>
     </template>
   </BaseModalShell>

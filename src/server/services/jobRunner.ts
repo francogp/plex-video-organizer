@@ -77,6 +77,7 @@ import {
   executeMoveJob,
   selectProcessableQueueItems
 } from './jobExecutionService.ts';
+import type { JobProgressCoordinator } from './jobProgressCoordinator.ts';
 import { initVerifierFixEtaStage } from './libraryVerifierService.ts';
 import { detectFfmpegVersion, probeMedia } from './media/ffmpegRunner.ts';
 import { configureMetadataCache } from './metadata/metadataCache.ts';
@@ -203,6 +204,7 @@ export class JobRunner {
   #conflictResolutions: Partial<Record<ItemId, ConflictDecision>> = {};
   #activeJob: ActiveJobProgress | null = null;
   #activeEtaPredictor: EtaPredictor | null = null;
+  #activeCoordinator: JobProgressCoordinator | null = null;
   #lastError: string | null = null;
   readonly #activeChildren = new Set<ChildProcess>();
   readonly #activeScanChildrenByItemId = new Map<ItemId, ChildProcess>();
@@ -482,7 +484,11 @@ export class JobRunner {
     if (this.#activeEtaPredictor) {
       const mode =
         this.#phase === 'SCANNING' || this.#verifier.scanning ? 'scanning' : 'processing';
-      return this.#activeEtaPredictor.getSimulationSnapshot(mode);
+      return this.#activeEtaPredictor.getSimulationSnapshot(
+        mode,
+        undefined,
+        this.#activeCoordinator?.getSnapshot().overallFraction
+      );
     }
     if (verifierEntryIds !== undefined) {
       const selectedSet = new Set(verifierEntryIds);
@@ -710,7 +716,9 @@ export class JobRunner {
       etaState: evt.etaState,
       drainRequested: evt.drainRequested ?? this.#activeJob?.drainRequested,
       audioAnalysisActive: evt.audioAnalysisActive,
-      secondaryProgress: evt.secondaryProgress
+      subtitlesDownloadActive: evt.subtitlesDownloadActive,
+      subtitleSyncActive: evt.subtitleSyncActive,
+      activeGroups: evt.activeGroups
     };
     this.#emitProgress(evt);
   }
@@ -1094,11 +1102,12 @@ export class JobRunner {
       this.#killChildProcess(child);
     }
     this.#activeScanChildrenByItemId.clear();
+    this.#activeEtaPredictor?.completeWorkType('volumedetect');
     this.#activeEtaPredictor?.clearStage('volumedetect');
+    this.#activeCoordinator?.cancelGroup('audio');
     this.#activeJob = {
       ...this.#activeJob,
-      audioAnalysisActive: false,
-      secondaryProgress: undefined
+      audioAnalysisActive: false
     };
     this.#emitLog(
       'info',
@@ -1122,6 +1131,8 @@ export class JobRunner {
       return { revision: this.#revision };
     }
     this.#subtitlesCancelled = true;
+    this.#activeEtaPredictor?.completeWorkType('scan_subtitles');
+    this.#activeCoordinator?.cancelGroup('subtitles');
     this.#activeJob = {
       ...this.#activeJob,
       subtitlesDownloadActive: false
@@ -1215,6 +1226,9 @@ export class JobRunner {
         audioPreferredLanguages: this.#audioPreferredLanguages,
         autoDownloadSubtitles: this.#autoDownloadSubtitles,
         etaPredictor: session.etaPredictor,
+        onCoordinatorCreated: (coord) => {
+          this.#activeCoordinator = coord;
+        },
         previousItemsByPath: previousByPath,
         persistedTrackOverrides,
         persistedManualOverrides,
@@ -1282,6 +1296,7 @@ export class JobRunner {
         }
       });
     } finally {
+      this.#activeCoordinator = null;
       syncDb?.close();
       void purgeExpiredBackups(this.#config.configDir).catch((err: unknown) => {
         this.#emitLog(
@@ -1774,33 +1789,79 @@ export class JobRunner {
     readonly report: SubtitleSyncReport | null;
     readonly state: OrganizerStatePayload;
   }> {
-    return this.#runSingleItemSubtitleSync(clientId, revision, itemId, async (item) => {
-      const shadowPrefix = formatConfigSubtitlesPrefix(this.#config.configDir);
-      const activeSub = selectActiveSpanishSubtitle(item.externalSubtitles, shadowPrefix);
-      if (!activeSub) {
-        throw createMissingSpanishSubtitleError();
+    return this.#setItemSubtitleSyncFlag(clientId, revision, itemId, 'ignored', ignored);
+  }
+
+  public async setItemSubtitleSyncManualVerified(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId,
+    manualVerified: boolean
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    return this.#setItemSubtitleSyncFlag(
+      clientId,
+      revision,
+      itemId,
+      'manualVerified',
+      manualVerified
+    );
+  }
+
+  async #setItemSubtitleSyncFlag(
+    clientId: ClientId,
+    revision: number,
+    itemId: ItemId,
+    flag: 'ignored' | 'manualVerified',
+    enabled: boolean
+  ): Promise<{
+    readonly item: ScannedItem;
+    readonly report: SubtitleSyncReport | null;
+    readonly state: OrganizerStatePayload;
+  }> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    const idx = this.#requireIdleItemIndex(revision, itemId);
+    const item = this.#items[idx]!;
+    const shadowPrefix = formatConfigSubtitlesPrefix(this.#config.configDir);
+    const activeSub = selectActiveSpanishSubtitle(item.externalSubtitles, shadowPrefix);
+    if (!activeSub) {
+      throw createMissingSpanishSubtitleError();
+    }
+    const resolvedSubPath = await resolvePortableInputPath(
+      this.#config,
+      activeSub.path,
+      activeSub.relativePath
+    );
+    const stat = await fs.stat(resolvedSubPath);
+    const scope = resolveSubtitleStorageScope(resolvedSubPath, this.#config.configDir);
+    this.#withLogDb((db) => {
+      if (flag === 'ignored') {
+        db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, enabled);
+      } else {
+        db.setSubtitleSyncManualVerified(scope, activeSub.relativePath, stat.size, enabled);
       }
-      const resolvedSubPath = await resolvePortableInputPath(
-        this.#config,
-        activeSub.path,
-        activeSub.relativePath
-      );
-      const stat = await fs.stat(resolvedSubPath);
-      const scope = resolveSubtitleStorageScope(resolvedSubPath, this.#config.configDir);
-      this.#withLogDb((db) => {
-        db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, ignored);
-      }, 'persist subtitle sync ignore override');
-      const nextReport: SubtitleSyncReport | undefined = activeSub.syncReport
-        ? { ...activeSub.syncReport, ignoredByUser: ignored }
-        : undefined;
-      const updatedItem: ScannedItem = {
-        ...item,
-        externalSubtitles: item.externalSubtitles.map((s) =>
-          s.path === activeSub.path ? { ...s, syncReport: nextReport } : s
-        )
-      };
-      return { item: updatedItem, report: nextReport ?? null };
-    });
+    }, `persist subtitle sync ${flag} flag`);
+    const nextReport: SubtitleSyncReport | undefined = activeSub.syncReport
+      ? flag === 'ignored'
+        ? { ...activeSub.syncReport, ignoredByUser: enabled }
+        : { ...activeSub.syncReport, manualVerified: enabled }
+      : undefined;
+    const updatedItem: ScannedItem = {
+      ...item,
+      externalSubtitles: item.externalSubtitles.map((s) =>
+        s.path === activeSub.path ? { ...s, syncReport: nextReport } : s
+      )
+    };
+    const targetIdx = this.#requireIdleItemIndex(revision, itemId);
+    this.#items[targetIdx] = updatedItem;
+    this.#revision += 1;
+    await this.#persistQueue();
+    this.#emitState();
+    return { item: updatedItem, report: nextReport ?? null, state: this.getState() };
   }
 
   public async deleteItemSubtitleShadow(
@@ -1907,6 +1968,7 @@ export class JobRunner {
     const manualKey = buildAutoSubtitleKey(this.#config, downloaded);
     this.#withLogDb((db) => {
       db.deleteAutoDownloadedSubtitlesByKeys([manualKey]);
+      db.deleteSubtitleSyncManualVerified(manualKey.storageScope, manualKey.relativePath);
     }, 'untrack manual subtitle download');
     this.#revision += 1;
     await this.#persistQueue();
@@ -2216,6 +2278,9 @@ export class JobRunner {
           this.#inFlightItemIds.delete(itemId);
         },
         etaPredictor: session.etaPredictor,
+        onCoordinatorCreated: (coord) => {
+          this.#activeCoordinator = coord;
+        },
         isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isDraining: () => this.#drainingAfterCurrent,
         createChildTracker: () => this.#createChildTracker(),
@@ -2401,6 +2466,7 @@ export class JobRunner {
     operation: 'scan' | 'fix',
     run: (ctx: {
       readonly etaPredictor: EtaPredictor;
+      readonly onCoordinatorCreated: (coordinator: JobProgressCoordinator) => void;
       readonly onLog: (level: LogLevel, message: string) => void;
       readonly onProgress: (progress: NonNullable<VerifierState['progress']>) => void;
       readonly onError: (msg: string) => void;
@@ -2414,6 +2480,9 @@ export class JobRunner {
     try {
       await run({
         etaPredictor: session.etaPredictor,
+        onCoordinatorCreated: (coord) => {
+          this.#activeCoordinator = coord;
+        },
         onLog: (level, message): void => {
           this.#emitLog(level, message);
         },
@@ -2429,7 +2498,9 @@ export class JobRunner {
           ) {
             lastProgressEmitAt = now;
             lastStageLabel = progress.stageLabel;
-            this.#emitState();
+            for (const sub of this.#subscribers) {
+              sub.send('verifier-progress', progress);
+            }
           }
         },
         onError: (msg): void => {
@@ -2437,6 +2508,7 @@ export class JobRunner {
         }
       });
     } finally {
+      this.#activeCoordinator = null;
       if (this.#activeEtaPredictor === session.etaPredictor) {
         this.#activeEtaPredictor = null;
       }

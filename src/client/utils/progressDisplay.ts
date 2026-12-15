@@ -12,6 +12,7 @@ export interface OverallBarLabelOptions {
   readonly total: number;
   readonly stageLabel?: string;
   readonly fallbackStage: string;
+  readonly hideItemCount?: boolean;
 }
 
 const TRAILING_COUNT_REGEX = /\s+\(\d+\/\d+\)$/;
@@ -48,6 +49,9 @@ export function parseTaskDisplay(
 
 /** Formats a concise, non-redundant label for the overall progress bar. */
 export function formatOverallBarLabel(options: OverallBarLabelOptions): string {
+  if (options.hideItemCount) {
+    return `Overall · ${String(options.percent)}%`;
+  }
   if (options.total > 0) {
     return `Overall · ${String(options.percent)}% (${String(options.completed)}/${String(options.total)})`;
   }

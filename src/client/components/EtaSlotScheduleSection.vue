@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import gsap from 'gsap';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 
-import type { EtaSimulatedSlot, EtaSimulatedSlotItem, EtaWorkType } from '../../domain/types.ts';
+import type {
+  EtaSimulatedSlot,
+  EtaSimulatedSlotItem,
+  EtaSimulationMode,
+  EtaWorkType
+} from '../../domain/types.ts';
 import { animateGanttSegments } from '../composables/useGsapMotion.ts';
 import { ETA_WORK_TYPE_SHORT_LABELS, formatEtaWorkRate } from '../utils/etaFormatters.ts';
 import { formatDurationCompact } from '../utils/formatters.ts';
@@ -16,19 +22,71 @@ const WORK_TYPE_KIND_CLASS: Readonly<Record<EtaWorkType, string>> = {
   remux_copy: 'vo-slot-seg--peak',
   finalize_io: 'vo-slot-seg--io',
   scan_probe: 'vo-slot-seg--scan',
-  volumedetect: 'vo-slot-seg--scan',
+  scan_metadata: 'vo-slot-seg--meta',
+  scan_subtitles: 'vo-slot-seg--subs',
+  scan_subtitle_sync: 'vo-slot-seg--sync',
+  volumedetect: 'vo-slot-seg--audio',
   verifier_scan_fs: 'vo-slot-seg--scan',
   verifier_scan_probe: 'vo-slot-seg--scan',
   verifier_fix: 'vo-slot-seg--io'
 };
 
+interface LegendEntry {
+  readonly key: string;
+  readonly kindClass: string;
+  readonly label: string;
+}
+
 const props = defineProps<{
   readonly slots: readonly EtaSimulatedSlot[];
   readonly generatedAtMs: number;
+  readonly mode?: EtaSimulationMode;
   readonly open: boolean;
 }>();
 
 const slotListRef = ref<HTMLElement | null>(null);
+
+const legendEntries = computed<readonly LegendEntry[]>(() => {
+  const presentTypes = new Set<EtaWorkType>();
+  for (const slot of props.slots) {
+    for (const item of slot.items) {
+      for (const step of item.steps) {
+        presentTypes.add(step.workType);
+      }
+    }
+  }
+  if (props.mode === 'scanning') {
+    const scanOrder: readonly EtaWorkType[] = [
+      'scan_probe',
+      'scan_metadata',
+      'scan_subtitles',
+      'scan_subtitle_sync',
+      'volumedetect'
+    ];
+    const items = scanOrder
+      .filter((wt) => presentTypes.size === 0 || presentTypes.has(wt))
+      .map((wt) => ({
+        key: wt,
+        kindClass: WORK_TYPE_KIND_CLASS[wt],
+        label: ETA_WORK_TYPE_SHORT_LABELS[wt]
+      }));
+    if (items.length > 0) {
+      return items;
+    }
+  }
+  return [
+    { key: 'p1', kindClass: 'vo-slot-seg--p1', label: 'Pass 1' },
+    { key: 'p2', kindClass: 'vo-slot-seg--p2', label: 'Pass 2' },
+    { key: 'peak', kindClass: 'vo-slot-seg--peak', label: 'Peak / Copy' },
+    { key: 'io', kindClass: 'vo-slot-seg--io', label: 'Move+Backup' }
+  ];
+});
+
+onUnmounted(() => {
+  if (slotListRef.value) {
+    gsap.killTweensOf(slotListRef.value.querySelectorAll('.vo-slot-seg'));
+  }
+});
 
 watch(
   () => props.generatedAtMs,
@@ -83,17 +141,8 @@ function buildSlotSegments(items: readonly EtaSimulatedSlotItem[]): readonly Gan
     <div class="vo-section-head">
       <h3>Slot Schedule (Makespan)</h3>
       <div class="vo-legend">
-        <span class="vo-legend-item">
-          <span class="vo-legend-swatch vo-slot-seg--p1" /> Pass 1
-        </span>
-        <span class="vo-legend-item">
-          <span class="vo-legend-swatch vo-slot-seg--p2" /> Pass 2
-        </span>
-        <span class="vo-legend-item">
-          <span class="vo-legend-swatch vo-slot-seg--peak" /> Peak / Copy
-        </span>
-        <span class="vo-legend-item">
-          <span class="vo-legend-swatch vo-slot-seg--io" /> Move+Backup
+        <span v-for="entry in legendEntries" :key="entry.key" class="vo-legend-item">
+          <span class="vo-legend-swatch" :class="entry.kindClass" /> {{ entry.label }}
         </span>
       </div>
     </div>
@@ -188,8 +237,21 @@ function buildSlotSegments(items: readonly EtaSimulatedSlotItem[]): readonly Gan
     background-color: color-mix(in oklch, var(--vo-text-muted) 65%, transparent);
   }
 
-  &--scan {
-    background-color: var(--vo-accent);
+  &--scan,
+  &--sync {
+    background-color: var(--vo-stage-info);
+  }
+
+  &--meta {
+    background-color: var(--vo-stage-meta);
+  }
+
+  &--subs {
+    background-color: var(--vo-stage-subs);
+  }
+
+  &--audio {
+    background-color: var(--vo-warning);
   }
 }
 

@@ -559,4 +559,28 @@ describe('subtitleSyncService', () => {
     expect(res.report?.referenceSource).toBe('embedded_text');
     expect(res.report?.classification).toBe('OK');
   });
+
+  it('skips FFmpeg when manualVerified or ignoredByUser is persisted even without cache, and clears manualVerified on bypassCache when reference is found', async () => {
+    await fs.writeFile(spaPath, buildDialogueSrt(220, 0));
+    const stat = await fs.stat(spaPath);
+    db.setSubtitleSyncManualVerified('input', 'Movie (2020).spa.srt', stat.size, true);
+
+    mockExtractEmbeddedTextSubtitle.mockClear();
+    mockExtractVocalEnergyEnvelope.mockClear();
+
+    const skipped = await verifyItemSubtitleSync(makeItem(), config, db);
+    expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
+    expect(mockExtractVocalEnergyEnvelope).not.toHaveBeenCalled();
+    expect(skipped.report?.manualVerified).toBe(true);
+    expect(skipped.report?.referenceSource).toBe('none');
+    expect(typeof skipped.report?.firstVoiceSubSec).toBe('number');
+
+    mockExtractEmbeddedTextSubtitle.mockResolvedValueOnce(buildDialogueSrt(220, 0));
+    const rechecked = await verifyItemSubtitleSync(makeItem(), config, db, { bypassCache: true });
+    expect(rechecked.report?.referenceSource).toBe('embedded_text');
+    expect(rechecked.report?.manualVerified).toBe(false);
+    expect(db.getSubtitleSyncManualVerified('input', 'Movie (2020).spa.srt', stat.size)).toBe(
+      false
+    );
+  });
 });

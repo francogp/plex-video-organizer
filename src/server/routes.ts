@@ -225,6 +225,22 @@ async function handleQueueItemRoutes(
       sendJson(res, HTTP_OK, result);
       return true;
     }
+    const manualVerifiedItemId = matchQueueItemRoute(pathname, '/subtitle-sync/manual-verified');
+    if (manualVerifiedItemId) {
+      const clientId = requireClientId(req);
+      const body = await readJsonBody<{
+        readonly revision: number;
+        readonly manualVerified: boolean;
+      }>(req);
+      const result = await runner.setItemSubtitleSyncManualVerified(
+        clientId,
+        body.revision,
+        manualVerifiedItemId,
+        Boolean(body.manualVerified)
+      );
+      sendJson(res, HTTP_OK, result);
+      return true;
+    }
     if (pathname === '/api/queue/subtitle-sync/bulk-recheck') {
       const clientId = requireClientId(req);
       const body = await readJsonBody<{

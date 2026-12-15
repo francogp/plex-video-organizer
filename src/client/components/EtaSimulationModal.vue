@@ -177,6 +177,7 @@ function formatStepSummary(step: EtaSimulatedStep, isActiveItem: boolean): strin
         v-if="props.data.slots.length > 0 && flatItems.length > 0"
         :slots="props.data.slots"
         :generated-at-ms="props.data.generatedAtMs"
+        :mode="props.data.mode"
         :open="props.open"
       />
 

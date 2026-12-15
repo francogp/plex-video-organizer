@@ -388,14 +388,15 @@ describe('isSubtitleSyncReportBlocking & selectActiveSpanishSubtitle', () => {
     expect(selectActiveSpanishSubtitle([subs[0]!])).toBeUndefined();
   });
 
-  it('does not block when referenceSource is none with valid cues, but blocks on empty SRT', () => {
+  it('blocks when referenceSource is none until manualVerified is true, and blocks on empty SRT', () => {
     const validUnverified = evaluateSubtitleSyncAgainstReference(buildDialogueCues(10, 10), [], {
       durationSeconds: 1400,
       referenceSource: 'none'
     });
     expect(validUnverified.referenceSource).toBe('none');
     expect(typeof validUnverified.firstVoiceSubSec).toBe('number');
-    expect(isSubtitleSyncReportBlocking(validUnverified)).toBe(false);
+    expect(isSubtitleSyncReportBlocking(validUnverified)).toBe(true);
+    expect(isSubtitleSyncReportBlocking({ ...validUnverified, manualVerified: true })).toBe(false);
 
     const invalidEmpty = evaluateSubtitleSyncAgainstReference([], [], {
       durationSeconds: 1400,

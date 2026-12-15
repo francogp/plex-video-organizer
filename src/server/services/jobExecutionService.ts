@@ -54,6 +54,7 @@ import {
   moveTempOutputFile,
   purgeExpiredBackups
 } from './fileMover.ts';
+import { JobProgressCoordinator } from './jobProgressCoordinator.ts';
 import {
   buildFfmpegRemuxArgs,
   isMissingTimestampRemuxError,
@@ -91,6 +92,7 @@ export interface ExecuteMoveJobOptions {
   readonly onItemAttemptEnd?: (itemId: ItemId) => void;
   readonly createChildTracker: () => (child: ChildProcess | null) => void;
   readonly etaPredictor?: EtaPredictor;
+  readonly onCoordinatorCreated?: (coordinator: JobProgressCoordinator) => void;
   readonly onLog: (level: LogLevel, message: string) => void;
   readonly onProgress: (progress: SseProgressEvent) => void;
   readonly onFinalizeMovedItems: (movedItems: readonly ScannedItem[]) => Promise<void>;
@@ -515,6 +517,7 @@ async function processSingleJobItem(options: {
   readonly isCancelled: () => boolean;
   readonly createChildTracker: () => (child: ChildProcess | null) => void;
   readonly etaPredictor?: EtaPredictor;
+  readonly onCoordinatorCreated?: (coordinator: JobProgressCoordinator) => void;
   readonly onLog: (level: LogLevel, message: string) => void;
   readonly onProgress: (
     slotTasks: ActiveParallelTask | readonly ActiveParallelTask[] | undefined,
@@ -769,6 +772,37 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
   const serverTag = resolveServerTag(config.serverId);
   let finalizeChain: Promise<void> = Promise.resolve();
 
+  let latestStage: ProcessItemStage = 'cleanup';
+  let latestPercent = 0;
+  let latestEtaSeconds: number | undefined;
+  let latestEtaState: EtaState | undefined;
+  const coordinator = new JobProgressCoordinator((snap) => {
+    if (isCancelled()) {
+      return;
+    }
+    onProgress({
+      jobId,
+      activeTasks: snap.activeTasks,
+      totalItems: snap.totalItems,
+      completedItems: snap.completedItems,
+      percent: Math.max(snap.overallPercent, latestPercent),
+      stage: latestStage,
+      stageLabel: snap.stageLabel,
+      etaSeconds: latestEtaSeconds,
+      etaState: latestEtaState,
+      activeGroups: snap.activeGroups
+    });
+  });
+  coordinator.registerGroup({
+    groupId: 'process',
+    badgeKey: 'remux',
+    label: 'Processing queue',
+    totalItems: toProcess.length,
+    weight: 1,
+    active: true
+  });
+  options.onCoordinatorCreated?.(coordinator);
+
   try {
     const workerCount = Math.min(PROCESS_JOB_CONCURRENCY, Math.max(1, toProcess.length));
     if (etaPredictor) {
@@ -777,17 +811,15 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
     }
 
     const initialEta = etaPredictor?.getEstimate();
-    onProgress({
-      jobId,
-      activeTasks: [{ slot: 0, fileName: 'Purging expired backups...' }],
-      totalItems: toProcess.length,
-      completedItems: 0,
-      percent: 0,
-      stage: 'cleanup',
-      stageLabel: 'Purging expired backups',
-      etaSeconds: initialEta?.etaSeconds,
-      etaState: initialEta?.etaState
-    });
+    latestEtaSeconds = initialEta?.etaSeconds;
+    latestEtaState = initialEta?.etaState;
+    coordinator.syncGroupTasks(
+      'process',
+      [{ slot: 0, fileName: 'Purging expired backups...', stageLabel: 'Purging expired backups' }],
+      0,
+      toProcess.length,
+      'Purging expired backups'
+    );
     const purged = await purgeExpiredBackups(config.backupDir);
     if (purged.removedFiles > 0) {
       onLog(
@@ -848,17 +880,17 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
       const trackedTasks = slotTracker.getActiveTasks();
       const activeTasks = trackedTasks.length > 0 ? trackedTasks : (fallbackTasks ?? []);
       const resolved = resolveActiveStage(fallbackStage, fallbackLabel);
-      onProgress({
-        jobId,
-        activeTasks,
-        totalItems: toProcess.length,
-        completedItems: completedCount,
-        percent,
-        stage: resolved.stage,
-        stageLabel: resolved.stageLabel,
-        etaSeconds,
-        etaState
-      });
+      latestStage = resolved.stage;
+      latestPercent = percent;
+      latestEtaSeconds = etaSeconds;
+      latestEtaState = etaState;
+      coordinator.syncGroupTasks(
+        'process',
+        activeTasks.map((t) => ({ ...t, stageLabel: resolved.stageLabel })),
+        completedCount,
+        toProcess.length,
+        resolved.stageLabel
+      );
     };
 
     const emitSlotCleanupStage = (
@@ -1055,6 +1087,7 @@ export async function executeMoveJob(options: ExecuteMoveJobOptions): Promise<vo
     await cleanupOrphanTempFiles(config.inputDir, { serverTag, jobId });
     await onError(msg);
   } finally {
+    coordinator.dispose();
     etaPredictor?.flush();
     for (const tempSub of createdTempSubs) {
       await fs.rm(tempSub, { force: true });

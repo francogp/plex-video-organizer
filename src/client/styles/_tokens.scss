@@ -10,6 +10,9 @@
   --vo-success: oklch(70% 0.15 150deg);
   --vo-warning: oklch(76% 0.15 80deg);
   --vo-danger: oklch(64% 0.2 25deg);
+  --vo-stage-info: oklch(72% 0.12 240deg);
+  --vo-stage-meta: oklch(72% 0.11 200deg);
+  --vo-stage-subs: oklch(72% 0.12 290deg);
   --vo-font-sans: 'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif;
   --vo-font-mono: 'IBM Plex Mono', ui-monospace, monospace;
   --vo-text-2xs: 0.6875rem;
@@ -63,6 +66,9 @@
   --vo-success: oklch(50% 0.15 150deg);
   --vo-warning: oklch(58% 0.16 75deg);
   --vo-danger: oklch(54% 0.2 25deg);
+  --vo-stage-info: oklch(48% 0.13 240deg);
+  --vo-stage-meta: oklch(46% 0.12 200deg);
+  --vo-stage-subs: oklch(48% 0.13 290deg);
   --vo-bg-gradient:
     radial-gradient(1200px 520px at 15% -10%, oklch(90% 0.03 250deg / 55%), transparent 60%),
     radial-gradient(900px 440px at 90% 0%, oklch(92% 0.04 70deg / 35%), transparent 55%),

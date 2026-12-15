@@ -11,6 +11,7 @@ import {
   type MetadataCandidate,
   type ScannedItem
 } from '../../domain/types.ts';
+import AsyncActionButton from './AsyncActionButton.vue';
 import BaseModalShell from './BaseModalShell.vue';
 import MetadataResultsList from './MetadataResultsList.vue';
 import UiIcon from './UiIcon.vue';
@@ -18,6 +19,7 @@ import UiIcon from './UiIcon.vue';
 const props = defineProps<{
   readonly item: ScannedItem | null;
   readonly bulkCount?: number;
+  readonly applying?: boolean;
   readonly searchFn: (params: {
     readonly query: string;
     readonly year?: number;
@@ -183,6 +185,7 @@ const filePillLabel = computed<string>(() => {
     :subtitle="filePillLabel"
     :z-offset="1"
     :track-bulk-mutations="true"
+    :busy="Boolean(props.applying)"
     @close="emit('close')"
   >
     <template v-if="(bulkCount ?? 0) > 1" #header-meta>
@@ -230,6 +233,7 @@ const filePillLabel = computed<string>(() => {
 
         <div class="vo-search-actions">
           <button
+            id="meta-search-providers-btn"
             type="button"
             class="vo-btn vo-btn--primary"
             :disabled="searching"
@@ -237,9 +241,6 @@ const filePillLabel = computed<string>(() => {
           >
             <UiIcon :name="searching ? 'spinner' : 'search'" />
             {{ searching ? 'Searching...' : 'Search Providers' }}
-          </button>
-          <button type="button" class="vo-btn" @click="handleApplyManual">
-            <span aria-hidden="true">✏️</span> Apply Manual Values
           </button>
         </div>
       </div>
@@ -252,6 +253,29 @@ const filePillLabel = computed<string>(() => {
         :is-selected="isSelectedCandidate"
         @select="emit('apply', $event, episodeOrder, results)"
       />
+    </template>
+
+    <template v-if="item" #footer>
+      <div class="vo-actions vo-inspector-actions">
+        <button
+          id="meta-search-cancel-btn"
+          type="button"
+          class="vo-btn"
+          :disabled="Boolean(props.applying)"
+          @click="emit('close')"
+        >
+          <span aria-hidden="true">✖️</span> Cancel
+        </button>
+        <AsyncActionButton
+          id="meta-apply-manual-btn"
+          class="vo-btn"
+          :pending="Boolean(props.applying)"
+          pending-label="Applying…"
+          @click="handleApplyManual"
+        >
+          <span aria-hidden="true">✏️</span> Apply Manual Values
+        </AsyncActionButton>
+      </div>
     </template>
   </BaseModalShell>
 </template>

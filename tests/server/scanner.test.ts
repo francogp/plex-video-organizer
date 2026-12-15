@@ -11,6 +11,7 @@ import {
   type MediaProbeSummary
 } from '../../src/domain/types.ts';
 import {
+  cleanTitleFromName,
   deriveItemTitleAndEpisode,
   enrichItemsWithAudioAnalysis,
   scanInputDirectory
@@ -1126,5 +1127,22 @@ describe('scanner', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('strips dangling brackets and braces when cutting at [YEAR] or release markers', () => {
+    expect(
+      cleanTitleFromName('Paprika [2006] 2160p UHD BDRip DV HDR10 x265 TrueHD Atmos 7.1 Kira [SEV]')
+    ).toEqual({
+      title: 'Paprika',
+      year: 2006
+    });
+    expect(cleanTitleFromName('Movie {2019} [1080p]')).toEqual({
+      title: 'Movie',
+      year: 2019
+    });
+    expect(cleanTitleFromName('[SubsPlease] Frieren [2023] - 01 [1080p]')).toEqual({
+      title: '[SubsPlease] Frieren',
+      year: 2023
+    });
   });
 });

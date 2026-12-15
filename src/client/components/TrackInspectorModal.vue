@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, toRaw, watch } from 'vue';
 
+import { selectActiveSpanishSubtitle } from '../../domain/subtitleSync.ts';
 import {
   ensureValidAudioTrackSelection,
   hasUnresolvedUndeterminedAudio,
@@ -13,6 +14,7 @@ import {
   type TrackInspectorMode,
   type TrackSelection
 } from '../../domain/types.ts';
+import AsyncActionButton from './AsyncActionButton.vue';
 import BaseModalShell from './BaseModalShell.vue';
 import TrackInspectorAudioSection from './TrackInspectorAudioSection.vue';
 import TrackInspectorSubtitlesSection from './TrackInspectorSubtitlesSection.vue';
@@ -22,18 +24,24 @@ const props = defineProps<{
   readonly bulkCount?: number;
   readonly mode?: TrackInspectorMode;
   readonly syncBusy?: boolean;
+  readonly saving?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'save', selection: TrackSelection): void;
+  (
+    e: 'save',
+    selection: TrackSelection,
+    syncFlags?: { readonly ignoreSyncWarning?: boolean; readonly manualVerified?: boolean }
+  ): void;
   (e: 'recheck-subtitle-sync', item: ScannedItem): void;
   (e: 'repair-subtitle-sync', item: ScannedItem): void;
-  (e: 'ignore-subtitle-sync', item: ScannedItem, ignored: boolean): void;
   (e: 'delete-subtitle-shadow', item: ScannedItem): void;
 }>();
 
 const draft = ref<TrackSelection | null>(null);
+const draftIgnoreSyncWarning = ref<boolean>(false);
+const draftManualVerified = ref<boolean>(false);
 const isBulkMode = computed<boolean>(() => (props.bulkCount ?? 0) > 1);
 const effectiveMode = computed<TrackInspectorMode>(() =>
   isBulkMode.value ? 'all' : (props.mode ?? 'all')
@@ -49,15 +57,7 @@ const modalTitle = computed<string>(() => {
   }
   return 'Track Inspector';
 });
-const saveButtonLabel = computed<string>(() => {
-  if (effectiveMode.value === 'audio') {
-    return 'Save Audio';
-  }
-  if (effectiveMode.value === 'subtitles') {
-    return 'Save Subtitles';
-  }
-  return 'Save Tracks';
-});
+const saveButtonLabel = computed<string>(() => 'Save Changes');
 const includedAudioCount = computed(
   (): number => draft.value?.audioTracks.filter((t) => t.include).length ?? 0
 );
@@ -70,6 +70,11 @@ watch(
   (nextId, prevId): void => {
     if (nextId !== prevId || !draft.value) {
       draft.value = props.item ? structuredClone(toRaw(props.item.trackSelection)) : null;
+      const syncReport = props.item
+        ? selectActiveSpanishSubtitle(props.item.externalSubtitles)?.syncReport
+        : undefined;
+      draftIgnoreSyncWarning.value = Boolean(syncReport?.ignoredByUser);
+      draftManualVerified.value = Boolean(syncReport?.manualVerified);
     }
   },
   { immediate: true }
@@ -242,13 +247,20 @@ function handleSave(): void {
     ) ||
     draft.value.externalSubtitleOrder.length !== origTrack.externalSubtitleOrder.length ||
     draft.value.externalSubtitleOrder.some((p, idx) => origTrack.externalSubtitleOrder[idx] !== p);
-  emit('save', {
-    ...draft.value,
-    needsUserPrompt: false,
-    audioFilterCustomized: Boolean(origTrack.audioFilterCustomized || hasAudioChanges),
-    subtitlesCustomized: Boolean(origTrack.subtitlesCustomized || hasSubtitleChanges),
-    skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
-  });
+  emit(
+    'save',
+    {
+      ...draft.value,
+      needsUserPrompt: false,
+      audioFilterCustomized: Boolean(origTrack.audioFilterCustomized || hasAudioChanges),
+      subtitlesCustomized: Boolean(origTrack.subtitlesCustomized || hasSubtitleChanges),
+      skipAutoSubtitles: Boolean(draft.value.skipAutoSubtitles)
+    },
+    {
+      ignoreSyncWarning: draftIgnoreSyncWarning.value,
+      manualVerified: draftManualVerified.value
+    }
+  );
 }
 </script>
 
@@ -266,6 +278,7 @@ function handleSave(): void {
     "
     :z-offset="1"
     :track-bulk-mutations="true"
+    :busy="Boolean(props.saving)"
     @close="emit('close')"
   >
     <template v-if="isBulkMode" #header-meta>
@@ -301,6 +314,8 @@ function handleSave(): void {
         :included-internal-subtitles="draft.includedInternalSubtitles"
         :external-subtitle-order="draft.externalSubtitleOrder"
         :skip-auto-subtitles="Boolean(draft.skipAutoSubtitles)"
+        :ignore-sync-warning="draftIgnoreSyncWarning"
+        :manual-verified="draftManualVerified"
         :is-bulk-mode="isBulkMode"
         :sync-busy="Boolean(props.syncBusy)"
         @set-merge-mode="setMergeMode"
@@ -309,26 +324,34 @@ function handleSave(): void {
         @move-external="moveExternalSubtitle"
         @toggle-external="toggleExternalSubtitle"
         @toggle-skip-auto-subtitles="setSkipAutoSubtitles"
+        @update:ignore-sync-warning="draftIgnoreSyncWarning = $event"
+        @update:manual-verified="draftManualVerified = $event"
         @recheck-subtitle-sync="item && emit('recheck-subtitle-sync', item)"
         @repair-subtitle-sync="item && emit('repair-subtitle-sync', item)"
-        @ignore-subtitle-sync="(ignored) => item && emit('ignore-subtitle-sync', item, ignored)"
         @delete-subtitle-shadow="item && emit('delete-subtitle-shadow', item)"
       />
     </template>
 
     <template v-if="item && draft" #footer>
       <div class="vo-actions vo-inspector-actions">
-        <button id="track-inspector-cancel-btn" type="button" class="vo-btn" @click="emit('close')">
+        <button
+          id="track-inspector-cancel-btn"
+          type="button"
+          class="vo-btn"
+          :disabled="Boolean(props.saving)"
+          @click="emit('close')"
+        >
           <span aria-hidden="true">✖️</span> Cancel
         </button>
-        <button
+        <AsyncActionButton
           id="track-inspector-save-btn"
-          type="button"
           class="vo-btn vo-btn--primary"
+          :pending="Boolean(props.saving)"
+          pending-label="Saving…"
           @click="handleSave"
         >
           <span aria-hidden="true">💾</span> {{ saveButtonLabel }}
-        </button>
+        </AsyncActionButton>
       </div>
     </template>
   </BaseModalShell>

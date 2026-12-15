@@ -732,7 +732,7 @@ export function cleanTitleFromName(rawName: string): {
     .replaceAll(/\[[^\]]*\]/g, ' ')
     .replaceAll(/\{[^}]*\}/g, ' ')
     .replaceAll(/[._]/g, ' ')
-    .replaceAll(/[()]/g, ' ')
+    .replaceAll(/[()[\]{}]/g, ' ')
     .replaceAll(/[\s-]+$/g, '')
     .replaceAll(/\s+/g, ' ')
     .trim();

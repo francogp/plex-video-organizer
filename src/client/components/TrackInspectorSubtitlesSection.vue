@@ -32,6 +32,8 @@ const props = defineProps<{
   readonly includedInternalSubtitles: readonly number[];
   readonly externalSubtitleOrder: readonly string[];
   readonly skipAutoSubtitles: boolean;
+  readonly ignoreSyncWarning?: boolean;
+  readonly manualVerified?: boolean;
   readonly isBulkMode?: boolean;
   readonly syncBusy?: boolean;
 }>();
@@ -43,15 +45,25 @@ const emit = defineEmits<{
   'move-external': [idx: number, delta: -1 | 1];
   'toggle-external': [extPath: string, checked: boolean];
   'toggle-skip-auto-subtitles': [skip: boolean];
+  'update:ignore-sync-warning': [ignored: boolean];
+  'update:manual-verified': [manualVerified: boolean];
   'recheck-subtitle-sync': [];
   'repair-subtitle-sync': [];
-  'ignore-subtitle-sync': [ignored: boolean];
   'delete-subtitle-shadow': [];
 }>();
 
-const activeSpaReport = computed<SubtitleSyncReport | null>(
-  () => selectActiveSpanishSubtitle(props.externalSubtitles)?.syncReport ?? null
+const activeSpaSub = computed<ExternalSubtitleFile | null>(
+  () => selectActiveSpanishSubtitle(props.externalSubtitles) ?? null
 );
+
+const activeSpaReport = computed<SubtitleSyncReport | null>(
+  () => activeSpaSub.value?.syncReport ?? null
+);
+
+const activeSpaFileName = computed<string>(() => {
+  const rel = activeSpaSub.value?.relativePath ?? activeSpaSub.value?.path ?? '';
+  return rel.split(/[\\/]/).at(-1) ?? rel;
+});
 
 const isSyncRepairable = computed<boolean>(() =>
   activeSpaReport.value ? isRepairableClassification(activeSpaReport.value.classification) : false
@@ -384,6 +396,12 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
             <span class="vo-mono vo-ext-path">
               {{ row.included ? `${String(row.includedIndex + 1)}.` : '—' }}
               <span class="vo-badge vo-mono">{{ row.sub.language }}</span>
+              <span
+                v-if="activeSpaSub && row.path === activeSpaSub.path"
+                class="vo-badge vo-badge--accent vo-mono"
+              >
+                Sync Target
+              </span>
               {{ row.path }}
             </span>
           </div>
@@ -400,6 +418,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
             {{ activeSpaReport.scaleFactor.toFixed(4) }})
           </span>
         </div>
+        <div v-if="activeSpaFileName" class="vo-sync-target">Target: {{ activeSpaFileName }}</div>
         <div class="vo-sync-voices">
           <span>
             1st voice ref/sub: {{ activeSpaReport.firstVoiceRefSec?.toFixed(1) ?? '—' }}s /
@@ -412,13 +431,42 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
         </div>
         <p v-if="isUnverifiableNoReference(activeSpaReport)" class="vo-hint">
           No embedded subtitle, English sidecar, or clean voice track was available to verify sync.
-          Queue is not blocked; preview with Play to confirm manually.
+          Preview with Play and check Manual verified below to allow queue processing.
         </p>
         <SubtitleSyncBars
           v-if="activeSpaReport.windows.length > 0"
           :windows="activeSpaReport.windows"
           variant="detailed"
         />
+        <label
+          v-if="
+            !isUnverifiableNoReference(activeSpaReport) &&
+            (isSubtitleSyncReportBlocking(activeSpaReport) || activeSpaReport.ignoredByUser)
+          "
+          class="vo-sync-ignore-toggle"
+        >
+          <input
+            id="sub-sync-ignore-checkbox"
+            type="checkbox"
+            :checked="Boolean(props.ignoreSyncWarning)"
+            @change="
+              emit('update:ignore-sync-warning', ($event.target as HTMLInputElement).checked)
+            "
+          />
+          <span>Ignore sync warning (allow queue)</span>
+        </label>
+        <label
+          v-if="isUnverifiableNoReference(activeSpaReport) || activeSpaReport.manualVerified"
+          class="vo-sync-ignore-toggle"
+        >
+          <input
+            id="sub-sync-manual-verified-checkbox"
+            type="checkbox"
+            :checked="Boolean(props.manualVerified)"
+            @change="emit('update:manual-verified', ($event.target as HTMLInputElement).checked)"
+          />
+          <span>Manual verified (skip future sync checks)</span>
+        </label>
         <div class="vo-sync-diag-actions">
           <button
             id="sub-sync-recheck-btn"
@@ -439,17 +487,6 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           >
             <span aria-hidden="true">⚡</span>
             Repair
-          </button>
-          <button
-            v-if="isSubtitleSyncReportBlocking(activeSpaReport) || activeSpaReport.ignoredByUser"
-            id="sub-sync-ignore-btn"
-            type="button"
-            class="vo-btn vo-btn--xs vo-sync-btn--warn"
-            :disabled="Boolean(props.syncBusy)"
-            @click="emit('ignore-subtitle-sync', !activeSpaReport.ignoredByUser)"
-          >
-            <span aria-hidden="true">⚠</span>
-            {{ activeSpaReport.ignoredByUser ? 'Unignore warning' : 'Ignore warning' }}
           </button>
           <button
             id="sub-sync-delete-btn"
@@ -548,16 +585,6 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
 .vo-sync-btn--repair:hover:not(:disabled) {
   background-color: color-mix(in oklch, var(--vo-accent) 32%, var(--vo-surface));
   border-color: var(--vo-accent);
-}
-
-.vo-sync-btn--warn {
-  background-color: color-mix(in oklch, var(--vo-warning) 16%, var(--vo-surface));
-  color: var(--vo-warning);
-  border-color: color-mix(in oklch, var(--vo-warning) 55%, var(--vo-border));
-}
-
-.vo-sync-btn--warn:hover:not(:disabled) {
-  background-color: color-mix(in oklch, var(--vo-warning) 26%, var(--vo-surface));
 }
 
 .vo-sync-btn--delete {
@@ -677,5 +704,20 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
 
 .vo-ext-row--excluded {
   opacity: 0.55;
+}
+
+.vo-sync-ignore-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-2);
+  color: var(--vo-warning);
+  font-size: var(--vo-text-xs);
+  cursor: pointer;
+}
+
+.vo-sync-target {
+  color: var(--vo-accent);
+  font-size: var(--vo-text-xs);
+  overflow-wrap: anywhere;
 }
 </style>

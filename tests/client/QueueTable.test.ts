@@ -630,18 +630,21 @@ describe('QueueTable', () => {
     });
     expect(noSpaWrapper.text()).toContain('No spa');
     expect(noSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(true);
+    expect(noSpaWrapper.find('.vo-subs-pill--ok').exists()).toBe(false);
 
     const extSpaWrapper = mount(QueueTable, {
       props: { items: [withExternalSpaItem], disabled: false }
     });
     expect(extSpaWrapper.text()).not.toContain('No spa');
     expect(extSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(false);
+    expect(extSpaWrapper.find('.vo-subs-pill--ok').text()).toBe('SPA ✓');
 
     const intSpaWrapper = mount(QueueTable, {
       props: { items: [withEmbeddedSpaItem], disabled: false }
     });
     expect(intSpaWrapper.text()).not.toContain('No spa');
     expect(intSpaWrapper.find('.vo-subs-cell .vo-audio-option--warning').exists()).toBe(false);
+    expect(intSpaWrapper.find('.vo-subs-pill--ok').text()).toBe('SPA ✓');
   });
 
   it('emits subtitle search, download, close, and preview events declaratively', async () => {

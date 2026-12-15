@@ -555,6 +555,13 @@ function getSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
       : `${String(keptInternal.length)}/${String(totalInternalSubs)}`;
   const subsSummaryText = `${intSubCountLabel} int · ${String(addedSubs.length)} ext`;
   const activeSpa = selectActiveSpanishSubtitle(item.externalSubtitles);
+  const isSpanishSubCode = (lang?: string): boolean => {
+    const norm = lang?.trim().toLowerCase() ?? '';
+    return norm === 'spa' || norm === 'es' || norm === 'esp' || norm.startsWith('es-');
+  };
+  const hasSpanishSub =
+    keptInternal.some((s) => isSpanishSubCode(s.language)) ||
+    addedSubs.some((s) => isSpanishSubCode(s.language));
   const isSearchingSubtitles =
     Boolean(props.subtitlePicker?.loading) && props.subtitlePicker?.itemId === item.id;
 
@@ -571,6 +578,7 @@ function getSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
     skipAutoSubtitles: Boolean(item.trackSelection.skipAutoSubtitles),
     hasAnyExternalSub: item.externalSubtitles.length > 0,
     hasActiveSpaSub: Boolean(activeSpa),
+    hasSpanishSub,
     canFindSubtitles: Boolean(item.selectedMetadata),
     isSearchingSubtitles,
     activeSpaOrigin: activeSpa?.downloadOrigin,

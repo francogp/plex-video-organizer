@@ -119,9 +119,26 @@ const overallBarLabel = computed((): string => {
           :stage-label="props.state.progress.stageLabel"
         />
         <OverallProgressBar
+          v-for="group in props.state.progress?.activeGroups ?? []"
+          :key="group.groupId"
+          variant="stage"
+          :badge-text="group.badgeText"
+          :badge-tone="group.badgeKey"
+          :label="`${group.label} (${String(group.completedItems)}/${String(group.totalItems)}) · ${String(group.percent)}%`"
+          :percent="group.percent"
+          :indeterminate="group.totalItems <= 0"
+        />
+        <OverallProgressBar
+          variant="total"
+          :badge-text="(props.state.progress?.activeGroups?.length ?? 0) > 0 ? 'TOTAL' : undefined"
+          badge-tone="total"
           :label="overallBarLabel"
           :percent="props.state.progress?.percent"
-          :indeterminate="!props.state.progress || props.state.progress.total <= 0"
+          :indeterminate="
+            !props.state.progress ||
+            (props.state.progress.total <= 0 &&
+              (props.state.progress.activeGroups?.length ?? 0) === 0)
+          "
         />
       </div>
       <div

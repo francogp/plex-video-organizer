@@ -24,6 +24,7 @@ import {
 import { useSubtitleCountdownTicker } from '../composables/useSubtitleCountdownTicker.ts';
 import { WORKSPACE_TABS, WORKSPACE_TAB_INDEX, type WorkspaceTab } from '../types.ts';
 import { computeRemainingSeconds, formatPhaseLabel } from '../utils/formatters.ts';
+import AsyncActionButton from './AsyncActionButton.vue';
 import LanguageOrderBar from './LanguageOrderBar.vue';
 import SubtitleProviderDock, { type SubtitleProviderDockItem } from './SubtitleProviderDock.vue';
 import UiIcon, { type UiIconName } from './UiIcon.vue';
@@ -57,6 +58,10 @@ const props = defineProps<{
   subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
   refreshingSubtitleProviders?: boolean;
   appTimeZone?: string;
+  pendingScan?: boolean;
+  pendingProcess?: boolean;
+  showGlobalWaitChrome?: boolean;
+  pendingWaitLabel?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -231,6 +236,14 @@ function onTabKeydown(evt: KeyboardEvent): void {
 
 <template>
   <header class="vo-header vo-panel">
+    <progress
+      v-if="props.showGlobalWaitChrome"
+      aria-label="Waiting for server response"
+      class="vo-header-wait-progress"
+    />
+    <span role="status" aria-live="polite" class="vo-sr-only">
+      {{ props.showGlobalWaitChrome ? 'Waiting for server response' : '' }}
+    </span>
     <div class="vo-header-left">
       <div>
         <div class="vo-title-row">
@@ -248,6 +261,14 @@ function onTabKeydown(evt: KeyboardEvent): void {
           </span>
           <span class="vo-badge vo-phase-badge" :data-phase="props.phase" :title="phaseBadgeTitle">
             {{ formatPhaseLabel(props.phase) }}
+          </span>
+          <span
+            v-if="props.pendingWaitLabel"
+            class="vo-badge vo-wait-pill vo-mono"
+            aria-hidden="true"
+          >
+            <UiIcon name="spinner" :size="12" />
+            <span>{{ props.pendingWaitLabel }}</span>
           </span>
         </div>
         <p class="vo-subtitle vo-mono">
@@ -362,19 +383,23 @@ function onTabKeydown(evt: KeyboardEvent): void {
         {{ themeToggle.label }}
       </button>
       <template v-if="props.activeTab === 'organizer'">
-        <button
-          type="button"
+        <AsyncActionButton
+          id="header-scan-input-btn"
           class="vo-btn vo-btn--scan"
           :disabled="controlsDisabled"
+          :pending="Boolean(props.pendingScan)"
+          pending-label="Starting Scan…"
           @click="emit('scan-input')"
         >
           <UiIcon name="search" />
           Scan Input
-        </button>
-        <button
-          type="button"
+        </AsyncActionButton>
+        <AsyncActionButton
+          id="header-process-queue-btn"
           class="vo-btn vo-btn--primary"
           :disabled="!props.canProcessQueue || props.hasUnresolvedConflicts"
+          :pending="Boolean(props.pendingProcess)"
+          pending-label="Starting…"
           :title="processQueueTitle"
           @click="emit('process-queue')"
         >
@@ -387,7 +412,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
             }}
           </span>
           <span class="vo-badge vo-badge--compact">{{ props.includedQueueCount }}</span>
-        </button>
+        </AsyncActionButton>
       </template>
       <template v-else-if="props.activeTab === 'verifier'">
         <label
@@ -504,6 +529,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
 }
 
 .vo-header {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -513,12 +539,84 @@ function onTabKeydown(evt: KeyboardEvent): void {
   border: 1px solid var(--vo-border-highlight);
   border-radius: var(--vo-radius-lg);
   background: var(--vo-surface-gradient);
+  overflow: hidden;
   box-shadow: var(--vo-shadow-panel);
 
   h1 {
     margin: 0;
     font-size: var(--vo-text-lg);
   }
+}
+
+.vo-header-wait-progress {
+  --progress-bar-indeterminate-size: 30%;
+  --progress-bar-indeterminate-duration: 1.5s;
+
+  position: absolute;
+  border: 0 solid;
+  background: color-mix(in oklch, var(--vo-accent) 16%, transparent);
+  inset-block-start: 0;
+  inset-inline: 0;
+  inline-size: 100%;
+  block-size: 4px;
+  appearance: none;
+  overflow: clip;
+  container-type: inline-size;
+
+  @media (prefers-reduced-motion: reduce) {
+    --progress-bar-indeterminate-duration: 10s;
+  }
+}
+
+.vo-header-wait-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.vo-header-wait-progress::-webkit-progress-value {
+  background: var(--vo-accent);
+  animation: vo-header-wait-slide var(--progress-bar-indeterminate-duration) infinite linear;
+  inline-size: var(--progress-bar-indeterminate-size);
+  margin-inline-end: auto;
+}
+
+.vo-header-wait-progress::-moz-progress-bar {
+  background: var(--vo-accent);
+  animation: vo-header-wait-slide var(--progress-bar-indeterminate-duration) infinite linear;
+  inline-size: var(--progress-bar-indeterminate-size);
+  margin-inline-end: auto;
+}
+
+@keyframes vo-header-wait-slide {
+  from {
+    translate: -100%;
+  }
+
+  to {
+    translate: 100cqi;
+  }
+}
+
+.vo-wait-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
+  background-color: color-mix(in oklch, var(--vo-accent) 14%, var(--vo-surface));
+  color: var(--vo-accent);
+  min-inline-size: 19ch;
+  font-variant-numeric: tabular-nums;
+  border-color: color-mix(in oklch, var(--vo-accent) 45%, var(--vo-border));
+}
+
+.vo-sr-only {
+  position: absolute;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .vo-title-row {

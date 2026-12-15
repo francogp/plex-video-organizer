@@ -134,7 +134,7 @@ export class EtaPredictor {
   readonly #queueItems: MutableQueueItem[] = [];
   readonly #queueItemById = new Map<ItemId, MutableQueueItem>();
   #queueWorkerCount = 0;
-  #activeWorkType: EtaWorkType | undefined;
+  readonly #activeWorkTypes = new Set<EtaWorkType>();
   #finalizeWaitSeq = 0;
 
   public constructor(options: {
@@ -188,7 +188,18 @@ export class EtaPredictor {
   }
 
   public setActiveStage(workType: EtaWorkType | undefined): void {
-    this.#activeWorkType = workType;
+    this.#activeWorkTypes.clear();
+    if (workType !== undefined) {
+      this.#activeWorkTypes.add(workType);
+    }
+  }
+
+  public activateWorkType(workType: EtaWorkType): void {
+    this.#activeWorkTypes.add(workType);
+  }
+
+  public completeWorkType(workType: EtaWorkType): void {
+    this.#activeWorkTypes.delete(workType);
   }
 
   /** Initializes a full item/step simulation plan for multi-stage queue processing. */
@@ -268,7 +279,7 @@ export class EtaPredictor {
     this.#buckets.clear();
     this.#tasks.clear();
     this.#pendingFollowupStages.clear();
-    this.#activeWorkType = undefined;
+    this.#activeWorkTypes.clear();
     this.#finalizeWaitSeq = 0;
   }
 
@@ -284,8 +295,7 @@ export class EtaPredictor {
         this.#tasks.delete(taskId);
       }
     }
-    if (this.#activeWorkType === workType) {
-      this.#activeWorkType = undefined;
+    if (this.#activeWorkTypes.delete(workType)) {
       this.#advanceActiveStageIfExhausted();
     }
   }
@@ -571,7 +581,8 @@ export class EtaPredictor {
   /** Builds a full structured ETA simulation snapshot for the live UI modal (`GET /api/eta/simulation`). */
   public getSimulationSnapshot(
     mode: EtaSimulationMode,
-    nowMs = Temporal.Now.instant().epochMilliseconds
+    nowMs = Temporal.Now.instant().epochMilliseconds,
+    weightedFractionOverride?: number
   ): EtaSimulationSnapshot {
     const useStageMode =
       this.#queueWorkerCount === 0 &&
@@ -585,7 +596,7 @@ export class EtaPredictor {
       workerCount,
       etaSeconds: result.etaSeconds,
       etaState: result.etaState,
-      weightedFraction: result.weightedFraction,
+      weightedFraction: weightedFractionOverride ?? result.weightedFraction,
       fallbackShare: result.fallbackShare,
       rates: result.rates,
       slots: result.slots
@@ -752,7 +763,7 @@ export class EtaPredictor {
           : Math.max(1, Math.min(bucket.poolConcurrency, Math.max(1, bucket.pendingTaskCount)));
       const inFlight = inFlightByBucket.get(key) ?? 0;
       const isCompleted = bucket.totalUnits > 0 && bucket.completedUnits >= bucket.totalUnits;
-      const isActiveStage = bucket.workType === this.#activeWorkType;
+      const isActiveStage = this.#activeWorkTypes.has(bucket.workType) || inFlight > 0;
       const totalUnits = bucket.totalUnits / slices;
       const completedUnits = bucket.completedUnits / slices;
       const inFlightUnits = inFlight / slices;
@@ -893,7 +904,7 @@ export class EtaPredictor {
   }
 
   #advanceActiveStageIfExhausted(): void {
-    if (!this.#activeWorkType) {
+    if (this.#activeWorkTypes.size === 0) {
       return;
     }
     let currentHasRemaining = false;
@@ -903,14 +914,15 @@ export class EtaPredictor {
       if (remaining <= 0) {
         continue;
       }
-      if (bucket.workType === this.#activeWorkType) {
+      if (this.#activeWorkTypes.has(bucket.workType)) {
         currentHasRemaining = true;
       } else if (!nextStage) {
         nextStage = bucket.workType;
       }
     }
     if (!currentHasRemaining && nextStage) {
-      this.#activeWorkType = nextStage;
+      this.#activeWorkTypes.clear();
+      this.#activeWorkTypes.add(nextStage);
     }
   }
 }

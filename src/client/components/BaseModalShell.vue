@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getActivePinia } from 'pinia';
-import { computed, nextTick, ref, useId, watch } from 'vue';
+import { computed, nextTick, provide, ref, useId, watch } from 'vue';
 
 import {
   animateModalEnter,
@@ -8,6 +8,7 @@ import {
   useModalVars
 } from '../composables/useGsapMotion.ts';
 import { useOrganizerStore } from '../stores/organizerStore.ts';
+import { MODAL_BUSY_KEY } from '../types.ts';
 import OverallProgressBar from './OverallProgressBar.vue';
 
 const props = withDefaults(
@@ -22,9 +23,11 @@ const props = withDefaults(
     readonly maxWidth?: string;
     readonly zOffset?: number;
     readonly trackBulkMutations?: boolean;
+    readonly busy?: boolean;
   }>(),
   {
-    trackBulkMutations: false
+    trackBulkMutations: false,
+    busy: false
   }
 );
 
@@ -33,10 +36,17 @@ const emit = defineEmits<{
 }>();
 
 const organizerStore = getActivePinia() ? useOrganizerStore() : null;
-const activeBulkLabel = computed<string | null>(() =>
-  props.open && props.trackBulkMutations ? (organizerStore?.bulkMutationLabel ?? null) : null
-);
-const isModalBusy = computed<boolean>(() => activeBulkLabel.value !== null);
+const activeBusyLabel = computed<string | null>(() => {
+  if (!props.open) {
+    return null;
+  }
+  if (props.trackBulkMutations && organizerStore?.bulkMutationLabel) {
+    return organizerStore.bulkMutationLabel;
+  }
+  return props.busy ? 'Saving changes' : null;
+});
+const isModalBusy = computed<boolean>(() => activeBusyLabel.value !== null);
+provide(MODAL_BUSY_KEY, isModalBusy);
 
 function requestClose(): void {
   if (isModalBusy.value) {
@@ -178,19 +188,17 @@ watch(
         </div>
 
         <div
-          v-if="activeBulkLabel"
+          v-if="activeBusyLabel"
           class="vo-operator-modal__progress"
           role="status"
           aria-live="polite"
         >
-          <OverallProgressBar :label="`${activeBulkLabel}…`" :indeterminate="true" />
+          <OverallProgressBar :label="`${activeBusyLabel}…`" :indeterminate="true" />
         </div>
 
         <footer
           v-if="$slots.footer"
           class="vo-modal-footer vo-operator-modal__footer"
-          :class="{ 'vo-operator-modal__section--busy': isModalBusy }"
-          :inert="isModalBusy"
           :aria-busy="isModalBusy"
         >
           <slot name="footer" />

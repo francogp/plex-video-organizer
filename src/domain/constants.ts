@@ -40,6 +40,39 @@ export const EPISODE_ORDER_MODES = ['aired', 'dvd', 'absolute'] as const;
 /** Active sub-stage labels emitted during scanning, remuxing, verification, moving, and cleanup. */
 export const JOB_STAGE_KINDS = ['scanning', 'remuxing', 'verifying', 'moving', 'cleanup'] as const;
 
+/** Canonical badge keys for active job progress groups. */
+export const JOB_STAGE_BADGE_KEYS = [
+  'probe',
+  'meta',
+  'subs',
+  'sync',
+  'audio',
+  'remux',
+  'verify',
+  'move',
+  'cleanup',
+  'verifier'
+] as const;
+
+/** Canonical short uppercase badge labels for each job progress group. */
+export const JOB_STAGE_BADGE_LABELS: Readonly<
+  Record<(typeof JOB_STAGE_BADGE_KEYS)[number], string>
+> = {
+  probe: 'PROBE',
+  meta: 'META',
+  subs: 'SUBS',
+  sync: 'SYNC',
+  audio: 'AUDIO',
+  remux: 'REMUX',
+  verify: 'VERIFY',
+  move: 'MOVE',
+  cleanup: 'CLEANUP',
+  verifier: 'VERIFIER'
+};
+
+/** Default coalesce interval (ms) for active progress emitter updates. */
+export const PROGRESS_COALESCE_MS = 200;
+
 /** Default local timezone SSoT when server TZ is unset or UTC. */
 export const APP_DEFAULT_TIMEZONE = 'America/Argentina/Buenos_Aires';
 
@@ -764,6 +797,9 @@ export const VERIFIER_ISSUE_CODES = [
 /** Canonical stage-aware ETA operation types across Process, Scan, and Verifier. */
 export const ETA_WORK_TYPES = [
   'scan_probe',
+  'scan_metadata',
+  'scan_subtitles',
+  'scan_subtitle_sync',
   'volumedetect',
   'loudnorm_p1',
   'remux_video_transcode',
@@ -838,6 +874,9 @@ export const ETA_PROFILE_CHANNEL_FACTORS: Readonly<
 
 export const ETA_DEFAULT_COLD_RATES: Readonly<Record<(typeof ETA_WORK_TYPES)[number], number>> = {
   scan_probe: 3,
+  scan_metadata: 4,
+  scan_subtitles: 1.5,
+  scan_subtitle_sync: 2,
   volumedetect: 30,
   loudnorm_p1: 1,
   remux_video_transcode: 0.5,

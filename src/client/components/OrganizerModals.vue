@@ -17,6 +17,7 @@ defineProps<{
   <MetadataSearchModal
     :item="workflow.searchingItem.value"
     :bulk-count="workflow.bulkSearchingItems.value?.length"
+    :applying="workflow.isApplyingMetadata.value"
     :search-fn="store.searchMetadata"
     @close="workflow.closeSearchModal"
     @apply="workflow.handleApplyMetadata"
@@ -27,6 +28,7 @@ defineProps<{
     :item="workflow.inspectingItem.value"
     :bulk-count="workflow.bulkTrackItems.value?.length"
     :mode="workflow.inspectingMode.value"
+    :saving="workflow.isSavingTracks.value"
     :sync-busy="
       Boolean(
         workflow.inspectingItem.value &&
@@ -40,10 +42,6 @@ defineProps<{
     "
     @repair-subtitle-sync="
       (item) => void store.repairItemSubtitleSync(item.id).catch(() => undefined)
-    "
-    @ignore-subtitle-sync="
-      (item, ignored) =>
-        void store.setItemSubtitleSyncIgnored(item.id, ignored).catch(() => undefined)
     "
     @delete-subtitle-shadow="
       (item) => void store.deleteItemSubtitleShadow(item.id).catch(() => undefined)
@@ -75,6 +73,7 @@ defineProps<{
     :conflicts="workflow.organizerModalConflicts.value"
     :disk-space="store.preflightDiskSpace"
     :initial-resolutions="store.savedConflictResolutions"
+    :saving="workflow.isSavingConflicts.value"
     :mode="workflow.isSingleOrganizerConflict.value ? 'save-only' : 'confirm'"
     @close="workflow.closeOrganizerConflicts"
     @save="workflow.handleSaveOrganizerConflicts"
@@ -86,6 +85,7 @@ defineProps<{
     title="Destination Conflicts"
     :conflicts="workflow.verifierConflictComparisons.value"
     :initial-resolutions="workflow.verifierConflictResolutions.value"
+    :saving="workflow.isSavingConflicts.value"
     :mode="workflow.verifierFixAfterResolve.value ? 'save-and-confirm' : 'save-only'"
     @close="workflow.closeVerifierConflicts"
     @save="workflow.handleSaveVerifierConflicts"

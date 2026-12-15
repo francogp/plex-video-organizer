@@ -23,6 +23,7 @@ export interface SubtitlesCellSummary {
   readonly skipAutoSubtitles?: boolean;
   readonly hasAnyExternalSub: boolean;
   readonly hasActiveSpaSub: boolean;
+  readonly hasSpanishSub: boolean;
   readonly canFindSubtitles: boolean;
   readonly isSearchingSubtitles: boolean;
   readonly activeSpaOrigin?: 'auto' | 'manual';
@@ -84,8 +85,14 @@ const syncOptionTone = computed<'good' | 'warning' | 'bad' | 'neutral'>(() => {
   if (!report) {
     return 'neutral';
   }
-  if (report.ignoredByUser || isUnverifiableNoRef.value) {
+  if (report.manualVerified) {
+    return 'good';
+  }
+  if (report.ignoredByUser) {
     return 'warning';
+  }
+  if (isUnverifiableNoRef.value) {
+    return 'bad';
   }
   if (report.classification === 'OK' || report.repaired) {
     return 'good';
@@ -119,6 +126,9 @@ const syncStateLabel = computed<string>(() => {
   const report = props.summary.syncReport;
   if (!report) {
     return '';
+  }
+  if (report.manualVerified) {
+    return 'Manual · Verified ✓';
   }
   if (report.ignoredByUser) {
     return 'Ignored';
@@ -188,6 +198,13 @@ const provenanceBadge = computed<string | null>(() => {
           {{ props.summary.subsSummaryText }}
         </span>
         <span class="vo-subs-head-pills">
+          <span
+            v-if="props.summary.hasSpanishSub"
+            class="vo-subs-pill vo-subs-pill--ok"
+            title="Spanish subtitle present (internal or external)"
+          >
+            SPA ✓
+          </span>
           <span v-if="refBadge" class="vo-subs-pill" :title="refBadge.title">{{
             refBadge.label
           }}</span>
@@ -209,9 +226,23 @@ const provenanceBadge = computed<string | null>(() => {
         <span>Verifying subtitle sync...</span>
       </div>
       <div
-        v-else-if="props.summary.syncReport && isUnverifiableNoRef"
-        class="vo-audio-option vo-subs-sync-row vo-audio-option--warning"
-        title="No embedded subtitle, English SRT, or clean voice track available to verify sync. Does not block queue."
+        v-else-if="props.summary.syncReport && props.summary.syncReport.manualVerified"
+        class="vo-audio-option vo-subs-sync-row vo-audio-option--good"
+        title="Manually verified by user. Future sync checks are skipped."
+      >
+        <SubtitleSyncBars
+          :windows="props.summary.syncReport.windows"
+          variant="compact"
+          summary-text="Manually verified by user"
+        />
+        <span class="vo-subs-flag">Manual · Verified ✓</span>
+      </div>
+      <div
+        v-else-if="
+          props.summary.syncReport && !props.summary.syncReport.ignoredByUser && isUnverifiableNoRef
+        "
+        class="vo-audio-option vo-subs-sync-row vo-audio-option--bad"
+        title="No embedded subtitle, English SRT, or clean voice track available to verify sync. Blocks queue until manually verified."
       >
         <SubtitleSyncBars
           :windows="[]"
@@ -219,7 +250,7 @@ const provenanceBadge = computed<string | null>(() => {
           summary-text="No reference track available to verify subtitle sync"
         />
         <span>No ref</span>
-        <span class="vo-subs-flag">Unverified</span>
+        <span class="vo-subs-flag vo-subs-flag--block">Unverified</span>
       </div>
       <div
         v-else-if="props.summary.syncReport && isInvalidSrt"
@@ -370,6 +401,11 @@ const provenanceBadge = computed<string | null>(() => {
 .vo-subs-pill--accent {
   color: var(--vo-accent);
   border-color: color-mix(in oklch, var(--vo-accent) 55%, var(--vo-border));
+}
+
+.vo-subs-pill--ok {
+  color: var(--vo-success);
+  border-color: color-mix(in oklch, var(--vo-success) 55%, var(--vo-border));
 }
 
 .vo-subs-sync-row {

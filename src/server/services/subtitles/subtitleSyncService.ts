@@ -635,6 +635,122 @@ function verifyRepairedSrtInMemory(
   };
 }
 
+interface ActiveSubSyncContext {
+  readonly activeSub: ExternalSubtitleFile;
+  readonly storageScope: AutoDownloadedSubtitleScope;
+  readonly readableSubPath: string;
+  readonly subStat: { readonly size: number; readonly mtimeMs: number };
+  readonly ignoredByUser: boolean;
+  readonly manualVerified: boolean;
+}
+
+async function resolveActiveSubSyncContext(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null
+): Promise<ActiveSubSyncContext | null> {
+  const activeSub = selectActiveSpanishSubtitle(
+    item.externalSubtitles,
+    formatConfigSubtitlesPrefix(config.configDir)
+  );
+  if (!activeSub) {
+    return null;
+  }
+  const storageScope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
+  const readableSubPath = await resolveReadablePath(config, activeSub.path, activeSub.relativePath);
+  const subStat = await fs.stat(readableSubPath);
+  const ignoredByUser = db
+    ? db.getSubtitleSyncOverride(storageScope, activeSub.relativePath, subStat.size)
+    : false;
+  const manualVerified = db
+    ? db.getSubtitleSyncManualVerified(storageScope, activeSub.relativePath, subStat.size)
+    : false;
+  return {
+    activeSub,
+    storageScope,
+    readableSubPath,
+    subStat,
+    ignoredByUser,
+    manualVerified
+  };
+}
+
+function hydrateFromSkippedContext(
+  item: ScannedItem,
+  ctx: ActiveSubSyncContext,
+  cached: SubtitleSyncReport | null,
+  rawSrt?: string
+): VerifySubtitleSyncResult {
+  if (cached) {
+    const merged: SubtitleSyncReport = {
+      ...cached,
+      ignoredByUser: ctx.ignoredByUser,
+      manualVerified: ctx.manualVerified
+    };
+    return {
+      item: updateItemExternalSubSync(item, ctx.activeSub.path, {
+        ...ctx.activeSub,
+        syncReport: merged
+      }),
+      report: merged
+    };
+  }
+  const spaCues = parseSrtDialogCues(rawSrt ?? '');
+  const baseReport = evaluateSubtitleSyncAgainstReference(spaCues, [], {
+    durationSeconds: item.probe.durationSeconds,
+    referenceSource: 'none'
+  });
+  const finalReport: SubtitleSyncReport = {
+    ...baseReport,
+    ignoredByUser: ctx.ignoredByUser,
+    manualVerified: ctx.manualVerified
+  };
+  return {
+    item: updateItemExternalSubSync(item, ctx.activeSub.path, {
+      ...ctx.activeSub,
+      syncReport: finalReport
+    }),
+    report: finalReport
+  };
+}
+
+/**
+ * Hydrates an item's active `.spa.srt` sync report without running FFmpeg when the user already
+ * marked it `ignoredByUser` or `manualVerified`. Returns `null` when normal verification is needed.
+ */
+export async function hydrateSkippedSubtitleSync(
+  item: ScannedItem,
+  config: AppConfig,
+  db: ScanCacheDb | null
+): Promise<VerifySubtitleSyncResult | null> {
+  if (!db) {
+    return null;
+  }
+  const ctx = await resolveActiveSubSyncContext(item, config, db);
+  if (!ctx || (!ctx.ignoredByUser && !ctx.manualVerified)) {
+    return null;
+  }
+
+  let cached: SubtitleSyncReport | null;
+  try {
+    const videoPath = await resolveReadableVideoPath(item, config);
+    const videoStat = await fs.stat(videoPath);
+    cached = db.getSubtitleSyncCache(
+      buildSubtitleSyncCacheKey(
+        ctx.storageScope,
+        ctx.activeSub.relativePath,
+        ctx.subStat,
+        videoStat
+      )
+    );
+  } catch {
+    cached = null;
+  }
+
+  const rawSrt = cached ? undefined : await fs.readFile(ctx.readableSubPath, 'utf8');
+  return hydrateFromSkippedContext(item, ctx, cached, rawSrt);
+}
+
 /** Verifies (and optionally auto-repairs) an item's active non-forced `.spa.srt` subtitle. */
 export async function verifyItemSubtitleSync(
   item: ScannedItem,
@@ -642,31 +758,26 @@ export async function verifyItemSubtitleSync(
   db: ScanCacheDb | null,
   options: VerifySubtitleSyncOptions = {}
 ): Promise<VerifySubtitleSyncResult> {
-  const activeSub = selectActiveSpanishSubtitle(
-    item.externalSubtitles,
-    formatConfigSubtitlesPrefix(config.configDir)
-  );
-  if (!activeSub) {
+  const ctx = await resolveActiveSubSyncContext(item, config, db);
+  if (!ctx) {
     return { item, report: null };
   }
 
-  const storageScope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
-  const [readableSubPath, videoPath] = await Promise.all([
-    resolveReadablePath(config, activeSub.path, activeSub.relativePath),
-    resolveReadableVideoPath(item, config)
-  ]);
-  const [subStat, videoStat] = await Promise.all([fs.stat(readableSubPath), fs.stat(videoPath)]);
-
-  const ignoredByUser = db
-    ? db.getSubtitleSyncOverride(storageScope, activeSub.relativePath, subStat.size)
-    : false;
+  const { activeSub, storageScope, readableSubPath, subStat, ignoredByUser } = ctx;
+  let { manualVerified } = ctx;
+  const videoPath = await resolveReadableVideoPath(item, config);
+  const videoStat = await fs.stat(videoPath);
 
   if (!options.bypassCache && db) {
     const cached = db.getSubtitleSyncCache(
       buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, subStat, videoStat)
     );
+    if (ignoredByUser || manualVerified) {
+      const rawSrt = cached ? undefined : await fs.readFile(readableSubPath, 'utf8');
+      return hydrateFromSkippedContext(item, ctx, cached, rawSrt);
+    }
     if (cached) {
-      const merged: SubtitleSyncReport = { ...cached, ignoredByUser };
+      const merged: SubtitleSyncReport = { ...cached, ignoredByUser, manualVerified };
       return {
         item: updateItemExternalSubSync(item, activeSub.path, {
           ...activeSub,
@@ -690,12 +801,18 @@ export async function verifyItemSubtitleSync(
     options
   );
 
+  // If an explicit Re-check found a real reference, clear stale manualVerified override.
+  if (options.bypassCache && baseReport.referenceSource !== 'none' && manualVerified) {
+    db?.setSubtitleSyncManualVerified(storageScope, activeSub.relativePath, subStat.size, false);
+    manualVerified = false;
+  }
+
   const autoKey = formatAutoSubtitleCompositeKey(storageScope, activeSub.relativePath);
   const isAuto =
     activeSub.downloadOrigin === 'auto' ||
     Boolean(db?.getAllAutoDownloadedSubtitles().has(autoKey));
 
-  let finalReport: SubtitleSyncReport = { ...baseReport, ignoredByUser };
+  let finalReport: SubtitleSyncReport = { ...baseReport, ignoredByUser, manualVerified };
   let updatedSub: ExternalSubtitleFile = { ...activeSub, syncReport: finalReport };
 
   const candidateAutoSrt =
@@ -721,7 +838,7 @@ export async function verifyItemSubtitleSync(
     );
     await writeAtomicFileSameDir(readableSubPath, candidateAutoSrt);
     const postStat = await fs.stat(readableSubPath);
-    finalReport = { ...autoVerify.postReport, ignoredByUser };
+    finalReport = { ...autoVerify.postReport, ignoredByUser, manualVerified };
     updatedSub = { ...updatedSub, syncReport: finalReport };
     db?.setSubtitleSyncCache(
       buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, postStat, videoStat),
@@ -788,6 +905,8 @@ export async function repairItemSubtitleSync(
   await writeAtomicFileSameDir(target.targetPath, repairedContent);
 
   const [postStat, videoStat] = await Promise.all([fs.stat(target.targetPath), fs.stat(videoPath)]);
+  db?.deleteSubtitleSyncManualVerified(origScope, activeSub.relativePath);
+  db?.deleteSubtitleSyncManualVerified(target.scope, target.relativePath);
 
   const repairedReport: SubtitleSyncReport = {
     ...postReport,
@@ -921,6 +1040,7 @@ export async function findBestSubtitleCandidateForItem(
         db?.deleteAutoDownloadedSubtitlesByKeys([
           { storageScope: existingScope, relativePath: existing.relativePath }
         ]);
+        db?.deleteSubtitleSyncManualVerified(existingScope, existing.relativePath);
       }
       const postStat = await fs.stat(target.targetPath);
       db?.setSubtitleSyncCache(
@@ -989,6 +1109,7 @@ export async function deleteItemSubtitleShadow(
   await fs.rm(backupPath, { force: true });
   db?.deleteSubtitleSyncCache(scope, activeSub.relativePath);
   db?.deleteSubtitleSyncOverride(scope, activeSub.relativePath);
+  db?.deleteSubtitleSyncManualVerified(scope, activeSub.relativePath);
   db?.deleteAutoDownloadedSubtitlesByKeys([
     {
       storageScope: scope,
