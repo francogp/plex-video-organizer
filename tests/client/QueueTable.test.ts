@@ -844,9 +844,15 @@ describe('QueueTable', () => {
       warnings: ['Subtitle mismatch']
     };
 
+    const warningOnlyItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('row-warn'),
+      warnings: ['Subtitle mismatch']
+    };
+
     const wrapper = mount(QueueTable, {
       props: {
-        items: [errorItem],
+        items: [errorItem, warningOnlyItem],
         disabled: false,
         jobErrors: [
           {
@@ -860,9 +866,11 @@ describe('QueueTable', () => {
       }
     });
 
-    const row = wrapper.find('tr.vo-queue-row');
-    expect(row.classes()).toContain('vo-row--has-error');
-    expect(row.classes()).toContain('vo-row--has-warning');
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.classes()).toContain('vo-row--has-error');
+    expect(rows[0]?.classes()).not.toContain('vo-row--has-warning');
+    expect(rows[1]?.classes()).toContain('vo-row--has-warning');
+    expect(rows[1]?.classes()).not.toContain('vo-row--has-error');
     expect(wrapper.find(`input#ed-${errorItem.id}`).exists()).toBe(false);
 
     await wrapper.find('.vo-edition-toggle').trigger('click');
@@ -1135,5 +1143,71 @@ describe('QueueTable', () => {
     expect(checkWithoutSpa.attributes('title')).toBe(
       'No external Spanish subtitle available to verify sync'
     );
+  });
+
+  it('applies vo-row--has-error only when included row has blocking external subtitle syncReport', () => {
+    const blockingItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('blocking-sync-row'),
+      include: true,
+      externalSubtitles: [
+        {
+          path: '/input/1917.spa.srt',
+          relativePath: '1917/1917.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            referenceSource: 'none',
+            classification: 'LOW_CONFIDENCE',
+            confidencePercent: 0,
+            offsetSec: 0,
+            scaleFactor: 1,
+            maxMidResSec: 0,
+            meanCorr: 0,
+            windows: [],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2026-12-14T00:00:00.000Z'
+          }
+        }
+      ]
+    };
+    const excludedBlockingItem: ScannedItem = {
+      ...blockingItem,
+      id: asItemId('excluded-blocking-row'),
+      include: false
+    };
+    const unverifiedWithoutReport: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('no-sync-report-row'),
+      include: true,
+      externalSubtitles: [
+        {
+          path: '/input/1917.spa.srt',
+          relativePath: '1917/1917.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ]
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [blockingItem, excludedBlockingItem, unverifiedWithoutReport],
+        disabled: false
+      }
+    });
+
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.classes()).toContain('vo-row--has-error');
+
+    expect(rows[1]?.classes()).not.toContain('vo-row--has-error');
+    expect(rows[2]?.classes()).not.toContain('vo-row--has-error');
   });
 });

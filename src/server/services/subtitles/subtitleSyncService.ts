@@ -4,9 +4,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createWeightedSubStep } from '../../../domain/concurrency.ts';
 import {
   CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
   MAX_CANDIDATES_PER_SEARCH,
+  PERCENT_MAX,
   SCAN_CACHE_RETENTION_MS,
   SUBTITLE_SYNC_ALGO_VERSION,
   SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR,
@@ -16,6 +18,7 @@ import {
   SUBTITLE_SYNC_WINDOW_SEC,
   SURROUND_MIN_CHANNELS
 } from '../../../domain/constants.ts';
+import { resolveChannelProfile } from '../../../domain/eta.ts';
 import {
   binarizeVocalEnvelope,
   computeDialogueWindowStarts,
@@ -31,6 +34,7 @@ import {
 import {
   asIso639_2Code,
   type AudioStreamInfo,
+  type EtaChannelProfile,
   type ExternalSubtitleFile,
   type LogLevel,
   type ScannedItem,
@@ -46,7 +50,8 @@ import {
   extractEmbeddedTextSubtitle,
   extractPgsFramecrcFull,
   extractPgsFramecrcWindows,
-  extractVocalEnergyEnvelope
+  extractVocalEnergyEnvelope,
+  type FfmpegProgressUpdate
 } from '../media/ffmpegRunner.ts';
 import {
   formatAutoSubtitleCompositeKey,
@@ -87,6 +92,7 @@ export interface VerifySubtitleSyncOptions {
   readonly autoRepair?: boolean;
   readonly acquireStage2Slot?: () => Promise<() => void>;
   readonly onLog?: (level: LogLevel, message: string) => void;
+  readonly onProgress?: (update: FfmpegProgressUpdate) => void;
   readonly registerChild?: (child: ChildProcess | null) => void;
 }
 
@@ -196,6 +202,23 @@ function selectReferenceAudioStream(
     return undefined;
   }
   return [...eligible].sort((a, b) => b.channels - a.channels)[0];
+}
+
+/** Resolves the ETA channel profile for subtitle sync (`'default'` for embedded text/PGS, or audio channel profile for Tier 3). */
+export function resolveSubtitleSyncEtaProfile(item: ScannedItem): EtaChannelProfile {
+  const hasUsableEmbedded = item.probe.subtitleStreams.some(
+    (s) =>
+      (EMBEDDED_TEXT_SUBTITLE_CODECS.has(s.codecName) || PGS_CODEC_SET.has(s.codecName)) &&
+      !isNonDialogueSubtitleTitle(s.title)
+  );
+  if (hasUsableEmbedded) {
+    return 'default';
+  }
+  const audioStream = selectReferenceAudioStream(item.probe.audioStreams);
+  if (!audioStream) {
+    return 'default';
+  }
+  return resolveChannelProfile(audioStream.channels);
 }
 
 function hasSparseWindows(cues: readonly SubtitleCue[], windows: readonly number[]): boolean {
@@ -323,6 +346,45 @@ function evaluateTier1Text(
   );
 }
 
+interface Stage2ProgressMetadata {
+  readonly etaSeconds?: number;
+  readonly outTimeSec?: number;
+  readonly speed?: number;
+}
+
+const STAGE1_END_FRACTION = 0.2;
+
+function createStage2ProgressContext(
+  durationSeconds: number,
+  onProgress?: (update: FfmpegProgressUpdate) => void
+):
+  | { readonly durationSeconds: number; readonly onProgress: (p: FfmpegProgressUpdate) => void }
+  | undefined {
+  if (!onProgress || durationSeconds <= 0) {
+    return undefined;
+  }
+  let currentMeta: Stage2ProgressMetadata | undefined;
+  const reportWeighted = createWeightedSubStep(STAGE1_END_FRACTION, 1, (mappedFraction) => {
+    onProgress({
+      percent: Math.round(mappedFraction * PERCENT_MAX),
+      ...(currentMeta?.etaSeconds !== undefined ? { etaSeconds: currentMeta.etaSeconds } : {}),
+      ...(currentMeta?.outTimeSec !== undefined ? { outTimeSec: currentMeta.outTimeSec } : {}),
+      ...(currentMeta?.speed !== undefined ? { speed: currentMeta.speed } : {})
+    });
+  });
+  return {
+    durationSeconds,
+    onProgress: (p): void => {
+      currentMeta = {
+        etaSeconds: p.etaSeconds,
+        outTimeSec: p.outTimeSec,
+        speed: p.speed
+      };
+      reportWeighted(p.percent);
+    }
+  };
+}
+
 function evaluateTier2Pgs(
   videoPath: string,
   stream: SubtitleStreamInfo,
@@ -334,10 +396,11 @@ function evaluateTier2Pgs(
   readonly report: SubtitleSyncReport;
   readonly refCues: readonly SubtitleCue[];
 } | null> {
+  const stage2Progress = createStage2ProgressContext(durationSeconds, options.onProgress);
   return evaluateWindowedCueTier(
     'embedded_pgs',
     () => extractPgsFramecrcWindows(videoPath, stream.index, windows, options.registerChild),
-    () => extractPgsFramecrcFull(videoPath, stream.index, options.registerChild),
+    () => extractPgsFramecrcFull(videoPath, stream.index, options.registerChild, stage2Progress),
     parseFramecrcPgs,
     spaCues,
     durationSeconds,
@@ -360,12 +423,24 @@ async function evaluateTier3Audio(
   readonly accepted: boolean;
 } | null> {
   const isStereoAudio = stream.channels < SURROUND_MIN_CHANNELS;
+  const reportStage1 = options.onProgress
+    ? createWeightedSubStep(0, STAGE1_END_FRACTION, (mappedFraction) => {
+        options.onProgress?.({ percent: Math.round(mappedFraction * PERCENT_MAX) });
+      })
+    : undefined;
   const rms1 = await extractVocalEnergyEnvelope(
     videoPath,
     stream.index,
     stream.channels,
     windows,
-    options.registerChild
+    options.registerChild,
+    reportStage1
+      ? {
+          onProgress: (p): void => {
+            reportStage1(p.percent);
+          }
+        }
+      : undefined
   );
   const bin1 = binarizeVocalEnvelope(
     rms1,
@@ -389,13 +464,15 @@ async function evaluateTier3Audio(
     }
   }
 
+  const stage2Progress = createStage2ProgressContext(durationSeconds, options.onProgress);
   const rmsFull = await runWithStage2Slot(options, () =>
     extractVocalEnergyEnvelope(
       videoPath,
       stream.index,
       stream.channels,
       undefined,
-      options.registerChild
+      options.registerChild,
+      stage2Progress
     )
   );
   const binFull = binarizeVocalEnvelope(
@@ -973,6 +1050,54 @@ function sortCandidatesKeylessFirst(
 }
 
 /** Searches and evaluates up to `MAX_CANDIDATES_PER_SEARCH` (8) candidates, stopping on first passing match. */
+async function downloadAndEvaluateCandidate(
+  item: ScannedItem,
+  candidate: SubtitleCandidate,
+  config: AppConfig,
+  deps: SubtitleServiceDeps,
+  tempDir: string,
+  videoPath: string,
+  cachedRef: CachedReference | null,
+  onLog?: (level: LogLevel, message: string) => void
+): Promise<{
+  readonly rawCandidate: string;
+  readonly report: SubtitleSyncReport;
+  readonly cachedRef: CachedReference | null;
+} | null> {
+  let downloaded: ExternalSubtitleFile;
+  try {
+    downloaded = await downloadSubtitleCandidateForItem(item, candidate, config, {
+      ...deps,
+      targetDir: tempDir
+    });
+  } catch (err) {
+    const msg =
+      err instanceof ApiRateLimitError
+        ? `Provider ${candidate.provider} rate-limited during search; continuing.`
+        : `Candidate ${candidate.releaseName} failed: ${err instanceof Error ? err.message : String(err)}`;
+    onLog?.('warn', msg);
+    return null;
+  }
+
+  const rawCandidate = await fs.readFile(downloaded.path, 'utf8');
+  const spaCues = parseSrtDialogCues(rawCandidate);
+  if (cachedRef) {
+    const report = evaluateSubtitleSyncAgainstReference(spaCues, cachedRef.refData, {
+      durationSeconds: item.probe.durationSeconds,
+      referenceSource: cachedRef.source,
+      sampleStepMs: cachedRef.sampleStepMs,
+      isStereoAudio: cachedRef.isStereoAudio
+    });
+    return { rawCandidate, report, cachedRef };
+  }
+  const cascade = await runCascadeForCues(item, videoPath, spaCues, {});
+  return {
+    rawCandidate,
+    report: cascade.report,
+    cachedRef: cascade.cachedRef ?? null
+  };
+}
+
 export async function findBestSubtitleCandidateForItem(
   item: ScannedItem,
   config: AppConfig,
@@ -996,39 +1121,21 @@ export async function findBestSubtitleCandidateForItem(
 
   try {
     for (const candidate of ordered) {
-      let downloaded: ExternalSubtitleFile;
-      try {
-        downloaded = await downloadSubtitleCandidateForItem(item, candidate, config, {
-          ...deps,
-          targetDir: tempDir
-        });
-      } catch (err) {
-        if (err instanceof ApiRateLimitError) {
-          onLog?.('warn', `Provider ${candidate.provider} rate-limited during search; continuing.`);
-          continue;
-        }
-        onLog?.(
-          'warn',
-          `Candidate ${candidate.releaseName} failed: ${err instanceof Error ? err.message : String(err)}`
-        );
+      const evaluated = await downloadAndEvaluateCandidate(
+        item,
+        candidate,
+        config,
+        deps,
+        tempDir,
+        videoPath,
+        cachedRef,
+        onLog
+      );
+      if (!evaluated) {
         continue;
       }
-
-      const rawCandidate = await fs.readFile(downloaded.path, 'utf8');
-      const spaCues = parseSrtDialogCues(rawCandidate);
-      let report: SubtitleSyncReport;
-      if (cachedRef) {
-        report = evaluateSubtitleSyncAgainstReference(spaCues, cachedRef.refData, {
-          durationSeconds: item.probe.durationSeconds,
-          referenceSource: cachedRef.source,
-          sampleStepMs: cachedRef.sampleStepMs,
-          isStereoAudio: cachedRef.isStereoAudio
-        });
-      } else {
-        const cascade = await runCascadeForCues(item, videoPath, spaCues, {});
-        report = cascade.report;
-        cachedRef = cascade.cachedRef ?? null;
-      }
+      cachedRef = evaluated.cachedRef;
+      const { rawCandidate, report } = evaluated;
 
       const passes =
         report.classification === 'OK' ||

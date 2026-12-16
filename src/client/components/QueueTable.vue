@@ -398,10 +398,14 @@ function getQueueRowClass(item: ScannedItem): readonly string[] {
   if (selectedIds.value.has(item.id)) {
     classes.push('vo-row--selected');
   }
-  if (errorItemIds.value.has(item.id) || (item.include && hasUnresolvedUndeterminedAudio(item))) {
+  const syncReport = getRowSubtitlesSummary(item).syncReport;
+  const hasBlockingSubSync = Boolean(syncReport && isSubtitleSyncReportBlocking(syncReport));
+  const hasError =
+    errorItemIds.value.has(item.id) ||
+    (item.include && (hasUnresolvedUndeterminedAudio(item) || hasBlockingSubSync));
+  if (hasError) {
     classes.push('vo-row--has-error');
-  }
-  if (item.warnings.length > 0 || item.trackSelection.needsUserPrompt) {
+  } else if (item.warnings.length > 0 || item.trackSelection.needsUserPrompt) {
     classes.push('vo-row--has-warning');
   }
   if (conflictByItemId.value.get(item.id)) {

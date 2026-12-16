@@ -876,7 +876,7 @@ export const ETA_DEFAULT_COLD_RATES: Readonly<Record<(typeof ETA_WORK_TYPES)[num
   scan_probe: 3,
   scan_metadata: 4,
   scan_subtitles: 1.5,
-  scan_subtitle_sync: 2,
+  scan_subtitle_sync: 60,
   volumedetect: 30,
   loudnorm_p1: 1,
   remux_video_transcode: 0.5,

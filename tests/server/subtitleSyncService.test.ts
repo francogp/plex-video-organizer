@@ -41,6 +41,7 @@ const {
   findBestSubtitleCandidateForItem,
   purgeExpiredBackups,
   repairItemSubtitleSync,
+  resolveSubtitleSyncEtaProfile,
   verifyItemSubtitleSync
 } = await import('../../src/server/services/subtitles/subtitleSyncService.ts');
 
@@ -686,6 +687,94 @@ describe('subtitleSyncService', () => {
       expect(res.report?.repaired).toBe(true);
       expect(res.report?.meanCorr).toBeGreaterThanOrEqual(0.3);
       expect(res.report?.meanCorr).toBeLessThan(0.45);
+    }
+  );
+
+  it('resolves ETA profile as default for text/PGS references and channel profile for audio Tier 3', () => {
+    const textItem: ScannedItem = {
+      ...makeStereoAudioOnlyItem(),
+      probe: {
+        ...makeStereoAudioOnlyItem().probe,
+        subtitleStreams: [
+          {
+            index: 2,
+            streamOrder: 0,
+            codecName: 'subrip',
+            language: asIso639_2Code('eng'),
+            isForced: false,
+            isHearingImpaired: false
+          }
+        ]
+      }
+    };
+    expect(resolveSubtitleSyncEtaProfile(textItem)).toBe('default');
+
+    const stereoItem = makeStereoAudioOnlyItem();
+    expect(resolveSubtitleSyncEtaProfile(stereoItem)).toBe('stereo');
+
+    const surroundItem: ScannedItem = {
+      ...stereoItem,
+      probe: {
+        ...stereoItem.probe,
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'ac3',
+            channels: 6,
+            language: asIso639_2Code('eng'),
+            isDefault: true
+          }
+        ]
+      }
+    };
+    expect(resolveSubtitleSyncEtaProfile(surroundItem)).toBe('surround');
+  });
+
+  it(
+    'emits weighted Stage 1 (0..0.2) and Stage 2 (0.2..1) onProgress updates during Tier 3 audio verification',
+    { timeout: 15000 },
+    async () => {
+      const refSrt = buildDialogueSrt(16, 0);
+      await fs.writeFile(spaPath, buildDialogueSrt(16, 6));
+      const cues = parseSrtDialogCues(refSrt);
+      const rms = new Float32Array(2200);
+      for (const cue of cues) {
+        const s = Math.floor(cue.startSec * 10);
+        const e = Math.floor(cue.endSec * 10);
+        for (let i = s; i <= e && i < rms.length; i++) {
+          rms[i] = 1.0;
+        }
+      }
+      let callIndex = 0;
+      mockExtractVocalEnergyEnvelope.mockImplementation(
+        async (
+          _mediaPath: string,
+          _streamIdx: number,
+          _channels: number,
+          _windows: unknown,
+          _registerChild: unknown,
+          options?: { onProgress?: (u: { percent: number; outTimeSec?: number }) => void }
+        ) => {
+          callIndex += 1;
+          options?.onProgress?.({ percent: 50, outTimeSec: 50 });
+          options?.onProgress?.({ percent: 100, outTimeSec: 100 });
+          return callIndex === 1 ? new Float32Array(2200) : rms;
+        }
+      );
+
+      const reportedPercents: number[] = [];
+      const baseStereo = makeStereoAudioOnlyItem();
+      const stereoItem: ScannedItem = {
+        ...baseStereo,
+        probe: { ...baseStereo.probe, durationSeconds: 300 }
+      };
+      await verifyItemSubtitleSync(stereoItem, config, db, {
+        onProgress: (u) => reportedPercents.push(u.percent)
+      });
+
+      expect(reportedPercents.some((p) => p > 0 && p <= 20)).toBe(true);
+      expect(reportedPercents.some((p) => p > 20 && p <= 100)).toBe(true);
     }
   );
 });

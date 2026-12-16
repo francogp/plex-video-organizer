@@ -1,4 +1,10 @@
-import { ETA_EMA_ALPHA, ETA_FLUSH_BATCH_SIZE, ETA_MIN_SAMPLE_MS } from '../../domain/constants.ts';
+import {
+  ETA_DEFAULT_COLD_RATES,
+  ETA_EMA_ALPHA,
+  ETA_FLUSH_BATCH_SIZE,
+  ETA_MIN_SAMPLE_MS,
+  ETA_PROFILE_CHANNEL_FACTORS
+} from '../../domain/constants.ts';
 import {
   buildEtaBucketKey,
   buildEtaStageId,
@@ -29,6 +35,7 @@ import { resolveHostKey } from '../config.ts';
 import type { EtaSampleInput, ScanCacheDb } from './scanCacheDb.ts';
 
 const MS_PER_SECOND = 1000;
+const ETA_COMPLETION_EPSILON = 1e-6;
 
 export interface EtaInventoryEntry {
   readonly profile: EtaChannelProfile;
@@ -199,7 +206,20 @@ export class EtaPredictor {
   }
 
   public completeWorkType(workType: EtaWorkType): void {
+    for (const task of this.#tasks.values()) {
+      if (task.workType === workType && task.state === 'active') {
+        task.state = 'skipped';
+        task.inFlightUnits = 0;
+      }
+    }
+    for (const bucket of this.#buckets.values()) {
+      if (bucket.workType === workType) {
+        bucket.completedUnits = bucket.totalUnits;
+        bucket.pendingTaskCount = 0;
+      }
+    }
     this.#activeWorkTypes.delete(workType);
+    this.#advanceActiveStageIfExhausted();
   }
 
   /** Initializes a full item/step simulation plan for multi-stage queue processing. */
@@ -644,22 +664,113 @@ export class EtaPredictor {
       });
     }
     const inFlightByBucket = this.#collectInFlightByBucket();
+    const activeElapsedByBucket = this.#collectActiveElapsedByBucket(this.#now());
     for (const [key, bucket] of this.#buckets.entries()) {
       const observedUnits = bucket.completedUnits + (inFlightByBucket.get(key) ?? 0);
       const observedFraction = bucket.totalUnits > 0 ? observedUnits / bucket.totalUnits : 0;
       const existing = index.get(key);
+      const { baselineRate, liveRate, liveSamples } = this.#applyActiveElapsedRateBound(
+        bucket,
+        bucket.baselineRate ?? existing?.baselineRate,
+        bucket.liveRate,
+        bucket.liveSamples,
+        observedFraction,
+        activeElapsedByBucket.get(key)
+      );
+
       index.set(key, {
         workType: bucket.workType,
         profile: bucket.profile,
-        baselineRate: bucket.baselineRate ?? existing?.baselineRate,
+        baselineRate,
         baselineSampleCount: bucket.baselineSampleCount || (existing?.baselineSampleCount ?? 0),
-        liveRate: bucket.liveRate,
-        liveSamples: bucket.liveSamples,
+        liveRate,
+        liveSamples,
         completedLiveSamples: bucket.completedLiveSamples,
         observedFraction
       });
     }
     return index;
+  }
+
+  #applyActiveElapsedRateBound(
+    bucket: { readonly workType: EtaWorkType; readonly profile: EtaChannelProfile },
+    baselineRate: number | undefined,
+    liveRate: number | undefined,
+    liveSamples: number,
+    observedFraction: number,
+    elapsedStats:
+      | {
+          units: number;
+          elapsedSec: number;
+          maxElapsedSec: number;
+          avgUnits: number;
+          count: number;
+        }
+      | undefined
+  ): {
+    readonly baselineRate: number | undefined;
+    readonly liveRate: number | undefined;
+    readonly liveSamples: number;
+  } {
+    if (observedFraction !== 0 || !elapsedStats || elapsedStats.elapsedSec <= 0) {
+      return { baselineRate, liveRate, liveSamples };
+    }
+    const expectedRate =
+      liveRate ??
+      baselineRate ??
+      ETA_DEFAULT_COLD_RATES[bucket.workType] * (ETA_PROFILE_CHANNEL_FACTORS[bucket.profile] ?? 1);
+    const avgTaskSec = expectedRate > 0 ? elapsedStats.avgUnits / expectedRate : 0;
+    const elapsedBoundRate =
+      avgTaskSec >= 1 && elapsedStats.maxElapsedSec > avgTaskSec
+        ? elapsedStats.units / elapsedStats.elapsedSec
+        : 0;
+    if (elapsedBoundRate <= 0 || elapsedBoundRate >= expectedRate) {
+      return { baselineRate, liveRate, liveSamples };
+    }
+    return {
+      baselineRate:
+        baselineRate !== undefined ? Math.min(baselineRate, elapsedBoundRate) : undefined,
+      liveRate: liveRate !== undefined ? Math.min(liveRate, elapsedBoundRate) : elapsedBoundRate,
+      liveSamples: Math.max(1, liveSamples)
+    };
+  }
+
+  #collectActiveElapsedByBucket(
+    nowMs: number
+  ): Map<
+    EtaBucketKey,
+    { units: number; elapsedSec: number; maxElapsedSec: number; avgUnits: number; count: number }
+  > {
+    const stats = new Map<
+      EtaBucketKey,
+      { units: number; elapsedSec: number; maxElapsedSec: number; avgUnits: number; count: number }
+    >();
+    for (const task of this.#tasks.values()) {
+      if (task.state !== 'active' || task.totalUnits <= 0 || task.inFlightUnits > 0) {
+        continue;
+      }
+      const elapsedSec = (nowMs - task.startMs) / MS_PER_SECOND;
+      if (elapsedSec <= 0) {
+        continue;
+      }
+      const prev = stats.get(task.bucketKey) ?? {
+        units: 0,
+        elapsedSec: 0,
+        maxElapsedSec: 0,
+        avgUnits: 0,
+        count: 0
+      };
+      const units = prev.units + task.totalUnits;
+      const count = prev.count + 1;
+      stats.set(task.bucketKey, {
+        units,
+        elapsedSec: prev.elapsedSec + elapsedSec,
+        maxElapsedSec: Math.max(prev.maxElapsedSec, elapsedSec),
+        avgUnits: units / count,
+        count
+      });
+    }
+    return stats;
   }
 
   #collectInFlightByBucket(): Map<EtaBucketKey, number> {
@@ -762,7 +873,9 @@ export class EtaPredictor {
           ? 1
           : Math.max(1, Math.min(bucket.poolConcurrency, Math.max(1, bucket.pendingTaskCount)));
       const inFlight = inFlightByBucket.get(key) ?? 0;
-      const isCompleted = bucket.totalUnits > 0 && bucket.completedUnits >= bucket.totalUnits;
+      const isCompleted =
+        bucket.totalUnits > 0 &&
+        bucket.completedUnits >= bucket.totalUnits - ETA_COMPLETION_EPSILON;
       const isActiveStage = this.#activeWorkTypes.has(bucket.workType) || inFlight > 0;
       const totalUnits = bucket.totalUnits / slices;
       const completedUnits = bucket.completedUnits / slices;
@@ -911,7 +1024,7 @@ export class EtaPredictor {
     let nextStage: EtaWorkType | undefined;
     for (const bucket of this.#buckets.values()) {
       const remaining = Math.max(0, bucket.totalUnits - bucket.completedUnits);
-      if (remaining <= 0) {
+      if (remaining <= ETA_COMPLETION_EPSILON) {
         continue;
       }
       if (this.#activeWorkTypes.has(bucket.workType)) {

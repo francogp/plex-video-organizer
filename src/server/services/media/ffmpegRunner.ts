@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { createWeightedSubStep } from '../../../domain/concurrency.ts';
 import {
   AUDIO_LOUDNORM_TARGET_I,
   AUDIO_LOUDNORM_TARGET_LRA,
@@ -402,6 +403,157 @@ function computeFfmpegEtaSeconds(
   return undefined;
 }
 
+interface FfmpegProgressParserState {
+  buffer: string;
+  lastSpeed: number | undefined;
+  lastPercent: number;
+  lastEmitAtMs: number;
+  readonly startedAtMs: number;
+}
+
+const FFMPEG_PROGRESS_KEY_REGEX =
+  /^(?:frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time_us|out_time_ms|out_time|dup_frames|drop_frames|speed|progress)=/;
+
+function parseFfmpegProgressChunk(
+  chunkText: string,
+  durationSeconds: number,
+  state: FfmpegProgressParserState,
+  onProgress?: (update: FfmpegProgressUpdate) => void
+): string[] {
+  const nonProgressLines: string[] = [];
+  state.buffer += chunkText;
+  const lines = state.buffer.split(/\r?\n/);
+  state.buffer = lines.pop() ?? '';
+  for (const line of lines) {
+    if (line.startsWith('speed=')) {
+      state.lastSpeed = parseFfmpegSpeed(line) ?? state.lastSpeed;
+      continue;
+    }
+    if (line.startsWith('out_time_us=')) {
+      if (durationSeconds <= 0 || !onProgress) {
+        continue;
+      }
+      const us = Number(line.slice('out_time_us='.length));
+      if (!Number.isFinite(us) || us < 0) {
+        continue;
+      }
+      const outTimeSec = us / MICROSECONDS_PER_SECOND;
+      const percent = Math.min(
+        PERCENT_MAX,
+        Math.round((outTimeSec / durationSeconds) * PERCENT_MAX)
+      );
+      const nowMs = performance.now();
+      if (percent !== state.lastPercent || nowMs - state.lastEmitAtMs >= PROGRESS_THROTTLE_MS) {
+        state.lastPercent = percent;
+        state.lastEmitAtMs = nowMs;
+        const etaSeconds = computeFfmpegEtaSeconds(
+          durationSeconds,
+          outTimeSec,
+          percent,
+          state.lastSpeed,
+          (nowMs - state.startedAtMs) / MS_PER_SECOND
+        );
+        onProgress({ percent, etaSeconds, speed: state.lastSpeed, outTimeSec });
+      }
+      continue;
+    }
+    if (FFMPEG_PROGRESS_KEY_REGEX.test(line)) {
+      continue;
+    }
+    if (line.length > 0) {
+      nonProgressLines.push(line);
+    }
+  }
+  return nonProgressLines;
+}
+
+function createFfmpegStallWatchdog(
+  child: ChildProcess,
+  stallTimeoutMs: number,
+  isSettled: () => boolean,
+  onStall: (err: Error) => void,
+  registerChild?: (child: ChildProcess | null) => void
+): { readonly clear: () => void; readonly reset: () => void } {
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clear(): void {
+    if (stallTimer !== undefined) {
+      clearTimeout(stallTimer);
+      stallTimer = undefined;
+    }
+  }
+
+  function reset(): void {
+    clear();
+    if (stallTimeoutMs <= 0 || isSettled()) {
+      return;
+    }
+    stallTimer = setTimeout((): void => {
+      if (isSettled()) {
+        return;
+      }
+      registerChild?.(null);
+      try {
+        if (!child.kill('SIGKILL')) {
+          child.kill();
+        }
+      } catch {
+        // Process already exited before watchdog fired.
+      }
+      onStall(new Error(`ffmpeg stalled with no output for ${String(stallTimeoutMs)}ms`));
+    }, stallTimeoutMs);
+  }
+
+  return { clear, reset };
+}
+
+interface FfmpegExecutionMonitor {
+  readonly progressState: FfmpegProgressParserState;
+  readonly settle: () => boolean;
+  readonly resetWatchdog: () => void;
+}
+
+function createFfmpegExecutionMonitor(
+  child: ChildProcess,
+  stallTimeoutMs: number,
+  reject: (err: Error) => void,
+  registerChild?: (child: ChildProcess | null) => void
+): FfmpegExecutionMonitor {
+  const progressState: FfmpegProgressParserState = {
+    buffer: '',
+    lastSpeed: undefined,
+    lastPercent: -1,
+    lastEmitAtMs: 0,
+    startedAtMs: performance.now()
+  };
+  let settled = false;
+  const watchdog = createFfmpegStallWatchdog(
+    child,
+    stallTimeoutMs,
+    () => settled,
+    (err) => {
+      settled = true;
+      reject(err);
+    },
+    registerChild
+  );
+  watchdog.reset();
+
+  return {
+    progressState,
+    settle: (): boolean => {
+      if (settled) {
+        return false;
+      }
+      settled = true;
+      watchdog.clear();
+      registerChild?.(null);
+      return true;
+    },
+    resetWatchdog: () => watchdog.reset()
+  };
+}
+
 function runFfmpegProcess(
   args: readonly string[],
   durationSeconds: number,
@@ -414,106 +566,39 @@ function runFfmpegProcess(
     const child = spawn(ffmpegBin, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     registerChild?.(child);
     const errChunks: Buffer[] = [];
-    const startedAtMs = performance.now();
-    let buffer = '';
-    let lastSpeed: number | undefined;
-    let lastPercent = -1;
-    let lastEmitAtMs = 0;
-    let settled = false;
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
-
-    function clearStallTimer(): void {
-      if (stallTimer !== undefined) {
-        clearTimeout(stallTimer);
-        stallTimer = undefined;
-      }
-    }
-
-    function resetStallTimer(): void {
-      clearStallTimer();
-      if (stallTimeoutMs <= 0 || settled) {
-        return;
-      }
-      stallTimer = setTimeout((): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        registerChild?.(null);
-        try {
-          if (!child.kill('SIGKILL')) {
-            child.kill();
-          }
-        } catch {
-          // Process already exited before watchdog fired.
-        }
-        reject(new Error(`ffmpeg stalled with no output for ${String(stallTimeoutMs)}ms`));
-      }, stallTimeoutMs);
-    }
-
-    resetStallTimer();
+    const monitor = createFfmpegExecutionMonitor(child, stallTimeoutMs, reject, registerChild);
 
     child.stdout?.on('data', (chunk: Buffer): void => {
-      resetStallTimer();
-      buffer += chunk.toString('utf8');
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        if (line.startsWith('speed=')) {
-          lastSpeed = parseFfmpegSpeed(line) ?? lastSpeed;
-          continue;
-        }
-        if (!line.startsWith('out_time_us=') || durationSeconds <= 0 || !onProgress) {
-          continue;
-        }
-        const us = Number(line.slice('out_time_us='.length));
-        if (!Number.isFinite(us) || us < 0) {
-          continue;
-        }
-        const outTimeSec = us / MICROSECONDS_PER_SECOND;
-        const percent = Math.min(
-          PERCENT_MAX,
-          Math.round((outTimeSec / durationSeconds) * PERCENT_MAX)
-        );
-        const nowMs = performance.now();
-        if (percent !== lastPercent || nowMs - lastEmitAtMs >= PROGRESS_THROTTLE_MS) {
-          lastPercent = percent;
-          lastEmitAtMs = nowMs;
-          const etaSeconds = computeFfmpegEtaSeconds(
-            durationSeconds,
-            outTimeSec,
-            percent,
-            lastSpeed,
-            (nowMs - startedAtMs) / MS_PER_SECOND
-          );
-          onProgress({ percent, etaSeconds, speed: lastSpeed, outTimeSec });
-        }
-      }
+      monitor.resetWatchdog();
+      parseFfmpegProgressChunk(
+        chunk.toString('utf8'),
+        durationSeconds,
+        monitor.progressState,
+        onProgress
+      );
     });
 
     child.stderr?.on('data', (chunk: Buffer): void => {
-      resetStallTimer();
+      monitor.resetWatchdog();
       errChunks.push(chunk);
     });
     child.on('error', (err): void => {
-      if (settled) {
+      if (!monitor.settle()) {
         return;
       }
-      settled = true;
-      clearStallTimer();
-      registerChild?.(null);
       reject(err);
     });
     child.on('close', (code): void => {
-      if (settled) {
+      if (!monitor.settle()) {
         return;
       }
-      settled = true;
-      clearStallTimer();
-      registerChild?.(null);
       const stderr = Buffer.concat(errChunks).toString('utf8');
       if (code === 0) {
-        onProgress?.({ percent: PERCENT_MAX, etaSeconds: 0, speed: lastSpeed });
+        onProgress?.({
+          percent: PERCENT_MAX,
+          etaSeconds: 0,
+          speed: monitor.progressState.lastSpeed
+        });
         resolve(stderr);
       } else {
         reject(new Error(`ffmpeg exited with code ${String(code)}: ${stderr}`));
@@ -1084,33 +1169,73 @@ const VOCAL_RMS_FRAME_RATE_HZ = 10;
 const VOCAL_PCM_SAMPLES_PER_FRAME = VOCAL_PCM_SAMPLE_RATE_HZ / VOCAL_RMS_FRAME_RATE_HZ;
 const INT16_MAX_ABS = 32_768;
 
+const MAX_STDERR_ERROR_LINES = 20;
+
+interface StdoutProgressContext {
+  readonly durationSeconds: number;
+  readonly onProgress: (update: FfmpegProgressUpdate) => void;
+  readonly stallTimeoutMs?: number;
+}
+
 function spawnFfmpegStdout(
   args: readonly string[],
-  registerChild?: (child: ChildProcess | null) => void
+  registerChild?: (child: ChildProcess | null) => void,
+  progressContext?: StdoutProgressContext
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-nostdin', ...args], {
+    const ffmpegBin = process.env['FFMPEG_BIN'] ?? 'ffmpeg';
+    const fullArgs = progressContext
+      ? ['-nostdin', '-progress', 'pipe:2', '-nostats', ...args]
+      : ['-nostdin', ...args];
+    const child = spawn(ffmpegBin, fullArgs, {
       stdio: ['ignore', 'pipe', 'pipe']
     });
     registerChild?.(child);
     const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
+    const errorLines: string[] = [];
+    const stallTimeoutMs = progressContext?.stallTimeoutMs ?? DEFAULT_FFMPEG_STALL_TIMEOUT_MS;
+    const monitor = createFfmpegExecutionMonitor(child, stallTimeoutMs, reject, registerChild);
+
     child.stdout.on('data', (chunk: Buffer) => {
+      monitor.resetWatchdog();
       stdoutChunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      monitor.resetWatchdog();
+      const nonProgress = parseFfmpegProgressChunk(
+        chunk.toString('utf8'),
+        progressContext?.durationSeconds ?? 0,
+        monitor.progressState,
+        progressContext?.onProgress
+      );
+      if (nonProgress.length > 0) {
+        errorLines.push(...nonProgress);
+        if (errorLines.length > MAX_STDERR_ERROR_LINES) {
+          errorLines.splice(0, errorLines.length - MAX_STDERR_ERROR_LINES);
+        }
+      }
     });
     child.on('error', (err) => {
-      registerChild?.(null);
+      if (!monitor.settle()) {
+        return;
+      }
       reject(err);
     });
     child.on('close', (code) => {
-      registerChild?.(null);
-      if (code !== 0) {
-        const stderr = Buffer.concat(stderrChunks).toString('utf8').slice(-400);
-        reject(new Error(`ffmpeg exited with code ${String(code)}: ${stderr}`));
+      if (!monitor.settle()) {
         return;
+      }
+      if (code !== 0) {
+        const stderrTail = errorLines.join('\n').slice(-400);
+        reject(new Error(`ffmpeg exited with code ${String(code)}: ${stderrTail}`));
+        return;
+      }
+      if (progressContext) {
+        progressContext.onProgress({
+          percent: PERCENT_MAX,
+          etaSeconds: 0,
+          speed: monitor.progressState.lastSpeed
+        });
       }
       resolve(Buffer.concat(stdoutChunks));
     });
@@ -1212,11 +1337,16 @@ export function extractPgsFramecrcWindows(
 export async function extractPgsFramecrcFull(
   inputPath: string,
   streamIndex: number,
-  registerChild?: (child: ChildProcess | null) => void
+  registerChild?: (child: ChildProcess | null) => void,
+  progressContext?: {
+    readonly durationSeconds: number;
+    readonly onProgress: (update: FfmpegProgressUpdate) => void;
+  }
 ): Promise<string> {
   const buf = await spawnFfmpegStdout(
     ['-i', inputPath, '-map', `0:${String(streamIndex)}`, '-c:s', 'copy', '-f', 'framecrc', '-'],
-    registerChild
+    registerChild,
+    progressContext
   );
   return buf.toString('utf8');
 }
@@ -1230,7 +1360,11 @@ export async function extractVocalEnergyEnvelope(
   streamIndex: number,
   channels: number,
   windows?: readonly number[],
-  registerChild?: (child: ChildProcess | null) => void
+  registerChild?: (child: ChildProcess | null) => void,
+  options?: {
+    readonly durationSeconds?: number;
+    readonly onProgress?: (update: FfmpegProgressUpdate) => void;
+  }
 ): Promise<Float32Array> {
   const filter =
     channels >= SURROUND_MIN_CHANNELS
@@ -1257,14 +1391,18 @@ export async function extractVocalEnergyEnvelope(
         's16le',
         'pipe:1'
       ],
-      registerChild
+      registerChild,
+      options?.onProgress && (options.durationSeconds ?? 0) > 0
+        ? { durationSeconds: options.durationSeconds ?? 0, onProgress: options.onProgress }
+        : undefined
     );
     return computeRmsFramesFromS16le(pcm);
   }
 
   const maxEndSec = Math.max(...windows.map((w) => w + SUBTITLE_SYNC_WINDOW_SEC));
   const timeline = new Float32Array(Math.ceil(maxEndSec * VOCAL_RMS_FRAME_RATE_HZ));
-  for (const winStart of windows) {
+  for (let wIdx = 0; wIdx < windows.length; wIdx++) {
+    const winStart = windows[wIdx] ?? 0;
     const pcm = await spawnFfmpegStdout(
       [
         '-ss',
@@ -1288,7 +1426,24 @@ export async function extractVocalEnergyEnvelope(
         's16le',
         'pipe:1'
       ],
-      registerChild
+      registerChild,
+      options?.onProgress
+        ? {
+            durationSeconds: SUBTITLE_SYNC_WINDOW_SEC,
+            onProgress: ((): ((p: FfmpegProgressUpdate) => void) => {
+              const reportWindow = createWeightedSubStep(
+                wIdx / windows.length,
+                (wIdx + 1) / windows.length,
+                (fraction) => {
+                  options.onProgress?.({ percent: Math.round(fraction * PERCENT_MAX) });
+                }
+              );
+              return (p): void => {
+                reportWindow(p.percent);
+              };
+            })()
+          }
+        : undefined
     );
     const frames = computeRmsFramesFromS16le(pcm);
     const offsetFrames = Math.floor(Math.max(0, winStart) * VOCAL_RMS_FRAME_RATE_HZ);

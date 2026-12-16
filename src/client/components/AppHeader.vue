@@ -259,16 +259,14 @@ function onTabKeydown(evt: KeyboardEvent): void {
           <span class="vo-badge vo-badge--compact vo-mono" title="Application version">
             {{ props.appSemver }}
           </span>
-          <span class="vo-badge vo-phase-badge" :data-phase="props.phase" :title="phaseBadgeTitle">
-            {{ formatPhaseLabel(props.phase) }}
-          </span>
           <span
-            v-if="props.pendingWaitLabel"
-            class="vo-badge vo-wait-pill vo-mono"
-            aria-hidden="true"
+            class="vo-badge vo-phase-badge"
+            :class="{ 'vo-wait-pill vo-mono': Boolean(props.pendingWaitLabel) }"
+            :data-phase="props.phase"
+            :title="phaseBadgeTitle"
           >
-            <UiIcon name="spinner" :size="12" />
-            <span>{{ props.pendingWaitLabel }}</span>
+            <UiIcon v-if="props.pendingWaitLabel" name="spinner" :size="12" />
+            <span>{{ props.pendingWaitLabel ?? formatPhaseLabel(props.phase) }}</span>
           </span>
         </div>
         <p class="vo-subtitle vo-mono">

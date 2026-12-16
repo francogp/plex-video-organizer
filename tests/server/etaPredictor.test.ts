@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import { buildEtaAttemptTaskId, buildEtaStageId, buildEtaStepId } from '../../src/domain/eta.ts';
 import { asItemId } from '../../src/domain/types.ts';
 import { EtaPredictor } from '../../src/server/services/etaPredictor.ts';
+import { runEtaTrackedPool } from '../../src/server/services/etaSlotSupervisor.ts';
 import { openScanCacheDb } from '../../src/server/services/scanCacheDb.ts';
 
 describe('server/etaPredictor', () => {
@@ -703,5 +704,116 @@ describe('server/etaPredictor', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('bounds live/baseline rate by elapsed active time when scan_subtitle_sync stalls without progress ticks', () => {
+    let nowMs = 1_700_000_000_000;
+    const predictor = new EtaPredictor({ now: () => nowMs });
+    const itemId = asItemId('sync-stall-item');
+    const stepId = buildEtaStepId('p1', itemId);
+
+    predictor.initStageInventory('scan_subtitle_sync', [{ profile: 'stereo', units: 600 }], 2);
+    predictor.setActiveStage('scan_subtitle_sync');
+    predictor.startTask(
+      buildEtaAttemptTaskId('p1', itemId, 1),
+      'scan_subtitle_sync',
+      'stereo',
+      600,
+      { mediaDurationSec: 600 },
+      { itemId, stepId, slot: 0 }
+    );
+
+    // After 10s (expected 600/60 = 10s at cold_default 60 audio_sec/s), rate stays ~60
+    nowMs += 10_000;
+    const atExpected = predictor.getSimulationSnapshot('scanning', nowMs);
+    const rateAt10s = atExpected.rates.find((r) => r.workType === 'scan_subtitle_sync');
+    expect(rateAt10s?.effectiveRate).toBe(60);
+
+    // After 120s with 0% progress, elapsed-time bound caps rate below 600 / 120 = 5
+    nowMs += 110_000;
+    const stalledSnap = predictor.getSimulationSnapshot('scanning', nowMs);
+    const rateAt120s = stalledSnap.rates.find((r) => r.workType === 'scan_subtitle_sync');
+    expect(rateAt120s?.effectiveRate).toBeLessThanOrEqual(5);
+    expect(stalledSnap.etaSeconds).toBeGreaterThanOrEqual(115);
+  });
+
+  it('treats floating-point residuals under 1e-6 as completed and distinguishes clearStage from completeWorkType', () => {
+    let nowMs = 1_700_000_000_000;
+    const predictor = new EtaPredictor({ now: () => nowMs });
+    const itemA = asItemId('eps-a');
+    const itemB = asItemId('eps-b');
+
+    predictor.initStageInventory('volumedetect', [{ profile: 'stereo', units: 100 }], 1);
+    predictor.initStageInventory('scan_subtitle_sync', [{ profile: 'stereo', units: 100 }], 1);
+    predictor.setActiveStage('volumedetect');
+
+    const taskVol = buildEtaAttemptTaskId('p1', itemA, 1);
+    predictor.startTask(
+      taskVol,
+      'volumedetect',
+      'stereo',
+      100 - 1e-9,
+      { mediaDurationSec: 100 },
+      { itemId: itemA, stepId: buildEtaStepId('p1', itemA), slot: 0 }
+    );
+    nowMs += 1_000;
+    predictor.completeTask(taskVol);
+
+    const taskSync = buildEtaAttemptTaskId('p1', itemB, 1);
+    predictor.startTask(
+      taskSync,
+      'scan_subtitle_sync',
+      'stereo',
+      100,
+      { mediaDurationSec: 100 },
+      { itemId: itemB, stepId: buildEtaStepId('p1', itemB), slot: 0 }
+    );
+    nowMs += 2_000;
+    predictor.recordTaskProgress(taskSync, 50, 25, 2);
+
+    // clearStage removes stage; completeWorkType closes buckets cleanly
+    predictor.clearStage('volumedetect');
+    const afterClear = predictor.getSimulationSnapshot('scanning', nowMs);
+    const volRate = afterClear.rates.find((r) => r.workType === 'volumedetect');
+    expect(volRate).toBeUndefined();
+
+    predictor.completeWorkType('scan_subtitle_sync');
+    const afterComplete = predictor.getSimulationSnapshot('scanning', nowMs);
+    expect(afterComplete.etaSeconds).toBe(0);
+    expect(afterComplete.weightedFraction).toBe(1);
+  });
+
+  it('runEtaTrackedPool enforces start, progress, completion, and error-safe cleanup', async () => {
+    const predictor = new EtaPredictor({ now: () => 1_700_000_000_000 });
+    predictor.initStageInventory('scan_subtitles', [{ profile: 'default', units: 2 }], 2);
+    predictor.setActiveStage('scan_subtitles');
+
+    const items = [asItemId('sup-1'), asItemId('sup-2')];
+    const seenFractions: number[] = [];
+    await expect(
+      runEtaTrackedPool({
+        items,
+        concurrency: 1,
+        etaPredictor: predictor,
+        workType: 'scan_subtitles',
+        getTaskId: (itemId) => `sub-${itemId}`,
+        describeTask: (itemId) => ({ itemId, fileName: `${itemId}.mkv` }),
+        getProfile: () => 'default',
+        getUnits: () => 1,
+        run: async (itemId, _ctx, reportProgress) => {
+          reportProgress({ fraction: 0.5, percent: 50 });
+          const snap = predictor.getSimulationSnapshot('scanning', 1_700_000_000_500);
+          seenFractions.push(snap.weightedFraction);
+          if (itemId === asItemId('sup-2')) {
+            throw new Error('boom');
+          }
+          return { result: `ok:${itemId}` };
+        }
+      })
+    ).rejects.toThrow('boom');
+
+    expect(seenFractions.some((f) => f > 0)).toBe(true);
+    const finalSnap = predictor.getSimulationSnapshot('scanning', 1_700_000_001_000);
+    expect(finalSnap.etaSeconds).toBe(0);
   });
 });

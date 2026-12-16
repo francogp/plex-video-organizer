@@ -39,7 +39,7 @@ const WORK_UNIT_KIND_BY_TYPE: Readonly<Record<EtaWorkType, EtaWorkUnitKind>> = {
   scan_probe: 'entries',
   scan_metadata: 'entries',
   scan_subtitles: 'entries',
-  scan_subtitle_sync: 'entries',
+  scan_subtitle_sync: 'audio_seconds',
   volumedetect: 'audio_seconds',
   loudnorm_p1: 'audio_seconds',
   remux_video_transcode: 'audio_seconds',

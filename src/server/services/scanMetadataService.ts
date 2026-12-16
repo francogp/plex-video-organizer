@@ -3,7 +3,6 @@ import path from 'node:path';
 
 import * as v from 'valibot';
 
-import { runTrackedSlotPool } from '../../domain/concurrency.ts';
 import { PROGRESS_COALESCE_MS } from '../../domain/constants.ts';
 import { computeLinearFallbackEta } from '../../domain/eta.ts';
 import { mergeDeduplicatedCandidates, parseProviderReference } from '../../domain/plexFormatter.ts';
@@ -49,6 +48,7 @@ import {
   type ApiRateLimitGuard
 } from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
+import { runEtaTrackedPool } from './etaSlotSupervisor.ts';
 import { JobProgressCoordinator } from './jobProgressCoordinator.ts';
 import {
   MOUNT_TIER_NONE,
@@ -92,6 +92,7 @@ import {
 } from './subtitles/subtitleService.ts';
 import {
   hydrateSkippedSubtitleSync,
+  resolveSubtitleSyncEtaProfile,
   verifyItemSubtitleSync
 } from './subtitles/subtitleSyncService.ts';
 
@@ -1424,33 +1425,11 @@ function createParallelScanProgressEmitter(
   _totalItems: number,
   options: ExecuteScanWorkflowOptions
 ): ParallelScanProgressEmitter {
-  let metaInitialized = false;
-  let subsInitialized = false;
-  let syncInitialized = false;
-
-  const initEtaInventory = (
-    workType: 'scan_metadata' | 'scan_subtitles' | 'scan_subtitle_sync',
-    count: number,
-    concurrency: number
-  ): void => {
-    if (!options.etaPredictor || count <= 0) {
-      return;
-    }
-    const entries = Array.from({ length: count }, (_, idx) => ({
-      itemId: `${workType}:${String(idx)}` as ItemId,
-      fileName: `${workType} #${String(idx + 1)}`,
-      profile: 'default' as const,
-      units: 1
-    }));
-    options.etaPredictor.initStageInventory(workType, entries, concurrency);
-    options.etaPredictor.activateWorkType(workType);
-  };
-
   return {
     updateAudio: (params): void => {
       if (options.isAudioCancelled?.()) {
         coordinator.cancelGroup('audio');
-        options.etaPredictor?.completeWorkType('volumedetect');
+        options.etaPredictor?.clearStage('volumedetect');
         return;
       }
       coordinator.syncGroupTasks(
@@ -1463,16 +1442,13 @@ function createParallelScanProgressEmitter(
     completeAudio: (): void => {
       if (options.isAudioCancelled?.()) {
         coordinator.cancelGroup('audio');
+        options.etaPredictor?.clearStage('volumedetect');
       } else {
         coordinator.completeGroup('audio');
+        options.etaPredictor?.completeWorkType('volumedetect');
       }
-      options.etaPredictor?.completeWorkType('volumedetect');
     },
     updateMetadata: (completed, total, activeTasks): void => {
-      if (!metaInitialized) {
-        metaInitialized = true;
-        initEtaInventory('scan_metadata', total, 4);
-      }
       coordinator.syncGroupTasks(
         'metadata',
         activeTasks.map((t) => ({ ...t, canSkip: false, stageLabel: 'Fetching metadata' })),
@@ -1482,7 +1458,6 @@ function createParallelScanProgressEmitter(
     },
     completeMetadata: (): void => {
       coordinator.completeGroup('metadata');
-      options.etaPredictor?.completeWorkType('scan_metadata');
       if (!options.autoDownloadSubtitles || Boolean(options.isSubtitlesCancelled?.())) {
         coordinator.cancelGroup('subtitles');
       }
@@ -1490,12 +1465,7 @@ function createParallelScanProgressEmitter(
     updateSubtitles: (completed, total, _percent, activeTasks): void => {
       if (options.isSubtitlesCancelled?.()) {
         coordinator.cancelGroup('subtitles');
-        options.etaPredictor?.completeWorkType('scan_subtitles');
         return;
-      }
-      if (!subsInitialized) {
-        subsInitialized = true;
-        initEtaInventory('scan_subtitles', total, SUBTITLE_DOWNLOAD_CONCURRENCY);
       }
       coordinator.syncGroupTasks(
         'subtitles',
@@ -1514,13 +1484,8 @@ function createParallelScanProgressEmitter(
       } else {
         coordinator.completeGroup('subtitles');
       }
-      options.etaPredictor?.completeWorkType('scan_subtitles');
     },
     updateSubtitleSync: (completed, total, activeTasks): void => {
-      if (!syncInitialized) {
-        syncInitialized = true;
-        initEtaInventory('scan_subtitle_sync', total, SUBTITLE_SYNC_CONCURRENCY);
-      }
       coordinator.syncGroupTasks(
         'sync',
         activeTasks.map((t) => ({ ...t, canSkip: false, stageLabel: 'Verifying subtitle sync' })),
@@ -1530,7 +1495,6 @@ function createParallelScanProgressEmitter(
     },
     completeSubtitleSync: (): void => {
       coordinator.completeGroup('sync');
-      options.etaPredictor?.completeWorkType('scan_subtitle_sync');
     },
     dispose: (): void => {
       coordinator.dispose();
@@ -1651,17 +1615,28 @@ async function autoDownloadMissingSpanishSubtitles(
     !registry.hasAnyAvailableProvider();
 
   try {
-    await runTrackedSlotPool({
+    await runEtaTrackedPool({
+      workType: 'scan_subtitles',
       items: missingIndices,
       concurrency: SUBTITLE_DOWNLOAD_CONCURRENCY,
+      etaPredictor: options.etaPredictor,
+      getTaskId: (idx) => `scan_subtitles:${result[idx]!.id}`,
       describeTask: (idx) => {
         const item = result[idx]!;
         return { fileName: item.fileName, itemId: item.id };
       },
-      isCancelled: isLoopStopped,
-      runItem: async (idx): Promise<void> => {
+      getProfile: () => 'default',
+      getUnits: () => 1,
+      isCancelled: () => options.isCancelled(),
+      isStageCancelled: () =>
+        Boolean(
+          options.isSubtitlesCancelled?.() ||
+          allExhaustedNotified ||
+          !registry.hasAnyAvailableProvider()
+        ),
+      run: async (idx, _ctx, reportProgress) => {
         if (isLoopStopped()) {
-          return;
+          return { result: undefined, excluded: true };
         }
         if (registry.hasOnlyCoolingDownProviders()) {
           await registry.waitForSoonestCooldown(
@@ -1678,11 +1653,13 @@ async function autoDownloadMissingSpanishSubtitles(
           );
           if (candidates.length === 0) {
             result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
-            return;
+            return { result: undefined };
           }
           if (isLoopStopped()) {
-            return;
+            return { result: undefined, excluded: true };
           }
+          const SCAN_SUBTITLE_MIDPOINT_PERCENT = 50;
+          reportProgress({ fraction: 0.5, percent: SCAN_SUBTITLE_MIDPOINT_PERCENT });
           const resolved = await downloadFirstAvailableCandidate(
             item,
             candidates,
@@ -1693,10 +1670,10 @@ async function autoDownloadMissingSpanishSubtitles(
           );
           if (!resolved) {
             if (isLoopStopped()) {
-              return;
+              return { result: undefined, excluded: true };
             }
             result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
-            return;
+            return { result: undefined };
           }
           options.onRecordAutoDownloadedSubtitle?.({
             ...buildAutoSubtitleKey(options.config, resolved.downloaded),
@@ -1713,6 +1690,7 @@ async function autoDownloadMissingSpanishSubtitles(
             'info',
             `Auto-downloaded spa subtitle for ${item.fileName} (${resolved.candidate.provider}, ${resolved.candidate.variant})`
           );
+          return { result: undefined };
         } catch (err) {
           if (err instanceof Error && err instanceof ApiRateLimitError) {
             if (!registry.hasAnyAvailableProvider()) {
@@ -1722,7 +1700,7 @@ async function autoDownloadMissingSpanishSubtitles(
               }
             }
             result[idx] = { ...item, subtitleStatus: { status: 'failed', message: err.message } };
-            return;
+            return { result: undefined };
           }
           throw err;
         }
@@ -1845,40 +1823,44 @@ async function runScanMetadataEnrichmentPhase(
   emitter.updateMetadata(0, scanned.length, []);
 
   try {
-    for (const item of scanned) {
-      if (options.isCancelled()) {
-        break;
+    await runEtaTrackedPool({
+      workType: 'scan_metadata',
+      items: scanned,
+      concurrency: 1,
+      etaPredictor: options.etaPredictor,
+      getTaskId: (item) => `scan_metadata:${item.id}`,
+      describeTask: (item) => ({ itemId: item.id, fileName: item.fileName }),
+      getProfile: () => 'default',
+      getUnits: () => 1,
+      isCancelled: () => options.isCancelled(),
+      run: async (item) => {
+        if (options.isCancelled()) {
+          return { result: undefined, excluded: true };
+        }
+        if (metadataGuard.isAborted()) {
+          enriched.push(item);
+          return { result: undefined, excluded: true };
+        }
+        const updatedItem = await resolveSingleItemMetadata(
+          item,
+          options.config,
+          options.preferredLanguages,
+          lookupCache,
+          mountLookup,
+          reportedDiagnostics,
+          options.onLog,
+          metadataGuard
+        );
+        if (options.isCancelled()) {
+          return { result: undefined, excluded: true };
+        }
+        enriched.push(updatedItem);
+        return { result: undefined };
+      },
+      onSnapshot: (snap): void => {
+        emitter.updateMetadata(snap.completed, snap.total, snap.activeTasks);
       }
-      if (metadataGuard.isAborted()) {
-        enriched.push(item);
-        continue;
-      }
-      emitter.updateMetadata(enriched.length, scanned.length, [
-        { slot: 0, itemId: item.id, fileName: item.fileName }
-      ]);
-
-      const updatedItem = await resolveSingleItemMetadata(
-        item,
-        options.config,
-        options.preferredLanguages,
-        lookupCache,
-        mountLookup,
-        reportedDiagnostics,
-        options.onLog,
-        metadataGuard
-      );
-      if (options.isCancelled()) {
-        break;
-      }
-      enriched.push(updatedItem);
-      emitter.updateMetadata(
-        enriched.length,
-        scanned.length,
-        enriched.length < scanned.length
-          ? [{ slot: 0, itemId: item.id, fileName: item.fileName }]
-          : []
-      );
-    }
+    });
   } finally {
     emitter.completeMetadata();
   }
@@ -1970,14 +1952,20 @@ async function runSubtitleSyncVerificationPhase(
   emitter.updateSubtitleSync(0, targets.length, []);
 
   try {
-    await runTrackedSlotPool({
+    await runEtaTrackedPool({
+      workType: 'scan_subtitle_sync',
       items: targets,
       concurrency: SUBTITLE_SYNC_CONCURRENCY,
+      etaPredictor: options.etaPredictor,
+      getTaskId: (item) => `scan_subtitle_sync:${item.id}`,
       describeTask: (item) => ({ fileName: item.fileName, itemId: item.id }),
+      getProfile: resolveSubtitleSyncEtaProfile,
+      getUnits: (item) => Math.max(1, item.probe.durationSeconds),
+      getContext: (item) => ({ mediaDurationSec: Math.max(1, item.probe.durationSeconds) }),
       isCancelled: () => options.isCancelled(),
-      runItem: async (item) => {
+      run: async (item, _ctx, reportProgress) => {
         if (options.isCancelled()) {
-          return;
+          return { result: undefined, excluded: true };
         }
         try {
           const res = await verifyItemSubtitleSync(
@@ -1986,7 +1974,16 @@ async function runSubtitleSyncVerificationPhase(
             options.scanCacheDb ?? null,
             {
               autoRepair: true,
-              acquireStage2Slot
+              acquireStage2Slot,
+              onProgress: (p): void => {
+                reportProgress({
+                  fraction: p.percent / PERCENT_MAX,
+                  percent: p.percent,
+                  etaSeconds: p.etaSeconds,
+                  outTimeSec: p.outTimeSec,
+                  speed: p.speed
+                });
+              }
             }
           );
           updatedById.set(item.id, res.item);
@@ -1996,6 +1993,7 @@ async function runSubtitleSyncVerificationPhase(
             `Subtitle sync verification failed for ${item.fileName}: ${err instanceof Error ? err.message : String(err)}`
           );
         }
+        return { result: undefined };
       },
       onSnapshot: (snap) => {
         emitter.updateSubtitleSync(snap.completed, snap.total, snap.activeTasks);

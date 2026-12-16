@@ -3,7 +3,7 @@ import type { ActiveParallelTask, SlotProgressSnapshot } from './types.ts';
 const PERCENT_MAX = 100;
 
 /** Clamps any numeric fraction to `[0, 1]`, falling back to `0` for non-finite values. */
-function clampFraction(value: number): number {
+export function clampFraction(value: number): number {
   if (!Number.isFinite(value)) {
     return 0;
   }
