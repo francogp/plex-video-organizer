@@ -1,6 +1,11 @@
 import {
+  MIN_AUDIO_SRT_CORR,
+  MIN_STEREO_AUDIO_SRT_CORR,
   NTSC_TO_PAL_SCALE,
   PAL_TO_NTSC_SCALE,
+  STEREO_AUDIO_ANCHOR_CORR,
+  STEREO_AUDIO_MIN_CONSENSUS_ANCHORS,
+  STEREO_AUDIO_MIN_WINDOW_CORR,
   SUBTITLE_SYNC_ANCHOR_CORR,
   SUBTITLE_SYNC_AUDIO_WEIGHT,
   SUBTITLE_SYNC_COARSE_STEP_MS,
@@ -14,7 +19,9 @@ import {
   SUBTITLE_SYNC_MIN_WINDOW_CORR,
   SUBTITLE_SYNC_OK_MAX_LAG_SEC,
   SUBTITLE_SYNC_WINDOW_SEC,
-  SUBTITLE_SYNC_WINDOW_SLOTS
+  SUBTITLE_SYNC_WINDOW_SLOTS,
+  VOCAL_LOCAL_BINARIZATION_BLOCK_SEC,
+  VOCAL_LOCAL_NOISE_FLOOR_RATIO
 } from './constants.ts';
 import type {
   ExternalSubtitleFile,
@@ -22,7 +29,8 @@ import type {
   SubtitleSyncClassification,
   SubtitleSyncReferenceSource,
   SubtitleSyncReport,
-  SubtitleSyncWindow
+  SubtitleSyncWindow,
+  VocalBinarizationMode
 } from './types.ts';
 
 const MS_PER_SECOND = 1000;
@@ -205,16 +213,18 @@ export function parseFramecrcPgs(rawFramecrc: string): readonly SubtitleCue[] {
   return cues;
 }
 
-/** Converts PCM/RMS vocal samples into a binary speech-activity vector at `stepMs` resolution. */
-export function binarizeVocalEnvelope(
-  rmsSamples: Float32Array,
-  sampleRateHz: number,
-  stepMs: number
-): Uint8Array {
-  if (rmsSamples.length === 0 || sampleRateHz <= 0 || stepMs <= 0) {
-    return new Uint8Array(0);
+function computeSortedPercentile(sortedValues: readonly number[], percentile: number): number {
+  if (sortedValues.length === 0) {
+    return 0;
   }
-  const samplesPerBin = Math.max(1, Math.round((sampleRateHz * stepMs) / MS_PER_SECOND));
+  const idx = Math.min(sortedValues.length - 1, Math.floor(sortedValues.length * percentile));
+  return sortedValues[idx] ?? 0;
+}
+
+function computeBinRmsEnergies(
+  rmsSamples: Float32Array,
+  samplesPerBin: number
+): { readonly binEnergy: Float32Array; readonly nonZeroEnergies: number[] } {
   const binCount = Math.max(1, Math.ceil(rmsSamples.length / samplesPerBin));
   const binEnergy = new Float32Array(binCount);
   const nonZeroEnergies: number[] = [];
@@ -235,19 +245,79 @@ export function binarizeVocalEnvelope(
     }
   }
 
+  return { binEnergy, nonZeroEnergies };
+}
+
+function applyThresholdToBinRange(
+  binEnergy: Float32Array,
+  binary: Uint8Array,
+  startBin: number,
+  endBin: number,
+  threshold: number
+): void {
+  for (let b = startBin; b < endBin; b++) {
+    const energy = binEnergy[b] ?? 0;
+    binary[b] = energy >= threshold && energy > 0 ? 1 : 0;
+  }
+}
+
+function binarizeLocalBlocks(
+  binEnergy: Float32Array,
+  sortedNonZero: readonly number[],
+  stepMs: number
+): Uint8Array {
+  const binary = new Uint8Array(binEnergy.length);
+  const globalFloor = computeSortedPercentile(sortedNonZero, 0.5) * VOCAL_LOCAL_NOISE_FLOOR_RATIO;
+  const binsPerBlock = Math.max(
+    1,
+    Math.round((VOCAL_LOCAL_BINARIZATION_BLOCK_SEC * MS_PER_SECOND) / stepMs)
+  );
+  for (let blockStart = 0; blockStart < binEnergy.length; blockStart += binsPerBlock) {
+    const blockEnd = Math.min(binEnergy.length, blockStart + binsPerBlock);
+    const blockNonZero: number[] = [];
+    for (let b = blockStart; b < blockEnd; b++) {
+      const energy = binEnergy[b] ?? 0;
+      if (energy > 0) {
+        blockNonZero.push(energy);
+      }
+    }
+    if (blockNonZero.length === 0) {
+      continue;
+    }
+    blockNonZero.sort((a, b) => a - b);
+    const localThreshold = Math.max(
+      computeSortedPercentile(blockNonZero, RMS_PERCENTILE),
+      globalFloor
+    );
+    applyThresholdToBinRange(binEnergy, binary, blockStart, blockEnd, localThreshold);
+  }
+  return binary;
+}
+
+/** Converts PCM/RMS vocal samples into a binary speech-activity vector at `stepMs` resolution. */
+export function binarizeVocalEnvelope(
+  rmsSamples: Float32Array,
+  sampleRateHz: number,
+  stepMs: number,
+  mode: VocalBinarizationMode = 'global'
+): Uint8Array {
+  if (rmsSamples.length === 0 || sampleRateHz <= 0 || stepMs <= 0) {
+    return new Uint8Array(0);
+  }
+  const samplesPerBin = Math.max(1, Math.round((sampleRateHz * stepMs) / MS_PER_SECOND));
+  const { binEnergy, nonZeroEnergies } = computeBinRmsEnergies(rmsSamples, samplesPerBin);
   if (nonZeroEnergies.length === 0) {
-    return new Uint8Array(binCount);
+    return new Uint8Array(binEnergy.length);
   }
   nonZeroEnergies.sort((a, b) => a - b);
-  const thresholdIdx = Math.min(
-    nonZeroEnergies.length - 1,
-    Math.floor(nonZeroEnergies.length * RMS_PERCENTILE)
-  );
-  const threshold = nonZeroEnergies[thresholdIdx] ?? 0;
-  const binary = new Uint8Array(binCount);
-  for (let b = 0; b < binCount; b++) {
-    binary[b] = (binEnergy[b] ?? 0) >= threshold && (binEnergy[b] ?? 0) > 0 ? 1 : 0;
+
+  if (mode === 'local') {
+    return binarizeLocalBlocks(binEnergy, nonZeroEnergies, stepMs);
   }
+
+  const binary = new Uint8Array(binEnergy.length);
+  const threshold = computeSortedPercentile(nonZeroEnergies, RMS_PERCENTILE);
+  applyThresholdToBinRange(binEnergy, binary, 0, binEnergy.length, threshold);
   return binary;
 }
 
@@ -277,33 +347,54 @@ function buildBinarySpeechSignal(
   return signal;
 }
 
+export interface VoiceBounds {
+  readonly firstSec?: number;
+  readonly lastSec?: number;
+}
+
+function resolveSecondaryVoiceRange(secondaryBounds?: readonly SubtitleCue[] | VoiceBounds): {
+  readonly firstSec?: number;
+  readonly lastSec?: number;
+} {
+  if (!secondaryBounds) {
+    return {};
+  }
+  if (Array.isArray(secondaryBounds)) {
+    if (secondaryBounds.length === 0) {
+      return {};
+    }
+    const first = Math.max(0, secondaryBounds[0]?.startSec ?? 0);
+    const last = Math.max(first, secondaryBounds[secondaryBounds.length - 1]?.startSec ?? first);
+    return { firstSec: first, lastSec: last };
+  }
+  return secondaryBounds as VoiceBounds;
+}
+
 /** Computes 5 dialogue-anchored window start timestamps across the media duration. */
 export function computeDialogueWindowStarts(
   cues: readonly SubtitleCue[],
   durationSeconds: number,
-  secondaryCues?: readonly SubtitleCue[]
+  secondaryBounds?: readonly SubtitleCue[] | VoiceBounds
 ): readonly number[] {
   const maxStart = Math.max(0, durationSeconds - SUBTITLE_SYNC_WINDOW_SEC);
   if (cues.length === 0) {
     return WINDOW_FRACTIONS.map((fraction) => Math.round(maxStart * fraction));
   }
   let startAnchor = Math.max(0, cues[0]?.startSec ?? 0);
-  let endAnchor = Math.max(startAnchor, cues[cues.length - 1]?.startSec ?? startAnchor);
+  const originalEndAnchor = Math.max(startAnchor, cues[cues.length - 1]?.startSec ?? startAnchor);
+  let endAnchor = originalEndAnchor;
 
-  if (secondaryCues && secondaryCues.length > 0) {
-    const secFirst = Math.max(0, secondaryCues[0]?.startSec ?? 0);
-    const secLast = Math.max(
-      secFirst,
-      secondaryCues[secondaryCues.length - 1]?.startSec ?? secFirst
-    );
-    const overlapStart = Math.max(startAnchor, secFirst);
-    const overlapEnd = Math.min(endAnchor, secLast);
+  const secRange = resolveSecondaryVoiceRange(secondaryBounds);
+  if (secRange.firstSec !== undefined && secRange.lastSec !== undefined) {
+    const overlapStart = Math.max(startAnchor, Math.max(0, secRange.firstSec));
+    const overlapEnd = Math.min(endAnchor, Math.max(0, secRange.lastSec));
     if (overlapEnd - overlapStart >= SUBTITLE_SYNC_WINDOW_SEC) {
       startAnchor = overlapStart;
       endAnchor = overlapEnd;
     }
   }
 
+  const endTrimmedByRef = endAnchor < originalEndAnchor;
   const spanSec = Math.max(0, endAnchor - startAnchor);
 
   return WINDOW_FRACTIONS.map((fraction, idx) => {
@@ -311,7 +402,9 @@ export function computeDialogueWindowStarts(
       return Math.min(maxStart, Math.max(0, Math.floor(startAnchor)));
     }
     if (idx === WINDOW_FRACTIONS.length - 1) {
-      const endTarget = Math.max(0, endAnchor - SUBTITLE_SYNC_WINDOW_SEC * 0.5);
+      const endTarget = endTrimmedByRef
+        ? Math.max(startAnchor, endAnchor - SUBTITLE_SYNC_WINDOW_SEC)
+        : Math.max(0, endAnchor - SUBTITLE_SYNC_WINDOW_SEC * 0.5);
       return Math.min(maxStart, Math.max(0, Math.floor(endTarget)));
     }
     const target = startAnchor + spanSec * fraction - SUBTITLE_SYNC_WINDOW_SEC * 0.25;
@@ -562,7 +655,8 @@ function evaluateCandidateScale(
   scaleFactor: number,
   refCoarse: Uint8Array,
   refFine: Uint8Array,
-  durationSeconds: number
+  durationSeconds: number,
+  refBounds?: VoiceBounds
 ): {
   readonly scaleFactor: number;
   readonly windows: readonly SubtitleSyncWindow[];
@@ -573,7 +667,7 @@ function evaluateCandidateScale(
     endSec: cue.endSec * scaleFactor,
     text: cue.text
   }));
-  const windowStarts = computeDialogueWindowStarts(scaledCues, durationSeconds);
+  const windowStarts = computeDialogueWindowStarts(scaledCues, durationSeconds, refBounds);
   const subCoarse = buildBinarySpeechSignal(
     scaledCues,
     durationSeconds,
@@ -623,6 +717,29 @@ function prepareReferenceSignals(
   return { refCoarse, refFine, refVoice };
 }
 
+function resolveSyncThresholds(
+  referenceSource: SubtitleSyncReferenceSource,
+  isStereoAudio = false
+): {
+  readonly minWindowCorr: number;
+  readonly anchorCorr: number;
+  readonly minMeanCorr: number;
+  readonly lowCorrStereo: boolean;
+} {
+  const useStereo = referenceSource === 'direct_audio_fc' && isStereoAudio;
+  return {
+    minWindowCorr: useStereo ? STEREO_AUDIO_MIN_WINDOW_CORR : SUBTITLE_SYNC_MIN_WINDOW_CORR,
+    anchorCorr: useStereo ? STEREO_AUDIO_ANCHOR_CORR : SUBTITLE_SYNC_ANCHOR_CORR,
+    minMeanCorr:
+      referenceSource === 'direct_audio_fc'
+        ? useStereo
+          ? MIN_STEREO_AUDIO_SRT_CORR
+          : MIN_AUDIO_SRT_CORR
+        : 0,
+    lowCorrStereo: useStereo
+  };
+}
+
 function classifyEvaluatedWindows(
   bestEval: {
     readonly scaleFactor: number;
@@ -630,43 +747,47 @@ function classifyEvaluatedWindows(
     readonly meanCorr: number;
   },
   referenceSource: SubtitleSyncReferenceSource,
-  refVoice: { readonly firstSec?: number; readonly lastSec?: number },
+  refVoice: VoiceBounds,
   firstVoiceSubSec: number | undefined,
   lastVoiceSubSec: number | undefined,
-  checkedAt: string
+  checkedAt: string,
+  isStereoAudio = false
 ): SubtitleSyncReport {
   const { windows, meanCorr, scaleFactor } = bestEval;
-  const goodAnchors = windows.filter((w) => w.corr >= SUBTITLE_SYNC_ANCHOR_CORR);
+  const thresholds = resolveSyncThresholds(referenceSource, isStereoAudio);
+  const { minWindowCorr, anchorCorr, minMeanCorr } = thresholds;
+  const lowCorrStereo = thresholds.lowCorrStereo && meanCorr < MIN_AUDIO_SRT_CORR;
+  const minAnchorsRequired = lowCorrStereo ? STEREO_AUDIO_MIN_CONSENSUS_ANCHORS : MIN_CUES_REQUIRED;
+
+  const goodAnchors = windows.filter((w) => w.corr >= anchorCorr);
   const w0 = windows[0];
   const w4 = windows[windows.length - 1];
   const confidencePercent = Math.round(
     Math.min(1, Math.max(0, meanCorr)) * 100 * getSourceWeight(referenceSource)
   );
 
-  const missingBoundaryAnchor =
-    !w0 ||
-    !w4 ||
-    w0.corr < SUBTITLE_SYNC_MIN_WINDOW_CORR ||
-    w4.corr < SUBTITLE_SYNC_MIN_WINDOW_CORR;
+  const missingBoundaryAnchor = !w0 || !w4 || w0.corr < minWindowCorr || w4.corr < minWindowCorr;
 
-  if (goodAnchors.length < MIN_CUES_REQUIRED || missingBoundaryAnchor) {
-    return {
-      classification: 'LOW_CONFIDENCE',
-      confidencePercent,
-      meanCorr: Number(meanCorr.toFixed(4)),
-      offsetSec: 0,
-      scaleFactor,
-      maxMidResSec: 0,
-      referenceSource,
-      firstVoiceRefSec: refVoice.firstSec,
-      firstVoiceSubSec,
-      lastVoiceRefSec: refVoice.lastSec,
-      lastVoiceSubSec,
-      windows: [...windows],
-      repaired: false,
-      ignoredByUser: false,
-      checkedAt
-    };
+  const lowConfidenceResult = (): SubtitleSyncReport => ({
+    classification: 'LOW_CONFIDENCE',
+    confidencePercent,
+    meanCorr: Number(meanCorr.toFixed(4)),
+    offsetSec: 0,
+    scaleFactor,
+    maxMidResSec: 0,
+    referenceSource,
+    firstVoiceRefSec: refVoice.firstSec,
+    firstVoiceSubSec,
+    lastVoiceRefSec: refVoice.lastSec,
+    lastVoiceSubSec,
+    windows: [...windows],
+    repaired: false,
+    ignoredByUser: false,
+    checkedAt
+  });
+
+  if (goodAnchors.length < minAnchorsRequired || missingBoundaryAnchor || meanCorr < minMeanCorr) {
+    return lowConfidenceResult();
   }
 
   const anchorLags = goodAnchors.map((w) => w.lagSec);
@@ -674,10 +795,18 @@ function classifyEvaluatedWindows(
   const spread = Math.max(...anchorLags) - Math.min(...anchorLags);
   const linearFit = fitLinearLagModel(goodAnchors);
   const boundariesOkForOk =
-    w0.corr >= SUBTITLE_SYNC_MIN_WINDOW_CORR &&
-    w4.corr >= SUBTITLE_SYNC_MIN_WINDOW_CORR &&
+    w0.corr >= minWindowCorr &&
+    w4.corr >= minWindowCorr &&
     Math.abs(w0.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC &&
     Math.abs(w4.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC;
+
+  if (
+    lowCorrStereo &&
+    !(scaleFactor === 1 && spread <= SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC) &&
+    linearFit.maxMidResSec > SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC
+  ) {
+    return lowConfidenceResult();
+  }
 
   let classification: SubtitleSyncClassification;
   let offsetSec: number;
@@ -697,6 +826,10 @@ function classifyEvaluatedWindows(
   } else {
     classification = 'PIECEWISE_SYNC';
     offsetSec = w0?.lagSec ?? Number(median(anchorLags).toFixed(3));
+  }
+
+  if (lowCorrStereo && classification === 'PIECEWISE_SYNC') {
+    return lowConfidenceResult();
   }
 
   return {
@@ -727,6 +860,8 @@ export function evaluateSubtitleSyncAgainstReference(
     readonly referenceSource: SubtitleSyncReferenceSource;
     readonly sampleStepMs?: number;
     readonly checkedAt?: string;
+    readonly isStereoAudio?: boolean;
+    readonly isWindowedStage1?: boolean;
   }
 ): SubtitleSyncReport {
   const checkedAt = options.checkedAt ?? Temporal.Now.instant().toString();
@@ -773,16 +908,22 @@ export function evaluateSubtitleSyncAgainstReference(
   }
 
   const candidateScales = [1, PAL_TO_NTSC_SCALE, NTSC_TO_PAL_SCALE] as const;
+  const windowBounds = options.isWindowedStage1 ? undefined : refVoice;
+  const { anchorCorr: anchorCorrForScale } = resolveSyncThresholds(
+    options.referenceSource,
+    options.isStereoAudio
+  );
 
   let bestEval = evaluateCandidateScale(
     spaCues,
     candidateScales[0],
     refCoarse,
     refFine,
-    durationSeconds
+    durationSeconds,
+    windowBounds
   );
   const scale1Lags = bestEval.windows
-    .filter((w) => w.corr >= SUBTITLE_SYNC_ANCHOR_CORR)
+    .filter((w) => w.corr >= anchorCorrForScale)
     .map((w) => w.lagSec);
   const scale1Spread =
     scale1Lags.length >= 2 ? Math.max(...scale1Lags) - Math.min(...scale1Lags) : 0;
@@ -795,7 +936,14 @@ export function evaluateSubtitleSyncAgainstReference(
       if (scale === undefined) {
         continue;
       }
-      const candidate = evaluateCandidateScale(spaCues, scale, refCoarse, refFine, durationSeconds);
+      const candidate = evaluateCandidateScale(
+        spaCues,
+        scale,
+        refCoarse,
+        refFine,
+        durationSeconds,
+        windowBounds
+      );
       if (candidate.meanCorr > bestEval.meanCorr + SCALE_TIE_BREAK_EPSILON) {
         bestEval = candidate;
       }
@@ -808,7 +956,8 @@ export function evaluateSubtitleSyncAgainstReference(
     refVoice,
     firstVoiceSubSec,
     lastVoiceSubSec,
-    checkedAt
+    checkedAt,
+    options.isStereoAudio
   );
 }
 
@@ -900,10 +1049,26 @@ export function rewriteSrtWithSyncReport(rawSrt: string, report: SubtitleSyncRep
   return outLines.join(hadCrLf ? '\r\n' : '\n');
 }
 
-/** Classifies a single subtitle-sync evaluation window into `ok`, `warn`, or `bad`. */
-export function classifySubtitleSyncWindow(win: SubtitleSyncWindow): 'ok' | 'warn' | 'bad' {
+/** Returns the effective per-window correlation threshold for UI window rendering. */
+export function getMinWindowCorrForReport(report: SubtitleSyncReport | undefined): number {
   if (
-    win.corr < SUBTITLE_SYNC_MIN_WINDOW_CORR ||
+    report &&
+    report.referenceSource === 'direct_audio_fc' &&
+    report.classification !== 'LOW_CONFIDENCE' &&
+    report.meanCorr < MIN_AUDIO_SRT_CORR
+  ) {
+    return STEREO_AUDIO_MIN_WINDOW_CORR;
+  }
+  return SUBTITLE_SYNC_MIN_WINDOW_CORR;
+}
+
+/** Classifies a single subtitle-sync evaluation window into `ok`, `warn`, or `bad`. */
+export function classifySubtitleSyncWindow(
+  win: SubtitleSyncWindow,
+  minWindowCorr = SUBTITLE_SYNC_MIN_WINDOW_CORR
+): 'ok' | 'warn' | 'bad' {
+  if (
+    win.corr < minWindowCorr ||
     win.lagSec < SUBTITLE_SYNC_MIN_LAG_SEC ||
     win.lagSec > SUBTITLE_SYNC_MAX_LAG_SEC
   ) {
@@ -915,9 +1080,10 @@ export function classifySubtitleSyncWindow(win: SubtitleSyncWindow): 'ok' | 'war
 /** Returns whether a dialogue window passes correlation (and optional lag tolerance) checks. */
 export function isSubtitleSyncWindowAligned(
   win: SubtitleSyncWindow,
-  requireOkLag: boolean
+  requireOkLag: boolean,
+  minWindowCorr = SUBTITLE_SYNC_MIN_WINDOW_CORR
 ): boolean {
-  if (win.corr < SUBTITLE_SYNC_MIN_WINDOW_CORR) {
+  if (win.corr < minWindowCorr) {
     return false;
   }
   return requireOkLag ? Math.abs(win.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC : true;

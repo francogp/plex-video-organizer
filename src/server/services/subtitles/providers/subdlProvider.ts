@@ -103,31 +103,11 @@ interface SubdlResponse {
   readonly subtitles?: readonly SubdlEntry[];
 }
 
-/** Searches Spanish subtitles via SubDL API when `SUBDL_API_KEY` is configured. */
-export async function searchSubdlSubtitles(
+async function fetchSubdlCandidates(
+  params: URLSearchParams,
   query: SubtitleSearchQuery,
-  apiKey: string | undefined,
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike
 ): Promise<readonly SubtitleRawCandidate[]> {
-  if (!apiKey) {
-    return [];
-  }
-
-  const params = new URLSearchParams({
-    api_key: apiKey,
-    languages: 'ES',
-    subs_per_page: '10'
-  });
-  if (query.imdbId) {
-    params.set('imdb_id', query.imdbId);
-  } else {
-    params.set('film_name', query.title);
-    if (query.year) {
-      params.set('year', String(query.year));
-    }
-  }
-  applyMediaTypeAndEpisodeParams(params, query, 'tv');
-
   const response = await fetchSubtitleOk(
     fetchFn,
     `${SUBDL_API_BASE_URL}?${params.toString()}`,
@@ -164,4 +144,51 @@ export async function searchSubdlSubtitles(
   }
 
   return results;
+}
+
+function buildSubdlParams(
+  apiKey: string,
+  query: SubtitleSearchQuery,
+  useImdbId: boolean
+): URLSearchParams {
+  const params = new URLSearchParams({
+    api_key: apiKey,
+    languages: 'ES',
+    subs_per_page: '10'
+  });
+  if (useImdbId && query.imdbId) {
+    params.set('imdb_id', query.imdbId);
+  } else {
+    params.set('film_name', query.title.trim());
+    if (!useImdbId && !query.imdbId && query.year) {
+      params.set('year', String(query.year));
+    }
+  }
+  applyMediaTypeAndEpisodeParams(params, query, 'tv');
+  return params;
+}
+
+/** Searches Spanish subtitles via SubDL API when `SUBDL_API_KEY` is configured. */
+export async function searchSubdlSubtitles(
+  query: SubtitleSearchQuery,
+  apiKey: string | undefined,
+  fetchFn: FetchLike = fetch
+): Promise<readonly SubtitleRawCandidate[]> {
+  if (!apiKey) {
+    return [];
+  }
+
+  const primaryResults = await fetchSubdlCandidates(
+    buildSubdlParams(apiKey, query, Boolean(query.imdbId)),
+    query,
+    fetchFn
+  );
+  if (primaryResults.length > 0 || !query.imdbId) {
+    return primaryResults;
+  }
+  if (!query.title.trim()) {
+    return primaryResults;
+  }
+
+  return fetchSubdlCandidates(buildSubdlParams(apiKey, query, false), query, fetchFn);
 }

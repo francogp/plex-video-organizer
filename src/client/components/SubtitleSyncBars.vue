@@ -22,6 +22,7 @@ const props = defineProps<{
   readonly windows: readonly SubtitleSyncWindow[];
   readonly variant: 'compact' | 'detailed';
   readonly summaryText?: string;
+  readonly minWindowCorr?: number;
 }>();
 
 const SLOT_SHORT_LABELS: Readonly<Record<SubtitleSyncWindowSlot, string>> = {
@@ -64,7 +65,7 @@ const barEntries = computed<readonly SyncBarEntry[]>(() => {
 
   return props.windows.map((win) => {
     const shortLabel = SLOT_SHORT_LABELS[win.slot];
-    const tone = classifySubtitleSyncWindow(win);
+    const tone = classifySubtitleSyncWindow(win, props.minWindowCorr);
     const sign = win.lagSec >= 0 ? '+' : '';
     const lagText = `${sign}${win.lagSec.toFixed(2)}s`;
     const corrText = `r=${win.corr.toFixed(2)}`;

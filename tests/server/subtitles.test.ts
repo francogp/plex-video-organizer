@@ -2094,4 +2094,93 @@ describe('subtitles & verifier tag recalculation', () => {
     expect(results).toHaveLength(1);
     expect(results[0]?.remoteFileId).toBe(192474);
   });
+
+  it('falls back to title search for movies when imdb_id yields 0 results in OpenSubtitles REST and SubDL', async () => {
+    const osUrls: string[] = [];
+    const osResults = await searchOpenSubtitlesRest(
+      {
+        mediaKind: 'movie',
+        title: 'Zeitgeist',
+        year: 2004,
+        imdbId: asImdbId('tt4591094'),
+        sourceFileName: 'Zeitgeist.m4v'
+      },
+      'os-key',
+      async (url) => {
+        const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        osUrls.push(urlStr);
+        if (urlStr.includes('imdb_id=4591094')) {
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'os-unrelated',
+                attributes: {
+                  language: 'es',
+                  release: 'Completely.Unrelated.Movie.2020',
+                  feature_details: { title: 'Unrelated Movie', year: 2020 },
+                  files: [{ file_id: 9000, file_name: 'unrelated.srt' }]
+                }
+              },
+              {
+                id: 'os-zeitgeist-2007',
+                attributes: {
+                  language: 'es',
+                  release: 'Zeitgeist.Final.Edition.DVDRip',
+                  feature_details: { title: 'Zeitgeist', year: 2007 },
+                  files: [{ file_id: 9001, file_name: 'zeitgeist.srt' }]
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+    );
+    expect(osUrls).toHaveLength(2);
+    expect(osUrls[0]).toContain('imdb_id=4591094');
+    expect(osUrls[1]).toContain('query=Zeitgeist');
+    expect(osUrls[1]).toContain('type=movie');
+    expect(osResults).toHaveLength(1);
+    expect(osResults[0]?.remoteFileId).toBe(9001);
+
+    const subdlUrls: string[] = [];
+    const subdlResults = await searchSubdlSubtitles(
+      {
+        mediaKind: 'movie',
+        title: 'Zeitgeist',
+        year: 2004,
+        imdbId: asImdbId('tt4591094'),
+        sourceFileName: 'Zeitgeist.m4v'
+      },
+      'subdl-key',
+      async (url) => {
+        const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        subdlUrls.push(urlStr);
+        if (urlStr.includes('imdb_id=tt4591094')) {
+          return new Response(JSON.stringify({ status: true, subtitles: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            status: true,
+            subtitles: [
+              {
+                sd_id: 777,
+                release_name: 'Zeitgeist.2007.DVDRip',
+                lang: 'spanish',
+                url: '/subtitle/777.zip'
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+    );
+    expect(subdlUrls).toHaveLength(2);
+    expect(subdlUrls[0]).toContain('imdb_id=tt4591094');
+    expect(subdlUrls[1]).toContain('film_name=Zeitgeist');
+    expect(subdlResults).toHaveLength(1);
+  });
 });

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { SUBTITLE_SYNC_ALGO_VERSION } from '../../src/domain/constants.ts';
+import { parseSrtDialogCues } from '../../src/domain/subtitleSync.ts';
 import {
   asIso639_2Code,
   asItemId,
@@ -198,7 +199,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(3);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(4);
     }
   );
 
@@ -583,4 +584,108 @@ describe('subtitleSyncService', () => {
       false
     );
   });
+
+  function makeStereoAudioOnlyItem(
+    extraSubtitles: ScannedItem['externalSubtitles'] = []
+  ): ScannedItem {
+    return makeItem({
+      probe: {
+        ...makeItem().probe,
+        durationSeconds: 220,
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [...makeItem().externalSubtitles, ...extraSubtitles]
+    });
+  }
+
+  it(
+    'preserves Tier 3 direct_audio_fc diagnostic windows on LOW_CONFIDENCE when no Tier 4 .eng.srt exists',
+    { timeout: 15000 },
+    async () => {
+      await fs.writeFile(spaPath, buildDialogueSrt(16, 0));
+      const noisyRms = new Float32Array(2200);
+      for (let i = 0; i < noisyRms.length; i++) {
+        noisyRms[i] = i % 3 === 0 ? 0.8 : 0.05;
+      }
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(noisyRms);
+
+      const stereoItem = makeStereoAudioOnlyItem();
+      const res = await verifyItemSubtitleSync(stereoItem, config, db);
+      expect(res.report?.classification).toBe('LOW_CONFIDENCE');
+      expect(res.report?.referenceSource).toBe('direct_audio_fc');
+      expect(res.report?.windows).toHaveLength(5);
+    }
+  );
+
+  it(
+    'prioritizes Tier 4 external_eng_fallback when Tier 3 direct_audio_fc returns LOW_CONFIDENCE',
+    { timeout: 15000 },
+    async () => {
+      await fs.writeFile(spaPath, buildDialogueSrt(16, 0));
+      const noisyRms = new Float32Array(2200);
+      for (let i = 0; i < noisyRms.length; i++) {
+        noisyRms[i] = i % 3 === 0 ? 0.8 : 0.05;
+      }
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(noisyRms);
+
+      const engPath = path.join(inputDir, 'Movie (2020).eng.srt');
+      await fs.writeFile(engPath, buildDialogueSrt(16, 0));
+      const stereoWithEng = makeStereoAudioOnlyItem([
+        {
+          path: engPath,
+          relativePath: 'Movie (2020).eng.srt',
+          extension: '.srt',
+          language: asIso639_2Code('eng'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ]);
+      const resTier4 = await verifyItemSubtitleSync(stereoWithEng, config, db);
+      expect(resTier4.report?.referenceSource).toBe('external_eng_fallback');
+      expect(resTier4.report?.classification).toBe('OK');
+    }
+  );
+
+  it(
+    'auto-repairs stereo 2.0 direct_audio_fc CONSTANT_OFFSET without post-repair rejection at 5.1 thresholds',
+    { timeout: 15000 },
+    async () => {
+      const refSrt = buildDialogueSrt(16, 30);
+      await fs.writeFile(spaPath, buildDialogueSrt(16, 18));
+      const cues = parseSrtDialogCues(refSrt);
+      const rms = new Float32Array(2200);
+      for (const cue of cues) {
+        const s = Math.floor(cue.startSec * 10);
+        const e = Math.floor(cue.endSec * 10);
+        for (let i = s; i <= e && i < rms.length; i++) {
+          rms[i] = 1.0;
+        }
+      }
+      for (let i = 0; i < rms.length; i++) {
+        if ((rms[i] ?? 0) === 0) {
+          rms[i] = i % 2 === 0 ? 1.0 : 0.05;
+        }
+      }
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(rms);
+
+      const stereoItem = makeStereoAudioOnlyItem();
+      const res = await repairItemSubtitleSync(stereoItem, config, db);
+      expect(res.report?.referenceSource).toBe('direct_audio_fc');
+      expect(res.report?.classification).toBe('OK');
+      expect(res.report?.repaired).toBe(true);
+      expect(res.report?.meanCorr).toBeGreaterThanOrEqual(0.3);
+      expect(res.report?.meanCorr).toBeLessThan(0.45);
+    }
+  );
 });

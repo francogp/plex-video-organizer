@@ -953,7 +953,8 @@ export const TRACK_INSPECTOR_MODES = ['audio', 'subtitles', 'all'] as const;
 /** Queue UI per-item subtitle-sync mutation states. */
 export const SUBTITLE_SYNC_BUSY_STATES = ['queued', 'running'] as const;
 
-export const SUBTITLE_SYNC_ALGO_VERSION = 3;
+export const SURROUND_MIN_CHANNELS = 3;
+export const SUBTITLE_SYNC_ALGO_VERSION = 4;
 export const SUBTITLE_SYNC_WINDOW_SEC = 180;
 export const SUBTITLE_SYNC_PREROLL_SEC = 10;
 export const SUBTITLE_SYNC_MIN_LAG_SEC = -180;
@@ -963,6 +964,14 @@ export const SUBTITLE_SYNC_FINE_STEP_MS = 20;
 export const SUBTITLE_SYNC_MIN_WINDOW_CORR = 0.4;
 export const SUBTITLE_SYNC_ANCHOR_CORR = 0.5;
 export const MIN_AUDIO_SRT_CORR = 0.45;
+export const MIN_STEREO_AUDIO_SRT_CORR = 0.3;
+export const STEREO_AUDIO_MIN_WINDOW_CORR = 0.25;
+export const STEREO_AUDIO_ANCHOR_CORR = 0.32;
+export const STEREO_AUDIO_MIN_CONSENSUS_ANCHORS = 4;
+/** Independent 180 s block size for local adaptive stereo vocal binarization. */
+export const VOCAL_LOCAL_BINARIZATION_BLOCK_SEC = 180;
+export const VOCAL_LOCAL_NOISE_FLOOR_RATIO = 0.25;
+export const VOCAL_BINARIZATION_MODES = ['global', 'local'] as const;
 export const SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR = 0.65;
 export const SUBTITLE_SYNC_FIND_BEST_MIN_CORR = 0.6;
 export const SUBTITLE_SYNC_OK_MAX_LAG_SEC = 0.35;

@@ -1,6 +1,6 @@
 {
   "name": "plex-video-organizer",
-  "version": "1.12.6-build.20261215-204119",
+  "version": "1.12.7-build.20261215-210735",
   "type": "module",
   "scripts": {
     "check": "npm run auditor:lint",

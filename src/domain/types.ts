@@ -29,6 +29,7 @@ import {
   METADATA_LANGUAGE_CODES,
   OUTPUT_CATEGORIES,
   SERVER_INIT_STATUSES,
+  VOCAL_BINARIZATION_MODES,
   SUBTITLE_COOLDOWN_KINDS,
   SUBTITLE_MERGE_MODES,
   SUBTITLE_PROVIDER_AUTH_MODES,
@@ -250,6 +251,9 @@ export type SubtitleSyncWindowSlot = v.InferOutput<typeof SubtitleSyncWindowSlot
 
 const SubtitleSyncFacetValueSchema = v.picklist(SUBTITLE_SYNC_FACET_VALUES);
 export type SubtitleSyncFacetValue = v.InferOutput<typeof SubtitleSyncFacetValueSchema>;
+
+const VocalBinarizationModeSchema = v.picklist(VOCAL_BINARIZATION_MODES);
+export type VocalBinarizationMode = v.InferOutput<typeof VocalBinarizationModeSchema>;
 
 const TrackInspectorModeSchema = v.picklist(TRACK_INSPECTOR_MODES);
 export type TrackInspectorMode = v.InferOutput<typeof TrackInspectorModeSchema>;

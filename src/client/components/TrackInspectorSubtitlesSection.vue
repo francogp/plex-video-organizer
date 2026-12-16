@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue';
 
 import { SUBTITLE_MERGE_MODES } from '../../domain/constants.ts';
 import {
+  getMinWindowCorrForReport,
   isRepairableClassification,
   isSubtitleSyncReportBlocking,
   isUnverifiableNoReference,
@@ -437,6 +438,7 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           v-if="activeSpaReport.windows.length > 0"
           :windows="activeSpaReport.windows"
           variant="detailed"
+          :min-window-corr="getMinWindowCorrForReport(activeSpaReport)"
         />
         <label
           v-if="

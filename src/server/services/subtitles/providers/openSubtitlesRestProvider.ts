@@ -118,6 +118,20 @@ function normalizeMatchText(value: string): string {
     .trim();
 }
 
+function matchesMovieTitle(item: OpenSubtitlesApiItem, movieTitle: string): boolean {
+  const normalizedTarget = normalizeMatchText(movieTitle);
+  if (!normalizedTarget) {
+    return true;
+  }
+  const attrs = item.attributes;
+  const combined = normalizeMatchText(
+    [attrs?.feature_details?.title, attrs?.feature_details?.movie_name, attrs?.release]
+      .filter(Boolean)
+      .join(' ')
+  );
+  return combined.includes(normalizedTarget);
+}
+
 function matchesShowAndEpisodeTitle(
   item: OpenSubtitlesApiItem,
   showTitle: string,
@@ -171,6 +185,24 @@ function mapOpenSubtitlesItems(
   return results;
 }
 
+async function fetchOpenSubtitlesData(
+  params: URLSearchParams,
+  apiKey: string,
+  fetchFn: FetchLike
+): Promise<readonly OpenSubtitlesApiItem[]> {
+  const response = await fetchSubtitleOk(
+    fetchFn,
+    `${OS_API_BASE_URL}/subtitles?${params.toString()}`,
+    'opensubtitles-rest',
+    { headers: createOpenSubtitlesHeaders(apiKey) }
+  );
+  if (!response) {
+    return [];
+  }
+  const payload = (await response.json()) as OpenSubtitlesApiResponse;
+  return payload.data ?? [];
+}
+
 /** Searches Spanish subtitles via the official OpenSubtitles REST v1 API when an API key is set. */
 export async function searchOpenSubtitlesRest(
   query: SubtitleSearchQuery,
@@ -195,21 +227,30 @@ export async function searchOpenSubtitlesRest(
   }
   applyMediaTypeAndEpisodeParams(params, query, 'episode');
 
-  const searchHeaders = createOpenSubtitlesHeaders(apiKey);
-  const response = await fetchSubtitleOk(
-    fetchFn,
-    `${OS_API_BASE_URL}/subtitles?${params.toString()}`,
-    'opensubtitles-rest',
-    { headers: searchHeaders }
-  );
-  if (!response) {
-    return [];
+  const primaryItems = await fetchOpenSubtitlesData(params, apiKey, fetchFn);
+  const primaryResults = mapOpenSubtitlesItems(primaryItems, query.title);
+  if (primaryResults.length > 0) {
+    return primaryResults;
   }
 
-  const payload = (await response.json()) as OpenSubtitlesApiResponse;
-  const primaryResults = mapOpenSubtitlesItems(payload.data ?? [], query.title);
-  if (primaryResults.length > 0 || query.mediaKind !== 'tv') {
-    return primaryResults;
+  if (query.mediaKind === 'movie') {
+    const trimmedTitle = query.title.trim();
+    if (!query.imdbId || !trimmedTitle) {
+      return primaryResults;
+    }
+    const movieFallbackParams = new URLSearchParams({
+      languages: 'es,ea',
+      type: 'movie',
+      query: trimmedTitle
+    });
+    if (query.videoHash) {
+      movieFallbackParams.set('moviehash', query.videoHash);
+    }
+    const movieFallbackItems = await fetchOpenSubtitlesData(movieFallbackParams, apiKey, fetchFn);
+    return mapOpenSubtitlesItems(
+      movieFallbackItems.filter((item) => matchesMovieTitle(item, trimmedTitle)),
+      query.title
+    );
   }
 
   const trimmedEpisodeTitle = query.episodeTitle?.trim();
@@ -226,17 +267,8 @@ export async function searchOpenSubtitlesRest(
   if (query.videoHash) {
     fallbackParams.set('moviehash', query.videoHash);
   }
-  const fallbackResponse = await fetchSubtitleOk(
-    fetchFn,
-    `${OS_API_BASE_URL}/subtitles?${fallbackParams.toString()}`,
-    'opensubtitles-rest',
-    { headers: createOpenSubtitlesHeaders(apiKey) }
-  );
-  if (!fallbackResponse) {
-    return [];
-  }
-  const fallbackPayload = (await fallbackResponse.json()) as OpenSubtitlesApiResponse;
-  const matchingItems = (fallbackPayload.data ?? []).filter((item) =>
+  const fallbackItems = await fetchOpenSubtitlesData(fallbackParams, apiKey, fetchFn);
+  const matchingItems = fallbackItems.filter((item) =>
     matchesShowAndEpisodeTitle(item, query.title, trimmedEpisodeTitle)
   );
   return mapOpenSubtitlesItems(matchingItems, query.title);

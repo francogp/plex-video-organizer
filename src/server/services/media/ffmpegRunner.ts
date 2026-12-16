@@ -12,6 +12,7 @@ import {
   CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
   SUBTITLE_SYNC_PREROLL_SEC,
   SUBTITLE_SYNC_WINDOW_SEC,
+  SURROUND_MIN_CHANNELS,
   isLegacyTranscodeVideoCodec,
   isMatroskaIncompatibleAudioCodec,
   LANGUAGE_CODE_MAP,
@@ -1082,7 +1083,6 @@ const VOCAL_PCM_SAMPLE_RATE_HZ = 8000;
 const VOCAL_RMS_FRAME_RATE_HZ = 10;
 const VOCAL_PCM_SAMPLES_PER_FRAME = VOCAL_PCM_SAMPLE_RATE_HZ / VOCAL_RMS_FRAME_RATE_HZ;
 const INT16_MAX_ABS = 32_768;
-const SURROUND_MIN_CHANNELS = 3;
 
 function spawnFfmpegStdout(
   args: readonly string[],
@@ -1235,7 +1235,7 @@ export async function extractVocalEnergyEnvelope(
   const filter =
     channels >= SURROUND_MIN_CHANNELS
       ? 'pan=mono|c0=FC,highpass=f=300,lowpass=f=3400'
-      : 'highpass=f=300,lowpass=f=3400';
+      : 'highpass=f=300,lowpass=f=2800';
 
   if (!windows || windows.length === 0) {
     const pcm = await spawnFfmpegStdout(

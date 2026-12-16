@@ -7,14 +7,14 @@ import path from 'node:path';
 import {
   CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET,
   MAX_CANDIDATES_PER_SEARCH,
-  MIN_AUDIO_SRT_CORR,
   SCAN_CACHE_RETENTION_MS,
   SUBTITLE_SYNC_ALGO_VERSION,
   SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR,
   SUBTITLE_SYNC_COARSE_STEP_MS,
   SUBTITLE_SYNC_FIND_BEST_MIN_CORR,
   SUBTITLE_SYNC_MIN_WINDOW_CUES,
-  SUBTITLE_SYNC_WINDOW_SEC
+  SUBTITLE_SYNC_WINDOW_SEC,
+  SURROUND_MIN_CHANNELS
 } from '../../../domain/constants.ts';
 import {
   binarizeVocalEnvelope,
@@ -99,6 +99,7 @@ interface CachedReference {
   readonly source: SubtitleSyncReferenceSource;
   readonly refData: Uint8Array | readonly SubtitleCue[];
   readonly sampleStepMs?: number;
+  readonly isStereoAudio?: boolean;
 }
 
 function getConfigSubtitlesDir(configDir: string): string {
@@ -352,7 +353,13 @@ async function evaluateTier3Audio(
   durationSeconds: number,
   windows: readonly number[],
   options: VerifySubtitleSyncOptions
-): Promise<{ readonly report: SubtitleSyncReport; readonly refSignal: Uint8Array } | null> {
+): Promise<{
+  readonly report: SubtitleSyncReport;
+  readonly refSignal: Uint8Array;
+  readonly isStereoAudio: boolean;
+  readonly accepted: boolean;
+} | null> {
+  const isStereoAudio = stream.channels < SURROUND_MIN_CHANNELS;
   const rms1 = await extractVocalEnergyEnvelope(
     videoPath,
     stream.index,
@@ -363,20 +370,22 @@ async function evaluateTier3Audio(
   const bin1 = binarizeVocalEnvelope(
     rms1,
     VOCAL_ENVELOPE_SAMPLE_RATE_HZ,
-    SUBTITLE_SYNC_COARSE_STEP_MS
+    SUBTITLE_SYNC_COARSE_STEP_MS,
+    'global'
   );
   if (bin1.length > 0) {
     const report1 = evaluateSubtitleSyncAgainstReference(spaCues, bin1, {
       durationSeconds,
       referenceSource: 'direct_audio_fc',
-      sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+      sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+      isStereoAudio,
+      isWindowedStage1: true
     });
     if (
       report1.classification !== 'LOW_CONFIDENCE' &&
-      report1.classification !== 'PIECEWISE_SYNC' &&
-      report1.meanCorr >= MIN_AUDIO_SRT_CORR
+      report1.classification !== 'PIECEWISE_SYNC'
     ) {
-      return { report: report1, refSignal: bin1 };
+      return { report: report1, refSignal: bin1, isStereoAudio, accepted: true };
     }
   }
 
@@ -392,7 +401,8 @@ async function evaluateTier3Audio(
   const binFull = binarizeVocalEnvelope(
     rmsFull,
     VOCAL_ENVELOPE_SAMPLE_RATE_HZ,
-    SUBTITLE_SYNC_COARSE_STEP_MS
+    SUBTITLE_SYNC_COARSE_STEP_MS,
+    isStereoAudio ? 'local' : 'global'
   );
   if (binFull.length === 0) {
     return null;
@@ -400,12 +410,16 @@ async function evaluateTier3Audio(
   const reportFull = evaluateSubtitleSyncAgainstReference(spaCues, binFull, {
     durationSeconds,
     referenceSource: 'direct_audio_fc',
-    sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+    sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+    isStereoAudio,
+    isWindowedStage1: false
   });
-  if (reportFull.classification === 'LOW_CONFIDENCE' || reportFull.meanCorr < MIN_AUDIO_SRT_CORR) {
-    return null;
-  }
-  return { report: reportFull, refSignal: binFull };
+  return {
+    report: reportFull,
+    refSignal: binFull,
+    isStereoAudio,
+    accepted: reportFull.classification !== 'LOW_CONFIDENCE'
+  };
 }
 
 async function runCascadeForCues(
@@ -474,6 +488,10 @@ async function runCascadeForCues(
   }
 
   const audioStream = selectReferenceAudioStream(item.probe.audioStreams);
+  let fallbackTier3: {
+    readonly report: SubtitleSyncReport;
+    readonly cachedRef: CachedReference;
+  } | null = null;
   if (audioStream) {
     try {
       const tier3 = await evaluateTier3Audio(
@@ -485,14 +503,19 @@ async function runCascadeForCues(
         options
       );
       if (tier3) {
-        return {
+        const tier3Result = {
           report: tier3.report,
           cachedRef: {
-            source: 'direct_audio_fc',
+            source: 'direct_audio_fc' as const,
             refData: tier3.refSignal,
-            sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS
+            sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+            isStereoAudio: tier3.isStereoAudio
           }
         };
+        if (tier3.accepted) {
+          return tier3Result;
+        }
+        fallbackTier3 = tier3Result;
       }
     } catch {
       // Fall through to Tier 4.
@@ -514,8 +537,12 @@ async function runCascadeForCues(
         };
       }
     } catch {
-      // Fall through to none.
+      // Fall through to Tier 3 diagnostic fallback or none.
     }
+  }
+
+  if (fallbackTier3) {
+    return fallbackTier3;
   }
 
   return {
@@ -623,7 +650,8 @@ function verifyRepairedSrtInMemory(
   const postReport = evaluateSubtitleSyncAgainstReference(repairedCues, cachedRef.refData, {
     durationSeconds,
     referenceSource: cachedRef.source,
-    sampleStepMs: cachedRef.sampleStepMs
+    sampleStepMs: cachedRef.sampleStepMs,
+    isStereoAudio: cachedRef.isStereoAudio
   });
   const degraded =
     postReport.classification === 'LOW_CONFIDENCE' ||
@@ -993,7 +1021,8 @@ export async function findBestSubtitleCandidateForItem(
         report = evaluateSubtitleSyncAgainstReference(spaCues, cachedRef.refData, {
           durationSeconds: item.probe.durationSeconds,
           referenceSource: cachedRef.source,
-          sampleStepMs: cachedRef.sampleStepMs
+          sampleStepMs: cachedRef.sampleStepMs,
+          isStereoAudio: cachedRef.isStereoAudio
         });
       } else {
         const cascade = await runCascadeForCues(item, videoPath, spaCues, {});

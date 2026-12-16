@@ -405,4 +405,101 @@ describe('isSubtitleSyncReportBlocking & selectActiveSpanishSubtitle', () => {
     expect(invalidEmpty.firstVoiceSubSec).toBeUndefined();
     expect(isSubtitleSyncReportBlocking(invalidEmpty)).toBe(true);
   });
+
+  it('keeps OK when trailing post-reference credit/dedication cues appear 149s after last reference dialogue (John Carter regression)', () => {
+    const refCues = buildDialogueCues(480, 35);
+    const lastRefEnd = refCues[refCues.length - 1]!.endSec;
+    const spaCuesWithPostCredits: SubtitleCue[] = [
+      ...refCues,
+      { startSec: lastRefEnd + 8, endSec: lastRefEnd + 11, text: 'JOHN CARTER DE MARTE' },
+      {
+        startSec: lastRefEnd + 146,
+        endSec: lastRefEnd + 149,
+        text: 'DEDICADO A LA MEMORIA DE STEVE JOBS'
+      }
+    ];
+
+    const report = evaluateSubtitleSyncAgainstReference(spaCuesWithPostCredits, refCues, {
+      durationSeconds: lastRefEnd + 550,
+      referenceSource: 'embedded_pgs',
+      checkedAt: '2026-12-15T00:00:00Z'
+    });
+
+    expect(report.classification).toBe('OK');
+    expect(Math.abs(report.offsetSec)).toBeLessThanOrEqual(0.35);
+  });
+
+  it('binarizes local 180s blocks independently with global noise floor in local mode', () => {
+    // 1200s at 10Hz = 12000 samples: first 600s has loud 1.0 bursts, 600..900s has quiet 0.1 bursts, 900..1200s is 0 silence.
+    const samples = new Float32Array(12000);
+    for (let i = 0; i < 6000; i++) {
+      samples[i] = i % 50 < 20 ? 1.0 : 0.05;
+    }
+    for (let i = 6000; i < 9000; i++) {
+      samples[i] = i % 50 < 20 ? 0.15 : 0.01;
+    }
+    const binary = binarizeVocalEnvelope(samples, 10, 100, 'local');
+
+    const activeFirstHalf = binary.slice(0, 6000).filter((v) => v === 1).length;
+    const activeQuietDialogue = binary.slice(6000, 9000).filter((v) => v === 1).length;
+    const activeSilence = binary.slice(9000).filter((v) => v === 1).length;
+
+    expect(activeFirstHalf).toBeGreaterThan(500);
+    expect(activeQuietDialogue).toBeGreaterThan(200);
+    expect(activeSilence).toBe(0);
+  });
+
+  it(
+    'accepts stereo 2.0 audio with moderate correlation (>=0.30) only when lags are geometrically consistent',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(240, 20);
+      const refSignal = new Uint8Array(Math.ceil(3800 * 10));
+      for (const cue of refCues) {
+        const startBin = Math.floor(cue.startSec * 10);
+        const endBin = Math.floor(cue.endSec * 10);
+        for (let b = startBin; b <= endBin && b < refSignal.length; b++) {
+          refSignal[b] = 1;
+        }
+      }
+      // Inject deterministic background noise so meanCorr stays in stereo ~0.32-0.42 range (< 0.45).
+      for (let b = 0; b < refSignal.length; b++) {
+        if (refSignal[b] === 0 && b % 2 === 0) {
+          refSignal[b] = 1;
+        }
+      }
+
+      const reportStereo = evaluateSubtitleSyncAgainstReference(refCues, refSignal, {
+        durationSeconds: 3800,
+        referenceSource: 'direct_audio_fc',
+        sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+        isStereoAudio: true,
+        checkedAt: '2026-12-15T00:00:00Z'
+      });
+
+      expect(reportStereo.classification).toBe('OK');
+      expect(reportStereo.meanCorr).toBeGreaterThanOrEqual(0.3);
+      expect(reportStereo.meanCorr).toBeLessThan(0.45);
+
+      // Four high-correlation windows with incoherent section lags (-120s, +85s, -40s, +140s) must stay LOW_CONFIDENCE.
+      const incoherentCues = refCues.map((c) => {
+        const shift =
+          c.startSec < 700 ? -120 : c.startSec < 1400 ? 85 : c.startSec < 2200 ? -40 : 140;
+        return {
+          startSec: Math.max(0, c.startSec - shift),
+          endSec: Math.max(0.5, c.endSec - shift),
+          text: c.text
+        };
+      });
+      const reportMismatch = evaluateSubtitleSyncAgainstReference(incoherentCues, refSignal, {
+        durationSeconds: 3800,
+        referenceSource: 'direct_audio_fc',
+        sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+        isStereoAudio: true,
+        checkedAt: '2026-12-15T00:00:00Z'
+      });
+
+      expect(reportMismatch.classification).toBe('LOW_CONFIDENCE');
+    }
+  );
 });

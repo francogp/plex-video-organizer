@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 
 import {
+  getMinWindowCorrForReport,
   isSubtitleSyncReportBlocking,
   isSubtitleSyncWindowAligned,
   isUnverifiableNoReference
@@ -156,8 +157,9 @@ const alignedWindowSummary = computed<string>(() => {
   if (!report || report.windows.length === 0) {
     return '0/0';
   }
+  const minWindowCorr = getMinWindowCorrForReport(report);
   const matched = report.windows.filter((w) =>
-    isSubtitleSyncWindowAligned(w, report.classification === 'OK')
+    isSubtitleSyncWindowAligned(w, report.classification === 'OK', minWindowCorr)
   ).length;
   return `${String(matched)}/${String(report.windows.length)}`;
 });
@@ -271,6 +273,7 @@ const provenanceBadge = computed<string | null>(() => {
           :windows="props.summary.syncReport.windows"
           variant="compact"
           :summary-text="syncTooltip"
+          :min-window-corr="getMinWindowCorrForReport(props.summary.syncReport)"
         />
         <span class="vo-tabular">{{ formattedOffset }}</span>
         <span v-if="showScaleBadge" class="vo-tabular">
