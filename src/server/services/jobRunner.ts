@@ -21,7 +21,8 @@ import {
 } from '../../domain/subtitleSync.ts';
 import {
   hasUnresolvedUndeterminedAudio,
-  reapplyAudioFilterToItem
+  reapplyAudioFilterToItem,
+  shouldResetConflictResolution
 } from '../../domain/trackSelection.ts';
 import {
   AudioLanguageCodeSchema,
@@ -56,6 +57,7 @@ import {
   type SubtitleProviderQuotaInfo,
   type SubtitleProviderSearchSummary,
   type SubtitleSearchResult,
+  type SubtitleSyncProgressEvent,
   type SubtitleSyncReport,
   type VerifierEntry,
   type VerifierEntryId,
@@ -180,16 +182,6 @@ function hasManualOverridePatch(patch: ItemPatch): boolean {
     patch.edition !== undefined ||
     patch.episodeOrder !== undefined ||
     patch.include !== undefined
-  );
-}
-
-function shouldResetConflictResolution(patch: ItemPatch): boolean {
-  return (
-    patch.mediaKind !== undefined ||
-    patch.category !== undefined ||
-    patch.selectedMetadata !== undefined ||
-    patch.edition !== undefined ||
-    patch.episodeOrder !== undefined
   );
 }
 
@@ -1687,6 +1679,32 @@ export class JobRunner {
     return this.getState();
   }
 
+  #emitSubtitleSyncProgress(itemId: ItemId, percent: number, stageLabel?: string): void {
+    const payload: SubtitleSyncProgressEvent = {
+      itemId,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      ...(stageLabel ? { stageLabel } : {})
+    };
+    for (const sub of this.#subscribers) {
+      sub.send('subtitle-sync-progress', payload);
+    }
+  }
+
+  #createSubtitleSyncProgressReporter(
+    itemId: ItemId
+  ): (update: { readonly percent?: number }) => void {
+    let lastPct = -1;
+    return (update): void => {
+      if (typeof update.percent === 'number') {
+        const pct = Math.round(update.percent);
+        if (pct !== lastPct) {
+          lastPct = pct;
+          this.#emitSubtitleSyncProgress(itemId, pct);
+        }
+      }
+    };
+  }
+
   public async recheckItemSubtitleSync(
     clientId: ClientId,
     revision: number,
@@ -1702,7 +1720,8 @@ export class JobRunner {
       const res = await this.#withSyncDb((db) =>
         verifyItemSubtitleSync(item, this.#config, db, {
           bypassCache,
-          onLog: (level, msg) => this.#emitLog(level, msg)
+          onLog: (level, msg) => this.#emitLog(level, msg),
+          onProgress: this.#createSubtitleSyncProgressReporter(item.id)
         })
       );
       if (!res.report) {
@@ -1884,7 +1903,10 @@ export class JobRunner {
     itemIds: readonly ItemId[]
   ): Promise<OrganizerStatePayload> {
     return this.#runBulkSubtitleSync(clientId, revision, itemIds, async (item, db) => {
-      const res = await verifyItemSubtitleSync(item, this.#config, db, { bypassCache: true });
+      const res = await verifyItemSubtitleSync(item, this.#config, db, {
+        bypassCache: true,
+        onProgress: this.#createSubtitleSyncProgressReporter(item.id)
+      });
       return res.item;
     });
   }

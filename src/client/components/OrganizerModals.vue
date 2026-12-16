@@ -35,6 +35,11 @@ defineProps<{
         store.subtitleSyncBusyById[workflow.inspectingItem.value.id]
       )
     "
+    :sync-progress="
+      workflow.inspectingItem.value
+        ? store.subtitleSyncProgressById?.[workflow.inspectingItem.value.id]
+        : undefined
+    "
     @close="workflow.closeTrackModal"
     @save="workflow.handleSaveTracks"
     @recheck-subtitle-sync="

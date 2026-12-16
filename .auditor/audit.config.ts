@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.23.4-build.20261214-122603',
+  auditorVersion: '10.24.1-build.20261216-081617',
   paths: {
     enabled: true,
     srcRoots: ['src'],

@@ -421,13 +421,3 @@ export function searchSpanishSubtitlesForItem(
 ): Promise<readonly SubtitleCandidate[]> {
   return searchSubtitlesForItem(item, config, 'spa', deps, onLog);
 }
-
-/** Searches all configured English subtitle providers and returns ranked candidates. */
-export function searchEnglishSubtitlesForItem(
-  item: ScannedItem,
-  config: AppConfig,
-  deps: SubtitleServiceDeps = {},
-  onLog?: (level: LogLevel, message: string) => void
-): Promise<readonly SubtitleCandidate[]> {
-  return searchSubtitlesForItem(item, config, 'eng', deps, onLog);
-}

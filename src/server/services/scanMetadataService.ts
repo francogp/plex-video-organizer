@@ -1949,9 +1949,6 @@ async function runSubtitleSyncVerificationPhase(
   }
 
   const acquireStage2Slot = createStage2Semaphore();
-  const providerRegistry =
-    options.providerRegistry ??
-    new SubtitleProviderRegistry({ config: options.config, onLog: options.onLog });
   emitter.updateSubtitleSync(0, targets.length, []);
 
   try {
@@ -1977,11 +1974,6 @@ async function runSubtitleSyncVerificationPhase(
             options.scanCacheDb ?? null,
             {
               autoRepair: true,
-              allowOnlineEngFallback:
-                options.autoDownloadSubtitles &&
-                !options.searchSubtitles &&
-                !options.downloadSubtitle,
-              providerRegistry,
               onLog: options.onLog,
               acquireStage2Slot,
               onProgress: (p): void => {

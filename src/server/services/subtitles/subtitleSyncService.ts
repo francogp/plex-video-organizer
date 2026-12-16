@@ -65,7 +65,6 @@ import {
 } from './subtitleProviderRegistry.ts';
 import {
   downloadSubtitleCandidateForItem,
-  searchEnglishSubtitlesForItem,
   searchSpanishSubtitlesForItem,
   type SubtitleServiceDeps
 } from './subtitleService.ts';
@@ -94,7 +93,6 @@ export class SubtitleSyncValidationError extends Error {
 export interface VerifySubtitleSyncOptions {
   readonly bypassCache?: boolean;
   readonly autoRepair?: boolean;
-  readonly allowOnlineEngFallback?: boolean;
   readonly providerRegistry?: SubtitleProviderRegistry;
   readonly acquireStage2Slot?: () => Promise<() => void>;
   readonly onLog?: (level: LogLevel, message: string) => void;
@@ -505,83 +503,14 @@ async function evaluateTier3Audio(
   };
 }
 
-interface OnlineEngFallbackContext {
-  readonly config: AppConfig;
-  readonly providerRegistry?: SubtitleProviderRegistry;
-  readonly onLog?: (level: LogLevel, message: string) => void;
-}
-
-async function tryDownloadAndEvaluateOnlineEngFallback(
-  item: ScannedItem,
-  spaCues: readonly SubtitleCue[],
-  durationSeconds: number,
-  context: OnlineEngFallbackContext
-): Promise<{
-  readonly report: SubtitleSyncReport;
-  readonly cachedRef: CachedReference;
-  readonly downloadedEngSubtitle: ExternalSubtitleFile;
-} | null> {
-  let candidates: readonly SubtitleCandidate[];
-  try {
-    candidates = await searchEnglishSubtitlesForItem(
-      item,
-      context.config,
-      { providerRegistry: context.providerRegistry },
-      context.onLog
-    );
-  } catch {
-    return null;
-  }
-
-  if (!Array.isArray(candidates) || candidates.length === 0) {
-    return null;
-  }
-
-  const hashCandidates = candidates.filter((c) => c.hashMatch);
-  if (hashCandidates.length === 0) {
-    return null;
-  }
-
-  for (const candidate of hashCandidates) {
-    try {
-      const downloaded = await downloadSubtitleCandidateForItem(item, candidate, context.config, {
-        providerRegistry: context.providerRegistry,
-        language: asIso639_2Code('eng')
-      });
-      const rawEng = await fs.readFile(downloaded.path, 'utf8');
-      const engCues = parseSrtDialogCues(rawEng);
-      if (engCues.length < 2) {
-        continue;
-      }
-      context.onLog?.(
-        'info',
-        `Downloaded exact-hash English reference (${downloaded.relativePath}) for ${item.fileName}.`
-      );
-      return {
-        report: evaluateSubtitleSyncAgainstReference(spaCues, engCues, {
-          durationSeconds,
-          referenceSource: 'external_eng_fallback'
-        }),
-        cachedRef: { source: 'external_eng_fallback', refData: engCues },
-        downloadedEngSubtitle: downloaded
-      };
-    } catch {
-      // Try next exact-hash candidate or fall back cleanly to Tier 3 diagnostics.
-    }
-  }
-  return null;
-}
-
 async function runCascadeForCues(
   item: ScannedItem,
   videoPath: string,
   spaCues: readonly SubtitleCue[],
-  options: VerifySubtitleSyncOptions,
-  onlineEngFallback?: OnlineEngFallbackContext
+  options: VerifySubtitleSyncOptions
 ): Promise<{
   readonly report: SubtitleSyncReport;
   readonly cachedRef?: CachedReference;
-  readonly downloadedEngSubtitle?: ExternalSubtitleFile;
 }> {
   const durationSeconds = item.probe.durationSeconds;
   const windows = computeDialogueWindowStarts(spaCues, durationSeconds);
@@ -693,18 +622,6 @@ async function runCascadeForCues(
       }
     } catch {
       // Fall through to Tier 3 diagnostic fallback or none.
-    }
-  }
-
-  if (onlineEngFallback) {
-    const onlineEng = await tryDownloadAndEvaluateOnlineEngFallback(
-      item,
-      spaCues,
-      durationSeconds,
-      onlineEngFallback
-    );
-    if (onlineEng) {
-      return onlineEng;
     }
   }
 
@@ -989,22 +906,11 @@ export async function verifyItemSubtitleSync(
     'info',
     `Analyzing subtitle sync for ${item.fileName} (${String(spaCues.length)} cues)...`
   );
-  const {
-    report: baseReport,
-    cachedRef,
-    downloadedEngSubtitle
-  } = await runCascadeForCues(
+  const { report: baseReport, cachedRef } = await runCascadeForCues(
     item,
     videoPath,
     spaCues,
-    options,
-    options.allowOnlineEngFallback !== false && !item.trackSelection.skipAutoSubtitles
-      ? {
-          config,
-          providerRegistry: options.providerRegistry,
-          onLog: options.onLog
-        }
-      : undefined
+    options
   );
 
   // If an explicit Re-check found a real reference, clear stale manualVerified override.
@@ -1057,17 +963,8 @@ export async function verifyItemSubtitleSync(
     );
   }
 
-  const itemWithEngRef =
-    downloadedEngSubtitle &&
-    !item.externalSubtitles.some((s) => s.path === downloadedEngSubtitle.path)
-      ? {
-          ...item,
-          externalSubtitles: [...item.externalSubtitles, downloadedEngSubtitle]
-        }
-      : item;
-
   return {
-    item: updateItemExternalSubSync(itemWithEngRef, activeSub.path, updatedSub),
+    item: updateItemExternalSubSync(item, activeSub.path, updatedSub),
     report: finalReport
   };
 }

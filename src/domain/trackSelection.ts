@@ -9,6 +9,7 @@ import {
   type AudioLanguageCode,
   type AudioStreamInfo,
   type Iso639_2Code,
+  type ItemPatch,
   type ScannedItem,
   type SubtitleMergeMode,
   type SubtitleStreamInfo,
@@ -237,4 +238,18 @@ export function resolveIncludedInternalSubtitleOrders<
   return streams
     .filter((stream) => includedSet.has(stream.streamOrder))
     .map((stream) => stream.streamOrder);
+}
+
+/**
+ * Returns true when a patch changes destination-affecting fields (Type, Library, Metadata,
+ * Edition, or Episode Order) that invalidate prior destination conflict resolutions.
+ */
+export function shouldResetConflictResolution(patch: ItemPatch): boolean {
+  return (
+    patch.mediaKind !== undefined ||
+    patch.category !== undefined ||
+    patch.selectedMetadata !== undefined ||
+    patch.edition !== undefined ||
+    patch.episodeOrder !== undefined
+  );
 }

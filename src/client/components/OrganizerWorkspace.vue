@@ -72,6 +72,7 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   readonly showGlobalWaitChrome?: boolean;
   readonly pendingWaitLabel?: string | null;
   readonly isWaitingScanStart?: boolean;
+  readonly subtitleSyncProgressById?: Readonly<Partial<Record<ItemId, number>>>;
   isActionPending?(key: string): boolean;
   toggleTheme(): void;
   startScan(): Promise<void>;
@@ -325,6 +326,7 @@ const activeJobSummaryText = computed<string>(() => {
           :job-errors="store.lastJobErrors"
           :subtitle-picker="wf.subtitlePicker.value"
           :subtitle-sync-busy-by-id="store.subtitleSyncBusyById"
+          :subtitle-sync-progress-by-id="store.subtitleSyncProgressById"
           @recheck-subtitle-sync="
             (item) => void store.recheckItemSubtitleSync(item.id).catch(() => undefined)
           "

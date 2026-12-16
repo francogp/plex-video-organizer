@@ -22,6 +22,7 @@ import {
   captureFlipState,
   playFlip
 } from '../composables/useGsapMotion.ts';
+import OverallProgressBar from './OverallProgressBar.vue';
 import SubtitleSyncBars from './SubtitleSyncBars.vue';
 
 const props = defineProps<{
@@ -37,6 +38,7 @@ const props = defineProps<{
   readonly manualVerified?: boolean;
   readonly isBulkMode?: boolean;
   readonly syncBusy?: boolean;
+  readonly syncProgress?: number;
 }>();
 
 const emit = defineEmits<{
@@ -469,6 +471,15 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           />
           <span>Manual verified (skip future sync checks)</span>
         </label>
+        <OverallProgressBar
+          v-if="props.syncBusy"
+          label="Verifying subtitle sync"
+          :percent="props.syncProgress"
+          :indeterminate="props.syncProgress === undefined"
+          badge-text="SYNC"
+          badge-tone="sync"
+          variant="stage"
+        />
         <div class="vo-sync-diag-actions">
           <button
             id="sub-sync-recheck-btn"

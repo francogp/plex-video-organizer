@@ -1210,4 +1210,34 @@ describe('QueueTable', () => {
     expect(rows[1]?.classes()).not.toContain('vo-row--has-error');
     expect(rows[2]?.classes()).not.toContain('vo-row--has-error');
   });
+
+  it('renders inline progress bar with real percentage when subtitle sync is running', async () => {
+    const runningItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('sync-running-row')
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: {
+        items: [runningItem],
+        disabled: false,
+        subtitleSyncBusyById: { [runningItem.id]: 'running' },
+        subtitleSyncProgressById: {}
+      }
+    });
+
+    expect(wrapper.find('.vo-subs-sync-indeterminate').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('Verifying subtitle sync...');
+    expect(wrapper.find(`#subs-check-${runningItem.id}`).text()).toContain('Checking');
+
+    await (
+      wrapper.setProps as (p: { subtitleSyncProgressById: Record<string, number> }) => Promise<void>
+    )({
+      subtitleSyncProgressById: { [runningItem.id]: 42 }
+    });
+    const bar = wrapper.find('progress.vo-subs-sync-progress');
+    expect(bar.exists()).toBe(true);
+    expect(bar.attributes('value')).toBe('42');
+    expect(wrapper.find('.vo-subs-sync-pct').text()).toBe('42%');
+  });
 });

@@ -8,7 +8,10 @@ import {
   isSubtitleSyncReportBlocking,
   selectActiveSpanishSubtitle
 } from '../../domain/subtitleSync.ts';
-import { hasUnresolvedUndeterminedAudio } from '../../domain/trackSelection.ts';
+import {
+  hasUnresolvedUndeterminedAudio,
+  shouldResetConflictResolution
+} from '../../domain/trackSelection.ts';
 import type {
   ActiveJobProgress,
   AudioLanguageCode,
@@ -109,6 +112,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
   const subtitleProviders = ref<readonly SubtitleProviderQuotaInfo[]>([]);
   const refreshingSubtitleProviders = ref<boolean>(false);
   const subtitleSyncBusyById = ref<Partial<Record<ItemId, SubtitleSyncBusyState>>>({});
+  const subtitleSyncProgressById = ref<Partial<Record<ItemId, number>>>({});
   const bulkMutationLabel = ref<string | null>(null);
   const pendingActions = ref<PendingServerAction[]>([]);
   const scanWaitStartedAtMs = ref<number | null>(null);
@@ -664,6 +668,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
           ...verifierState.value,
           progress
         };
+      },
+      onSubtitleSyncProgress: (progress): void => {
+        lastSseActivityAt = performance.now();
+        subtitleSyncProgressById.value = {
+          ...subtitleSyncProgressById.value,
+          [progress.itemId]: progress.percent
+        };
       }
     });
   }
@@ -709,6 +720,20 @@ export const useOrganizerStore = defineStore('organizer', () => {
 
   function clearConflictResolutions(): void {
     savedConflictResolutions.value = {};
+  }
+
+  function clearConflictResolutionsForItems(itemIds: readonly ItemId[]): void {
+    const next = { ...savedConflictResolutions.value };
+    let changed = false;
+    for (const id of itemIds) {
+      if (next[id] !== undefined) {
+        delete next[id];
+        changed = true;
+      }
+    }
+    if (changed) {
+      savedConflictResolutions.value = next;
+    }
   }
 
   async function refreshPreflightSafely(): Promise<void> {
@@ -904,7 +929,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
   async function patchItem(itemId: ItemId, patch: ItemPatch): Promise<void> {
     await trackPendingAction('queue-mutation', 'Saving changes', () =>
       enqueueMutation(async () => {
-        clearConflictResolutions();
+        if (shouldResetConflictResolution(patch)) {
+          clearConflictResolutionsForItems([itemId]);
+        }
         const next = await requestRevisionMutation<OrganizerStatePayload>(
           `/api/queue/items/${itemId}`,
           () => ({
@@ -930,7 +957,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
       enqueueMutation(async () => {
         bulkMutationLabel.value = effectiveLabel;
         try {
-          clearConflictResolutions();
+          if (shouldResetConflictResolution(patch)) {
+            clearConflictResolutionsForItems(itemIds);
+          }
           const next = await requestRevisionMutation<OrganizerStatePayload>(
             '/api/queue/items/bulk',
             () => ({
@@ -1118,6 +1147,9 @@ export const useOrganizerStore = defineStore('organizer', () => {
       const next = { ...subtitleSyncBusyById.value };
       delete next[itemId];
       subtitleSyncBusyById.value = next;
+      const nextProg = { ...subtitleSyncProgressById.value };
+      delete nextProg[itemId];
+      subtitleSyncProgressById.value = nextProg;
     }
   }
 
@@ -1238,10 +1270,13 @@ export const useOrganizerStore = defineStore('organizer', () => {
       });
     } finally {
       const next = { ...subtitleSyncBusyById.value };
+      const nextProg = { ...subtitleSyncProgressById.value };
       for (const id of itemIds) {
         delete next[id];
+        delete nextProg[id];
       }
       subtitleSyncBusyById.value = next;
+      subtitleSyncProgressById.value = nextProg;
     }
   }
 
@@ -1282,6 +1317,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     subtitleProviders,
     refreshingSubtitleProviders,
     subtitleSyncBusyById,
+    subtitleSyncProgressById,
     unresolvedSubtitleSyncCount,
     bulkMutationLabel,
     showGlobalWaitChrome,

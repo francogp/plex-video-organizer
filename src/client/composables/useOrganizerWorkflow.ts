@@ -37,6 +37,7 @@ export interface WorkflowStorePort {
   readonly verifierState: VerifierState;
   readonly subtitleProviders?: readonly SubtitleProviderQuotaInfo[];
   readonly subtitleSyncBusyById: Readonly<Partial<Record<ItemId, SubtitleSyncBusyState>>>;
+  readonly subtitleSyncProgressById?: Readonly<Partial<Record<ItemId, number>>>;
   patchItem(itemId: ItemId, patch: ItemPatch): Promise<void>;
   patchItemsBulk(itemIds: readonly ItemId[], patch: ItemPatch, label?: string): Promise<void>;
   applyTracksToItems(itemIds: readonly ItemId[], selection: TrackSelection): Promise<void>;

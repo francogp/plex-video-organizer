@@ -127,6 +127,7 @@ const props = defineProps<{
   readonly jobErrors?: readonly JobItemError[];
   readonly subtitlePicker?: SubtitlePickerViewState | null;
   readonly subtitleSyncBusyById?: Readonly<Partial<Record<ItemId, SubtitleSyncBusyState>>>;
+  readonly subtitleSyncProgressById?: Readonly<Partial<Record<ItemId, number>>>;
 }>();
 
 const emit = defineEmits<{
@@ -825,6 +826,7 @@ function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
           :item="row"
           :disabled="disabled"
           :sync-state="props.subtitleSyncBusyById?.[row.id]"
+          :sync-progress="props.subtitleSyncProgressById?.[row.id]"
           :summary="getRowSubtitlesSummary(row)"
           @recheck-subtitle-sync="emit('recheck-subtitle-sync', row)"
           @inspect-tracks="emit('inspect-tracks', row, 'subtitles')"

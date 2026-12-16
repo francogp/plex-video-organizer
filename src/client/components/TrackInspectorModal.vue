@@ -24,6 +24,7 @@ const props = defineProps<{
   readonly bulkCount?: number;
   readonly mode?: TrackInspectorMode;
   readonly syncBusy?: boolean;
+  readonly syncProgress?: number;
   readonly saving?: boolean;
 }>();
 
@@ -318,6 +319,7 @@ function handleSave(): void {
         :manual-verified="draftManualVerified"
         :is-bulk-mode="isBulkMode"
         :sync-busy="Boolean(props.syncBusy)"
+        :sync-progress="props.syncProgress"
         @set-merge-mode="setMergeMode"
         @toggle-internal="toggleInternalSubtitle"
         @deselect-und-internal="deselectUndInternalSubtitles"

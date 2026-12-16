@@ -86,11 +86,12 @@ const spec = computed<IconSpec>(() => ICON_SPECS[props.name]);
 
 .vo-icon--spin {
   --vo-spin-duration: 0.9s;
+  --vo-spin-reduced-duration: 6s;
 
   animation: vo-spin var(--vo-spin-duration) linear infinite;
 
   @media (prefers-reduced-motion: reduce) {
-    --vo-spin-duration: 6s;
+    animation-duration: var(--vo-spin-reduced-duration);
   }
 }
 

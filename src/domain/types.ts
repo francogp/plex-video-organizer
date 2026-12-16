@@ -798,6 +798,12 @@ export interface MetadataLookupOptions {
   readonly preferredLanguages?: readonly MetadataLanguageCode[];
 }
 
+export interface SubtitleSyncProgressEvent {
+  readonly itemId: ItemId;
+  readonly percent: number;
+  readonly stageLabel?: string;
+}
+
 /** Filters an untrusted record into a typed map of valid `ConflictDecision` entries. */
 export function sanitizeConflictResolutions(
   raw: Record<string, unknown>

@@ -1516,4 +1516,92 @@ describe('organizerStore', () => {
     expect(store.canProcessQueue).toBe(true);
     vi.unstubAllGlobals();
   });
+
+  it('preserves savedConflictResolutions across audio/track patches and only clears affected items for destination patches', async () => {
+    setActivePinia(createPinia());
+    const store = useOrganizerStore();
+    const id1 = asItemId('m-1');
+    const id2 = asItemId('m-2');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify(
+              makeBaseState({
+                phase: 'READY',
+                revision: 5,
+                conflictResolutions: { [id1]: 'overwrite', [id2]: 'ignore' }
+              })
+            ),
+            { status: 200 }
+          )
+      )
+    );
+    await store.fetchState();
+    expect(store.savedConflictResolutions).toEqual({ [id1]: 'overwrite', [id2]: 'ignore' });
+
+    let resolvePatch!: () => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolvePatch = () =>
+              resolve(
+                new Response(
+                  JSON.stringify(
+                    makeBaseState({
+                      phase: 'READY',
+                      revision: 6,
+                      conflictResolutions: { [id1]: 'overwrite', [id2]: 'ignore' }
+                    })
+                  ),
+                  { status: 200 }
+                )
+              );
+          })
+      )
+    );
+    const audioPatchPromise = store.patchItem(id1, {
+      audioNormalization: { mode: 'peak', codec: 'auto', downmixStereo: false }
+    });
+    await Promise.resolve();
+    // Must NOT wipe conflict resolutions in-flight for audio changes
+    expect(store.savedConflictResolutions).toEqual({ [id1]: 'overwrite', [id2]: 'ignore' });
+    resolvePatch();
+    await audioPatchPromise;
+
+    let resolveCategoryPatch!: () => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveCategoryPatch = () =>
+              resolve(
+                new Response(
+                  JSON.stringify(
+                    makeBaseState({
+                      phase: 'READY',
+                      revision: 7,
+                      conflictResolutions: { [id2]: 'ignore' }
+                    })
+                  ),
+                  { status: 200 }
+                )
+              );
+          })
+      )
+    );
+    const categoryPatchPromise = store.patchItem(id1, { category: 'movies' });
+    await Promise.resolve();
+    // Destination patch clears ONLY the affected item optimistically, keeping id2 intact
+    expect(store.savedConflictResolutions).toEqual({ [id2]: 'ignore' });
+    resolveCategoryPatch();
+    await categoryPatchPromise;
+    expect(store.savedConflictResolutions).toEqual({ [id2]: 'ignore' });
+    vi.unstubAllGlobals();
+  });
 });

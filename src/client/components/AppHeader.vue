@@ -575,6 +575,10 @@ function onTabKeydown(evt: KeyboardEvent): void {
   animation: vo-header-wait-slide var(--progress-bar-indeterminate-duration) infinite linear;
   inline-size: var(--progress-bar-indeterminate-size);
   margin-inline-end: auto;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation-duration: var(--progress-bar-indeterminate-duration);
+  }
 }
 
 .vo-header-wait-progress::-moz-progress-bar {
@@ -582,6 +586,10 @@ function onTabKeydown(evt: KeyboardEvent): void {
   animation: vo-header-wait-slide var(--progress-bar-indeterminate-duration) infinite linear;
   inline-size: var(--progress-bar-indeterminate-size);
   margin-inline-end: auto;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation-duration: var(--progress-bar-indeterminate-duration);
+  }
 }
 
 @keyframes vo-header-wait-slide {

@@ -35,6 +35,7 @@ const props = defineProps<{
   readonly item: ScannedItem;
   readonly disabled: boolean;
   readonly syncState?: SubtitleSyncBusyState;
+  readonly syncProgress?: number;
   readonly summary: SubtitlesCellSummary;
 }>();
 
@@ -222,10 +223,26 @@ const provenanceBadge = computed<string | null>(() => {
       </div>
       <div
         v-else-if="props.syncState === 'running'"
-        class="vo-audio-option vo-audio-option--neutral"
+        class="vo-audio-option vo-subs-sync-row vo-audio-option--neutral"
+        title="Verifying subtitle sync..."
       >
-        <UiIcon name="spinner" :size="12" />
-        <span>Verifying subtitle sync...</span>
+        <template v-if="props.syncProgress !== undefined">
+          <progress
+            aria-label="Verifying subtitle sync"
+            class="vo-subs-sync-progress"
+            :value="props.syncProgress"
+            max="100"
+          />
+          <span class="vo-tabular vo-subs-sync-pct">{{ props.syncProgress }}%</span>
+        </template>
+        <div
+          v-else
+          class="vo-subs-sync-indeterminate"
+          role="progressbar"
+          aria-label="Verifying subtitle sync"
+        >
+          <span class="vo-subs-sync-indeterminate__fill" />
+        </div>
       </div>
       <div
         v-else-if="props.summary.syncReport && props.summary.syncReport.manualVerified"
@@ -464,5 +481,79 @@ const provenanceBadge = computed<string | null>(() => {
 .vo-sub-tile__label {
   font-size: var(--vo-text-xs);
   line-height: 1.1;
+}
+
+.vo-subs-sync-progress {
+  display: block;
+  border: 0 solid;
+  border-radius: var(--vo-radius-pill);
+  background: color-mix(in oklch, var(--vo-accent) 18%, transparent);
+  accent-color: var(--vo-accent);
+  flex: 1 1 0%;
+  min-inline-size: 0;
+  block-size: 6px;
+  appearance: none;
+  overflow: clip;
+}
+
+.vo-subs-sync-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.vo-subs-sync-progress::-webkit-progress-value {
+  border-radius: var(--vo-radius-pill);
+  background: var(--vo-accent);
+}
+
+.vo-subs-sync-progress::-moz-progress-bar {
+  border-radius: var(--vo-radius-pill);
+  background: var(--vo-accent);
+}
+
+.vo-subs-sync-pct {
+  color: var(--vo-text);
+  font-size: var(--vo-text-xs);
+  flex: none;
+}
+
+.vo-subs-sync-indeterminate {
+  --progress-bar-indeterminate-duration: 1.4s;
+
+  position: relative;
+  border-radius: var(--vo-radius-pill);
+  background: color-mix(in oklch, var(--vo-accent) 18%, transparent);
+  flex: 1 1 0%;
+  min-inline-size: 0;
+  block-size: 6px;
+  overflow: clip;
+  container-type: inline-size;
+
+  @media (prefers-reduced-motion: reduce) {
+    --progress-bar-indeterminate-duration: 10s;
+  }
+}
+
+.vo-subs-sync-indeterminate__fill {
+  position: absolute;
+  border-radius: var(--vo-radius-pill);
+  background: var(--vo-accent);
+  animation: vo-subs-sync-slide var(--progress-bar-indeterminate-duration) infinite linear;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 35%;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation-duration: var(--progress-bar-indeterminate-duration);
+  }
+}
+
+@keyframes vo-subs-sync-slide {
+  from {
+    translate: -100%;
+  }
+
+  to {
+    translate: 100cqi;
+  }
 }
 </style>
