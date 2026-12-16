@@ -1,8 +1,8 @@
-import { asIso639_2Code } from '../../../../domain/types.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
+  buildSubtitleCandidateLanguageMeta,
   createSubtitleHeaders,
   fetchSubtitleOk,
+  resolveProviderLanguageCode,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
@@ -37,6 +37,10 @@ export async function searchYifySubtitles(
   const results: SubtitleRawCandidate[] = [];
   YIFY_ROW_REGEX.lastIndex = 0;
 
+  const { targetLang, providerCode: expectedLangToken } = resolveProviderLanguageCode(query, {
+    spa: 'spanish',
+    eng: 'english'
+  });
   let match: RegExpExecArray | null = YIFY_ROW_REGEX.exec(html);
   while (match && results.length < MAX_YIFY_RESULTS) {
     const matchedId = match[1];
@@ -47,7 +51,7 @@ export async function searchYifySubtitles(
       .replace(/\s+/g, ' ')
       .trim();
 
-    if (matchedId && lang.includes('spanish') && href) {
+    if (matchedId && lang.includes(expectedLangToken) && href) {
       const normalizedPath = href.replace(/^\/subtitles\//, '/subtitle/');
       const zipUrl = href.startsWith('http')
         ? href
@@ -55,8 +59,7 @@ export async function searchYifySubtitles(
       results.push({
         id: matchedId,
         provider: 'yify',
-        language: asIso639_2Code('spa'),
-        variant: detectSpanishVariant(rawText),
+        ...buildSubtitleCandidateLanguageMeta(targetLang, rawText),
         releaseName: rawText || query.title,
         downloadUrl: zipUrl,
         hashMatch: false,

@@ -35,7 +35,7 @@ Domain Layer Maintainers.
 - [plexTagExtractor.ts](plexTagExtractor.ts): Deterministic Plex movie bracket tag extraction from filename, FFprobe, and track selection.
 - [trackSelection.ts](trackSelection.ts): Pure audio/subtitle track selection helpers (`ensureValidAudioTrackSelection`, `buildFilteredAudioTracks`, `reapplyAudioFilterToItem`, `buildMergedTrackSelection`, `hasUnresolvedUndeterminedAudio`, `resolveIncludedInternalSubtitleOrders`).
 - [libraryVerifier.ts](libraryVerifier.ts): Pure Plex library compliance verifier and bottom-up rename step planner.
-- [subtitleSync.ts](subtitleSync.ts): Pure deterministic subtitle-sync verification, 5-window Pearson cross-correlation, SRT/PGS parsing, timestamp rewriting, and fail-closed queue gating.
+- [subtitleSync.ts](subtitleSync.ts): Pure deterministic subtitle-sync verification, 5-window Pearson cross-correlation, SRT/PGS parsing, timestamp rewriting, pre-scale noise/anchor guard (requiring `candidate.meanCorr >= anchorCorr` and `>= 2` anchors before switching away from `scale = 1`), `2.0` stereo 4-window consensus (`SUBTITLE_SYNC_ALGO_VERSION = 5`), UI threshold alignment (`getMinWindowCorrForReport`), and fail-closed queue gating.
 
 ## Work Guidance
 

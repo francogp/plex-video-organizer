@@ -4,6 +4,10 @@ import {
   NTSC_TO_PAL_SCALE,
   PAL_TO_NTSC_SCALE,
   STEREO_AUDIO_ANCHOR_CORR,
+  STEREO_AUDIO_CONSENSUS_MAX_SPREAD_SEC,
+  STEREO_AUDIO_CONSENSUS_MAX_WINDOW_LAG_SEC,
+  STEREO_AUDIO_CONSENSUS_MIN_MEAN_CORR,
+  STEREO_AUDIO_CONSENSUS_MIN_WINDOW_CORR,
   STEREO_AUDIO_MIN_CONSENSUS_ANCHORS,
   STEREO_AUDIO_MIN_WINDOW_CORR,
   SUBTITLE_SYNC_ANCHOR_CORR,
@@ -740,6 +744,96 @@ function resolveSyncThresholds(
   };
 }
 
+function tryStereoConsensusOk(
+  windows: readonly SubtitleSyncWindow[],
+  w0: SubtitleSyncWindow | undefined,
+  meanCorr: number
+): { offsetSec: number; maxMidResSec: number } | undefined {
+  const consensusWindows = windows.filter(
+    (w) =>
+      w.corr >= STEREO_AUDIO_CONSENSUS_MIN_WINDOW_CORR &&
+      Math.abs(w.lagSec) <= STEREO_AUDIO_CONSENSUS_MAX_WINDOW_LAG_SEC
+  );
+  if (consensusWindows.length < STEREO_AUDIO_MIN_CONSENSUS_ANCHORS || !w0) {
+    return undefined;
+  }
+  const hasStartConsensus =
+    w0.corr >= STEREO_AUDIO_CONSENSUS_MIN_WINDOW_CORR &&
+    Math.abs(w0.lagSec) <= STEREO_AUDIO_CONSENSUS_MAX_WINDOW_LAG_SEC;
+  if (!hasStartConsensus || meanCorr < STEREO_AUDIO_CONSENSUS_MIN_MEAN_CORR) {
+    return undefined;
+  }
+  const consensusLags = consensusWindows.map((w) => w.lagSec);
+  const consensusSpread = Math.max(...consensusLags) - Math.min(...consensusLags);
+  const consensusMaxAbsLag = Math.max(...consensusLags.map((lag) => Math.abs(lag)));
+  const consensusMedianLag = median(consensusLags);
+  if (
+    consensusSpread > STEREO_AUDIO_CONSENSUS_MAX_SPREAD_SEC ||
+    consensusMaxAbsLag > STEREO_AUDIO_CONSENSUS_MAX_WINDOW_LAG_SEC ||
+    Math.abs(consensusMedianLag) > SUBTITLE_SYNC_OK_MAX_LAG_SEC
+  ) {
+    return undefined;
+  }
+  const consensusFit = fitLinearLagModel(consensusWindows);
+  return {
+    offsetSec: Number(consensusMedianLag.toFixed(3)),
+    maxMidResSec: consensusFit.maxMidResSec
+  };
+}
+
+function resolveAnchorClassification(
+  goodAnchors: readonly SubtitleSyncWindow[],
+  w0: SubtitleSyncWindow,
+  w4: SubtitleSyncWindow,
+  scaleFactor: number,
+  minWindowCorr: number,
+  lowCorrStereo: boolean
+):
+  | { classification: SubtitleSyncClassification; offsetSec: number; maxMidResSec: number }
+  | undefined {
+  const anchorLags = goodAnchors.map((w) => w.lagSec);
+  const maxAbsLag = Math.max(...anchorLags.map((lag) => Math.abs(lag)));
+  const spread = Math.max(...anchorLags) - Math.min(...anchorLags);
+  const linearFit = fitLinearLagModel(goodAnchors);
+  const boundariesOkForOk =
+    w0.corr >= minWindowCorr &&
+    w4.corr >= minWindowCorr &&
+    Math.abs(w0.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC &&
+    Math.abs(w4.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC;
+
+  if (
+    lowCorrStereo &&
+    !(scaleFactor === 1 && spread <= SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC) &&
+    linearFit.maxMidResSec > SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC
+  ) {
+    return undefined;
+  }
+
+  let classification: SubtitleSyncClassification;
+  let offsetSec: number;
+  if (scaleFactor === 1 && maxAbsLag <= SUBTITLE_SYNC_OK_MAX_LAG_SEC && boundariesOkForOk) {
+    classification = 'OK';
+    offsetSec = Number(median(anchorLags).toFixed(3));
+  } else if (scaleFactor === 1 && maxAbsLag <= SUBTITLE_SYNC_OK_MAX_LAG_SEC) {
+    classification = 'PIECEWISE_SYNC';
+    offsetSec = Math.abs(w0.lagSec) >= Math.abs(w4.lagSec) ? w0.lagSec : w4.lagSec;
+  } else if (scaleFactor === 1 && spread <= SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC) {
+    classification = 'CONSTANT_OFFSET';
+    offsetSec = Number(median(anchorLags).toFixed(3));
+  } else if (linearFit.maxMidResSec <= SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC) {
+    classification = 'LINEAR_SYNC';
+    offsetSec = Number(linearFit.intercept.toFixed(3));
+  } else {
+    classification = 'PIECEWISE_SYNC';
+    offsetSec = w0.lagSec;
+  }
+
+  if (lowCorrStereo && classification === 'PIECEWISE_SYNC') {
+    return undefined;
+  }
+  return { classification, offsetSec, maxMidResSec: linearFit.maxMidResSec };
+}
+
 function classifyEvaluatedWindows(
   bestEval: {
     readonly scaleFactor: number;
@@ -765,16 +859,20 @@ function classifyEvaluatedWindows(
   const confidencePercent = Math.round(
     Math.min(1, Math.max(0, meanCorr)) * 100 * getSourceWeight(referenceSource)
   );
-
   const missingBoundaryAnchor = !w0 || !w4 || w0.corr < minWindowCorr || w4.corr < minWindowCorr;
 
-  const lowConfidenceResult = (): SubtitleSyncReport => ({
-    classification: 'LOW_CONFIDENCE',
+  const buildEvaluatedReport = (
+    classification: SubtitleSyncClassification,
+    offsetSec: number,
+    maxMidResSec: number,
+    overrideScaleFactor = Number(scaleFactor.toFixed(6))
+  ): SubtitleSyncReport => ({
+    classification,
     confidencePercent,
     meanCorr: Number(meanCorr.toFixed(4)),
-    offsetSec: 0,
-    scaleFactor,
-    maxMidResSec: 0,
+    offsetSec,
+    scaleFactor: overrideScaleFactor,
+    maxMidResSec,
     referenceSource,
     firstVoiceRefSec: refVoice.firstSec,
     firstVoiceSubSec,
@@ -787,68 +885,26 @@ function classifyEvaluatedWindows(
   });
 
   if (goodAnchors.length < minAnchorsRequired || missingBoundaryAnchor || meanCorr < minMeanCorr) {
-    return lowConfidenceResult();
+    const consensus =
+      isStereoAudio && scaleFactor === 1 ? tryStereoConsensusOk(windows, w0, meanCorr) : undefined;
+    if (consensus) {
+      return buildEvaluatedReport('OK', consensus.offsetSec, consensus.maxMidResSec);
+    }
+    return buildEvaluatedReport('LOW_CONFIDENCE', 0, 0, scaleFactor);
   }
 
-  const anchorLags = goodAnchors.map((w) => w.lagSec);
-  const maxAbsLag = Math.max(...anchorLags.map((lag) => Math.abs(lag)));
-  const spread = Math.max(...anchorLags) - Math.min(...anchorLags);
-  const linearFit = fitLinearLagModel(goodAnchors);
-  const boundariesOkForOk =
-    w0.corr >= minWindowCorr &&
-    w4.corr >= minWindowCorr &&
-    Math.abs(w0.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC &&
-    Math.abs(w4.lagSec) <= SUBTITLE_SYNC_OK_MAX_LAG_SEC;
-
-  if (
-    lowCorrStereo &&
-    !(scaleFactor === 1 && spread <= SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC) &&
-    linearFit.maxMidResSec > SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC
-  ) {
-    return lowConfidenceResult();
+  const resolved = resolveAnchorClassification(
+    goodAnchors,
+    w0,
+    w4,
+    scaleFactor,
+    minWindowCorr,
+    lowCorrStereo
+  );
+  if (!resolved) {
+    return buildEvaluatedReport('LOW_CONFIDENCE', 0, 0, scaleFactor);
   }
-
-  let classification: SubtitleSyncClassification;
-  let offsetSec: number;
-
-  if (scaleFactor === 1 && maxAbsLag <= SUBTITLE_SYNC_OK_MAX_LAG_SEC && boundariesOkForOk) {
-    classification = 'OK';
-    offsetSec = Number(median(anchorLags).toFixed(3));
-  } else if (scaleFactor === 1 && maxAbsLag <= SUBTITLE_SYNC_OK_MAX_LAG_SEC) {
-    classification = 'PIECEWISE_SYNC';
-    offsetSec = Math.abs(w0.lagSec) >= Math.abs(w4.lagSec) ? w0.lagSec : w4.lagSec;
-  } else if (scaleFactor === 1 && spread <= SUBTITLE_SYNC_CONSTANT_MAX_SPREAD_SEC) {
-    classification = 'CONSTANT_OFFSET';
-    offsetSec = Number(median(anchorLags).toFixed(3));
-  } else if (linearFit.maxMidResSec <= SUBTITLE_SYNC_LINEAR_MAX_MID_RESIDUAL_SEC) {
-    classification = 'LINEAR_SYNC';
-    offsetSec = Number(linearFit.intercept.toFixed(3));
-  } else {
-    classification = 'PIECEWISE_SYNC';
-    offsetSec = w0?.lagSec ?? Number(median(anchorLags).toFixed(3));
-  }
-
-  if (lowCorrStereo && classification === 'PIECEWISE_SYNC') {
-    return lowConfidenceResult();
-  }
-
-  return {
-    classification,
-    confidencePercent,
-    meanCorr: Number(meanCorr.toFixed(4)),
-    offsetSec,
-    scaleFactor: Number(scaleFactor.toFixed(6)),
-    maxMidResSec: linearFit.maxMidResSec,
-    referenceSource,
-    firstVoiceRefSec: refVoice.firstSec,
-    firstVoiceSubSec,
-    lastVoiceRefSec: refVoice.lastSec,
-    lastVoiceSubSec,
-    windows: [...windows],
-    repaired: false,
-    ignoredByUser: false,
-    checkedAt
-  };
+  return buildEvaluatedReport(resolved.classification, resolved.offsetSec, resolved.maxMidResSec);
 }
 
 /** Evaluates `.spa.srt` cues against a reference cue list or binary vocal signal. */
@@ -944,7 +1000,12 @@ export function evaluateSubtitleSyncAgainstReference(
         durationSeconds,
         windowBounds
       );
-      if (candidate.meanCorr > bestEval.meanCorr + SCALE_TIE_BREAK_EPSILON) {
+      const candidateAnchors = candidate.windows.filter((w) => w.corr >= anchorCorrForScale);
+      if (
+        candidate.meanCorr > bestEval.meanCorr + SCALE_TIE_BREAK_EPSILON &&
+        candidate.meanCorr >= anchorCorrForScale &&
+        candidateAnchors.length >= 2
+      ) {
         bestEval = candidate;
       }
     }
@@ -1057,6 +1118,9 @@ export function getMinWindowCorrForReport(report: SubtitleSyncReport | undefined
     report.classification !== 'LOW_CONFIDENCE' &&
     report.meanCorr < MIN_AUDIO_SRT_CORR
   ) {
+    if (report.classification === 'OK' && report.meanCorr < MIN_STEREO_AUDIO_SRT_CORR) {
+      return STEREO_AUDIO_CONSENSUS_MIN_WINDOW_CORR;
+    }
     return STEREO_AUDIO_MIN_WINDOW_CORR;
   }
   return SUBTITLE_SYNC_MIN_WINDOW_CORR;

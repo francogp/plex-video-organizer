@@ -6,6 +6,7 @@ import {
   asIso639_2Code,
   type ExternalSubtitleFile,
   type ImdbId,
+  type Iso639_2Code,
   type LogLevel,
   type ScannedItem,
   type SubtitleCandidate,
@@ -32,6 +33,7 @@ import {
   createSubtitleHeaders,
   type FetchLike,
   type SubtitleRawCandidate,
+  type SubtitleSearchLanguage,
   type SubtitleSearchQuery
 } from './providers/providerTypes.ts';
 import { searchSubdlSubtitles } from './providers/subdlProvider.ts';
@@ -55,10 +57,12 @@ export interface SubtitleServiceDeps {
   readonly includeExhaustedProviders?: boolean;
   readonly onProviderSummaries?: (summaries: readonly SubtitleProviderSearchSummary[]) => void;
   readonly targetDir?: string;
+  readonly language?: Iso639_2Code;
 }
 
 function buildSearchQuery(
   item: ScannedItem,
+  language: SubtitleSearchLanguage,
   videoHash?: string,
   videoSize?: number,
   resolvedImdbId?: ImdbId
@@ -66,6 +70,7 @@ function buildSearchQuery(
   const meta = item.selectedMetadata;
   return {
     mediaKind: item.mediaKind,
+    language,
     title: meta?.title ?? item.parsedTitle,
     year: meta?.year ?? item.parsedYear,
     imdbId: meta?.imdbId ?? resolvedImdbId,
@@ -89,11 +94,12 @@ async function resolveSubtitleTargetPath(
   item: ScannedItem,
   config: AppConfig,
   extension: string,
-  targetDir?: string
+  targetDir?: string,
+  language: Iso639_2Code = asIso639_2Code('spa')
 ): Promise<{ readonly absolutePath: string; readonly relativePath: string }> {
   if (targetDir) {
     await fs.mkdir(targetDir, { recursive: true });
-    const tempName = `${item.id}.${String(Temporal.Now.instant().epochMilliseconds)}.spa${extension}`;
+    const tempName = `${item.id}.${String(Temporal.Now.instant().epochMilliseconds)}.${language}${extension}`;
     return {
       absolutePath: path.join(targetDir, tempName),
       relativePath: tempName
@@ -101,7 +107,7 @@ async function resolveSubtitleTargetPath(
   }
   const videoDir = path.dirname(item.sourcePath);
   const videoStem = path.basename(item.fileName, path.extname(item.fileName));
-  const preferredFileName = `${videoStem}.spa${extension}`;
+  const preferredFileName = `${videoStem}.${language}${extension}`;
   const preferredPath = path.join(videoDir, preferredFileName);
 
   try {
@@ -113,7 +119,7 @@ async function resolveSubtitleTargetPath(
   } catch {
     const fallbackDir = path.join(config.configDir, 'subtitles');
     await fs.mkdir(fallbackDir, { recursive: true });
-    const fallbackFileName = `${item.id}.spa${extension}`;
+    const fallbackFileName = `${item.id}.${language}${extension}`;
     const fallbackPath = path.join(fallbackDir, fallbackFileName);
     return {
       absolutePath: fallbackPath,
@@ -122,10 +128,11 @@ async function resolveSubtitleTargetPath(
   }
 }
 
-/** Searches all configured Spanish subtitle providers and returns ranked candidates. */
-export async function searchSpanishSubtitlesForItem(
+/** Searches all configured subtitle providers for `targetLanguage` and returns ranked candidates. */
+async function searchSubtitlesForItem(
   item: ScannedItem,
   config: AppConfig,
+  targetLanguage: SubtitleSearchLanguage,
   deps: SubtitleServiceDeps = {},
   onLog?: (level: LogLevel, message: string) => void
 ): Promise<readonly SubtitleCandidate[]> {
@@ -162,7 +169,7 @@ export async function searchSpanishSubtitlesForItem(
     }
   }
 
-  const query = buildSearchQuery(item, videoHash, videoSize, resolvedImdbId);
+  const query = buildSearchQuery(item, targetLanguage, videoHash, videoSize, resolvedImdbId);
   const registry = deps.providerRegistry;
   const allowExhausted = Boolean(deps.includeExhaustedProviders);
   const summaries = new Map<SubtitleProviderId, SubtitleProviderSearchSummary>();
@@ -379,7 +386,14 @@ export async function downloadSubtitleCandidateForItem(
     throw new Error(`Downloaded subtitle from ${candidate.provider} is empty.`);
   }
 
-  const target = await resolveSubtitleTargetPath(item, config, extension, deps.targetDir);
+  const targetLanguage = deps.language ?? candidate.language ?? asIso639_2Code('spa');
+  const target = await resolveSubtitleTargetPath(
+    item,
+    config,
+    extension,
+    deps.targetDir,
+    targetLanguage
+  );
   await fs.writeFile(target.absolutePath, subtitleBuffer);
   registry?.recordDownloadSuccess(candidate.provider, {
     remainingDownloads,
@@ -390,10 +404,30 @@ export async function downloadSubtitleCandidateForItem(
     path: target.absolutePath,
     relativePath: target.relativePath,
     extension,
-    language: asIso639_2Code('spa'),
+    language: targetLanguage,
     isForced: false,
     isHearingImpaired: false,
     isLanguageAmbiguous: false,
     downloadedFrom: candidate.provider
   };
+}
+
+/** Searches all configured Spanish subtitle providers and returns ranked candidates. */
+export function searchSpanishSubtitlesForItem(
+  item: ScannedItem,
+  config: AppConfig,
+  deps: SubtitleServiceDeps = {},
+  onLog?: (level: LogLevel, message: string) => void
+): Promise<readonly SubtitleCandidate[]> {
+  return searchSubtitlesForItem(item, config, 'spa', deps, onLog);
+}
+
+/** Searches all configured English subtitle providers and returns ranked candidates. */
+export function searchEnglishSubtitlesForItem(
+  item: ScannedItem,
+  config: AppConfig,
+  deps: SubtitleServiceDeps = {},
+  onLog?: (level: LogLevel, message: string) => void
+): Promise<readonly SubtitleCandidate[]> {
+  return searchSubtitlesForItem(item, config, 'eng', deps, onLog);
 }

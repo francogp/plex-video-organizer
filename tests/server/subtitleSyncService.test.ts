@@ -21,6 +21,7 @@ const mockExtractPgsFramecrcWindows = vi.fn();
 const mockExtractPgsFramecrcFull = vi.fn();
 const mockExtractVocalEnergyEnvelope = vi.fn();
 const mockSearchSpanishSubtitlesForItem = vi.fn();
+const mockSearchEnglishSubtitlesForItem = vi.fn();
 const mockDownloadSubtitleCandidateForItem = vi.fn();
 
 vi.mock('../../src/server/services/media/ffmpegRunner.ts', () => ({
@@ -32,6 +33,7 @@ vi.mock('../../src/server/services/media/ffmpegRunner.ts', () => ({
 
 vi.mock('../../src/server/services/subtitles/subtitleService.ts', () => ({
   searchSpanishSubtitlesForItem: (...args: unknown[]) => mockSearchSpanishSubtitlesForItem(...args),
+  searchEnglishSubtitlesForItem: (...args: unknown[]) => mockSearchEnglishSubtitlesForItem(...args),
   downloadSubtitleCandidateForItem: (...args: unknown[]) =>
     mockDownloadSubtitleCandidateForItem(...args)
 }));
@@ -200,7 +202,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(4);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(5);
     }
   );
 
@@ -592,7 +594,7 @@ describe('subtitleSyncService', () => {
     return makeItem({
       probe: {
         ...makeItem().probe,
-        durationSeconds: 220,
+        durationSeconds: 185,
         audioStreams: [
           {
             index: 1,
@@ -614,13 +616,15 @@ describe('subtitleSyncService', () => {
     { timeout: 15000 },
     async () => {
       await fs.writeFile(spaPath, buildDialogueSrt(16, 0));
-      const noisyRms = new Float32Array(2200);
-      for (let i = 0; i < noisyRms.length; i++) {
-        noisyRms[i] = i % 3 === 0 ? 0.8 : 0.05;
-      }
+      const noisyRms = new Float32Array(50);
+      noisyRms.fill(0.05);
       mockExtractVocalEnergyEnvelope.mockResolvedValue(noisyRms);
 
-      const stereoItem = makeStereoAudioOnlyItem();
+      const baseStereo = makeStereoAudioOnlyItem();
+      const stereoItem: ScannedItem = {
+        ...baseStereo,
+        probe: { ...baseStereo.probe, durationSeconds: 300 }
+      };
       const res = await verifyItemSubtitleSync(stereoItem, config, db);
       expect(res.report?.classification).toBe('LOW_CONFIDENCE');
       expect(res.report?.referenceSource).toBe('direct_audio_fc');
@@ -632,16 +636,12 @@ describe('subtitleSyncService', () => {
     'prioritizes Tier 4 external_eng_fallback when Tier 3 direct_audio_fc returns LOW_CONFIDENCE',
     { timeout: 15000 },
     async () => {
-      await fs.writeFile(spaPath, buildDialogueSrt(16, 0));
-      const noisyRms = new Float32Array(2200);
-      for (let i = 0; i < noisyRms.length; i++) {
-        noisyRms[i] = i % 3 === 0 ? 0.8 : 0.05;
-      }
-      mockExtractVocalEnergyEnvelope.mockResolvedValue(noisyRms);
+      await fs.writeFile(spaPath, buildDialogueSrt(8, 0));
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(new Float32Array(0));
 
       const engPath = path.join(inputDir, 'Movie (2020).eng.srt');
-      await fs.writeFile(engPath, buildDialogueSrt(16, 0));
-      const stereoWithEng = makeStereoAudioOnlyItem([
+      await fs.writeFile(engPath, buildDialogueSrt(8, 0));
+      const baseStereoWithEng = makeStereoAudioOnlyItem([
         {
           path: engPath,
           relativePath: 'Movie (2020).eng.srt',
@@ -652,6 +652,10 @@ describe('subtitleSyncService', () => {
           isLanguageAmbiguous: false
         }
       ]);
+      const stereoWithEng: ScannedItem = {
+        ...baseStereoWithEng,
+        probe: { ...baseStereoWithEng.probe, durationSeconds: 300 }
+      };
       const resTier4 = await verifyItemSubtitleSync(stereoWithEng, config, db);
       expect(resTier4.report?.referenceSource).toBe('external_eng_fallback');
       expect(resTier4.report?.classification).toBe('OK');
@@ -775,6 +779,108 @@ describe('subtitleSyncService', () => {
 
       expect(reportedPercents.some((p) => p > 0 && p <= 20)).toBe(true);
       expect(reportedPercents.some((p) => p > 20 && p <= 100)).toBe(true);
+    }
+  );
+
+  it(
+    'downloads persistent .eng.srt on Tier 3 LOW_CONFIDENCE when an exact hashMatch candidate exists',
+    { timeout: 15000 },
+    async () => {
+      const spaSrt = buildDialogueSrt(8, 0);
+      await fs.writeFile(spaPath, spaSrt);
+      const engPath = path.join(tmpDir, 'Movie (2020).eng.srt');
+      await fs.writeFile(engPath, spaSrt);
+
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(new Float32Array(0));
+      mockSearchEnglishSubtitlesForItem.mockResolvedValue([
+        {
+          id: 'eng-non-hash',
+          provider: 'yify',
+          language: asIso639_2Code('eng'),
+          variant: 'neutral',
+          releaseName: 'Movie.2020.YIFY',
+          downloadUrl: 'https://example.test/non-hash.zip',
+          hashMatch: false,
+          score: 50,
+          isArchive: true
+        },
+        {
+          id: 'eng-hash',
+          provider: 'opensubtitles-stremio',
+          language: asIso639_2Code('eng'),
+          variant: 'neutral',
+          releaseName: 'Movie.2020.ExactHash',
+          downloadUrl: 'https://example.test/hash.srt',
+          hashMatch: true,
+          score: 100,
+          isArchive: false
+        }
+      ]);
+      mockDownloadSubtitleCandidateForItem.mockResolvedValue({
+        path: engPath,
+        relativePath: 'Movie (2020).eng.srt',
+        extension: '.srt',
+        language: asIso639_2Code('eng'),
+        isForced: false,
+        isHearingImpaired: false,
+        isLanguageAmbiguous: false,
+        downloadedFrom: 'opensubtitles-stremio'
+      });
+
+      const baseStereo = makeStereoAudioOnlyItem();
+      const stereoItem: ScannedItem = {
+        ...baseStereo,
+        probe: { ...baseStereo.probe, durationSeconds: 300 }
+      };
+      const res = await verifyItemSubtitleSync(stereoItem, config, db);
+
+      expect(mockDownloadSubtitleCandidateForItem).toHaveBeenCalledTimes(1);
+      expect(mockDownloadSubtitleCandidateForItem).toHaveBeenCalledWith(
+        stereoItem,
+        expect.objectContaining({ id: 'eng-hash', hashMatch: true }),
+        config,
+        expect.objectContaining({ language: asIso639_2Code('eng') })
+      );
+      expect(res.report?.referenceSource).toBe('external_eng_fallback');
+      expect(res.report?.classification).toBe('OK');
+      expect(
+        res.item.externalSubtitles.some(
+          (s) => s.language === asIso639_2Code('eng') && s.path === engPath
+        )
+      ).toBe(true);
+    }
+  );
+
+  it(
+    'skips online English fallback downloads when no candidate has hashMatch=true',
+    { timeout: 15000 },
+    async () => {
+      await fs.writeFile(spaPath, buildDialogueSrt(8, 0));
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(new Float32Array(0));
+      mockDownloadSubtitleCandidateForItem.mockClear();
+      mockSearchEnglishSubtitlesForItem.mockResolvedValue([
+        {
+          id: 'eng-non-hash',
+          provider: 'podnapisi',
+          language: asIso639_2Code('eng'),
+          variant: 'neutral',
+          releaseName: 'Movie.2020.OtherCut',
+          downloadUrl: 'https://example.test/other.zip',
+          hashMatch: false,
+          score: 80,
+          isArchive: true
+        }
+      ]);
+
+      const baseStereo = makeStereoAudioOnlyItem();
+      const stereoItem: ScannedItem = {
+        ...baseStereo,
+        probe: { ...baseStereo.probe, durationSeconds: 300 }
+      };
+      const res = await verifyItemSubtitleSync(stereoItem, config, db);
+
+      expect(mockDownloadSubtitleCandidateForItem).not.toHaveBeenCalled();
+      expect(res.report?.classification).toBe('LOW_CONFIDENCE');
     }
   );
 });

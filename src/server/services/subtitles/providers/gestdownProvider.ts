@@ -1,7 +1,7 @@
-import { asIso639_2Code } from '../../../../domain/types.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
+  buildSubtitleCandidateLanguageMeta,
   fetchSubtitleOk,
+  resolveProviderLanguageCode,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
@@ -71,7 +71,11 @@ export async function searchGestdownSubtitles(
     return [];
   }
 
-  const url = `${GESTDOWN_BASE_URL}/subtitles/get/${encodeURIComponent(showId)}/${String(query.seasonNumber)}/${String(query.episodeNumber)}/spa`;
+  const { targetLang, providerCode } = resolveProviderLanguageCode(query, {
+    spa: 'spa',
+    eng: 'eng'
+  });
+  const url = `${GESTDOWN_BASE_URL}/subtitles/get/${encodeURIComponent(showId)}/${String(query.seasonNumber)}/${String(query.episodeNumber)}/${providerCode}`;
   const res = await fetchSubtitleOk(fetchFn, url, 'gestdown');
   if (!res) {
     return [];
@@ -90,8 +94,7 @@ export async function searchGestdownSubtitles(
     results.push({
       id: sub.subtitleId,
       provider: 'gestdown',
-      language: asIso639_2Code('spa'),
-      variant: detectSpanishVariant(`${sub.language ?? ''} ${releaseName}`),
+      ...buildSubtitleCandidateLanguageMeta(targetLang, `${sub.language ?? ''} ${releaseName}`),
       releaseName,
       downloadUrl: `${GESTDOWN_BASE_URL}/subtitles/download/${encodeURIComponent(sub.subtitleId)}`,
       hashMatch: false,

@@ -9,7 +9,7 @@ Backend Maintainers.
 ## Local Contracts
 
 - Keyless providers (`opensubtitles-stremio`, `gestdown`, `yify`, `podnapisi`) always execute first without requiring API keys; optional keyed providers (`opensubtitles-rest`, `subdl`) activate only when `.env` keys are configured.
-- Downloaded subtitles are written strictly as external `.spa.srt` / `.spa.vtt` sidecar files next to the source video (or under `CONFIG_DIR/subtitles` when read-only) and never muxed into the source video automatically.
+- Downloaded subtitles are written as external `.spa.srt` / `.spa.vtt` (or exact-hash Tier 4 fallback `.eng.srt`) sidecar files next to the source video (or under `CONFIG_DIR/subtitles` when read-only) and never muxed into the source video automatically.
 - `streamTranscodedPreview` serves a real-time 480p (`fast_bilinear`) H.264 + AAC fragmented MP4 stream via `ffmpeg` (`-g 24`, `-frag_duration 500000`, single pre-input `-ss`, `-skip_loop_filter all`, optional `?fast=1` -> `-skip_frame noref` + `-g 12`, and automatic child process cleanup on client abort) so both local (`npm run dev`) and headless NAS/Docker deployments share low-latency in-browser preview with audio and timeline seeking.
 - `convertSrtToVtt` shifts WebVTT cue timestamps by `offsetSeconds` (`?offset=`) and drops cues earlier than the seek point so external subtitles stay synchronized with sought preview streams.
 - `detectSubtitleTextLanguage` (`subtitleLanguageDetector.ts`) uses statistical trigram detection (`franc-min`) over stripped text samples from untagged external subtitles when the filename lacks an ISO language token, preventing false `und` conflicts and duplicate Spanish downloads.
@@ -22,7 +22,7 @@ Backend Maintainers.
 
 ## Key Files
 
-- [subtitleService.ts](subtitleService.ts): Orchestrates multi-provider search, scoring, pacing, and `.spa.srt` sidecar downloads.
+- [subtitleService.ts](subtitleService.ts): Orchestrates multi-provider search, scoring, pacing, and `.spa.srt`/`.eng.srt` sidecar downloads.
 - [subtitleSyncService.ts](subtitleSyncService.ts): 4-tier subtitle-sync verification cascade, SQLite caching, provenance-safe atomic repair, shadow `.spa.srt` management, and on-demand multi-candidate search.
 - [subtitleProviderRegistry.ts](subtitleProviderRegistry.ts): Per-provider rate-limit pacing, burst vs. quota state machine, SQLite quota persistence, and `/infos/user` refresh.
 - [subtitleLanguageDetector.ts](subtitleLanguageDetector.ts): Statistical text-subtitle language detector using `franc-min` for untagged external subtitles.

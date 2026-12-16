@@ -1,4 +1,11 @@
-import type { MediaKind, SubtitleCandidate, SubtitleProviderId } from '../../../../domain/types.ts';
+import {
+  asIso639_2Code,
+  type Iso639_2Code,
+  type MediaKind,
+  type SubtitleCandidate,
+  type SubtitleProviderId,
+  type SubtitleVariant
+} from '../../../../domain/types.ts';
 import {
   ApiRateLimitError,
   formatExternalApiName,
@@ -7,6 +14,7 @@ import {
   HTTP_TOO_MANY_REQUESTS,
   parseRetryAfterInfo
 } from '../../apiRateLimitGuard.ts';
+import { detectSpanishVariant } from '../subtitleScorer.ts';
 
 function throwRateLimitFromResponse(response: Response, provider: SubtitleProviderId): never {
   const retryInfo = parseRetryAfterInfo(response);
@@ -48,8 +56,12 @@ export function throwQuotaResponseError(
   );
 }
 
+const SUBTITLE_SEARCH_LANGUAGES = ['spa', 'eng'] as const;
+export type SubtitleSearchLanguage = (typeof SUBTITLE_SEARCH_LANGUAGES)[number];
+
 export interface SubtitleSearchQuery {
   readonly mediaKind: MediaKind;
+  readonly language?: SubtitleSearchLanguage;
   readonly title: string;
   readonly year?: number;
   readonly imdbId?: string;
@@ -60,6 +72,26 @@ export interface SubtitleSearchQuery {
   readonly videoHash?: string;
   readonly videoSize?: number;
   readonly sourceFileName: string;
+}
+
+/** Maps a query's canonical language (`'spa'` or `'eng'`) to a provider-specific code. */
+export function resolveProviderLanguageCode(
+  query: SubtitleSearchQuery,
+  map: Readonly<Record<SubtitleSearchLanguage, string>>
+): { readonly targetLang: SubtitleSearchLanguage; readonly providerCode: string } {
+  const targetLang: SubtitleSearchLanguage = query.language ?? 'spa';
+  return { targetLang, providerCode: map[targetLang] };
+}
+
+/** Resolves canonical `Iso639_2Code` and `SubtitleVariant` for a provider candidate. */
+export function buildSubtitleCandidateLanguageMeta(
+  targetLang: SubtitleSearchLanguage,
+  hint: string
+): { readonly language: Iso639_2Code; readonly variant: SubtitleVariant } {
+  return {
+    language: asIso639_2Code(targetLang),
+    variant: targetLang === 'spa' ? detectSpanishVariant(hint) : 'neutral'
+  };
 }
 
 /** Returns `false` when a provider candidate's explicit season or episode contradicts the requested TV episode. */

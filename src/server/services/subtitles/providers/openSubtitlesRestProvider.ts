@@ -1,21 +1,22 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { asIso639_2Code } from '../../../../domain/types.ts';
 import {
   parseExternalResetInfo,
   parseRetryAfterInfo,
   HTTP_NOT_ACCEPTABLE,
   HTTP_TOO_MANY_REQUESTS
 } from '../../apiRateLimitGuard.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   SUBTITLE_REQUEST_TIMEOUT_MS,
   applyMediaTypeAndEpisodeParams,
+  buildSubtitleCandidateLanguageMeta,
   createSubtitleHeaders,
   fetchSubtitleOk,
+  resolveProviderLanguageCode,
   throwQuotaResponseError,
   type FetchLike,
   type SubtitleRawCandidate,
+  type SubtitleSearchLanguage,
   type SubtitleSearchQuery
 } from './providerTypes.ts';
 
@@ -158,7 +159,8 @@ function matchesShowAndEpisodeTitle(
 
 function mapOpenSubtitlesItems(
   items: readonly OpenSubtitlesApiItem[],
-  fallbackTitle: string
+  fallbackTitle: string,
+  targetLang: SubtitleSearchLanguage = 'spa'
 ): SubtitleRawCandidate[] {
   const results: SubtitleRawCandidate[] = [];
   for (const item of items) {
@@ -172,8 +174,7 @@ function mapOpenSubtitlesItems(
     results.push({
       id: item.id ?? String(firstFile.file_id),
       provider: 'opensubtitles-rest',
-      language: asIso639_2Code('spa'),
-      variant: detectSpanishVariant(`${langHint} ${releaseName}`),
+      ...buildSubtitleCandidateLanguageMeta(targetLang, `${langHint} ${releaseName}`),
       releaseName,
       downloadUrl: `${OS_API_BASE_URL}/download?file_id=${String(firstFile.file_id)}`,
       remoteFileId: firstFile.file_id,
@@ -213,7 +214,13 @@ export async function searchOpenSubtitlesRest(
     return [];
   }
 
-  const params = new URLSearchParams({ languages: 'es,ea' });
+  const { targetLang, providerCode: osLanguages } = resolveProviderLanguageCode(query, {
+    spa: 'es,ea',
+    eng: 'en'
+  });
+  const params = new URLSearchParams({
+    languages: osLanguages
+  });
   if (query.videoHash) {
     params.set('moviehash', query.videoHash);
   }
@@ -228,7 +235,7 @@ export async function searchOpenSubtitlesRest(
   applyMediaTypeAndEpisodeParams(params, query, 'episode');
 
   const primaryItems = await fetchOpenSubtitlesData(params, apiKey, fetchFn);
-  const primaryResults = mapOpenSubtitlesItems(primaryItems, query.title);
+  const primaryResults = mapOpenSubtitlesItems(primaryItems, query.title, targetLang);
   if (primaryResults.length > 0) {
     return primaryResults;
   }
@@ -239,7 +246,7 @@ export async function searchOpenSubtitlesRest(
       return primaryResults;
     }
     const movieFallbackParams = new URLSearchParams({
-      languages: 'es,ea',
+      languages: osLanguages,
       type: 'movie',
       query: trimmedTitle
     });
@@ -249,7 +256,8 @@ export async function searchOpenSubtitlesRest(
     const movieFallbackItems = await fetchOpenSubtitlesData(movieFallbackParams, apiKey, fetchFn);
     return mapOpenSubtitlesItems(
       movieFallbackItems.filter((item) => matchesMovieTitle(item, trimmedTitle)),
-      query.title
+      query.title,
+      targetLang
     );
   }
 

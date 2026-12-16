@@ -1,9 +1,9 @@
-import { asIso639_2Code } from '../../../../domain/types.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
+  buildSubtitleCandidateLanguageMeta,
   createSubtitleHeaders,
   fetchSubtitleOk,
   matchesRequestedTvEpisode,
+  resolveProviderLanguageCode,
   type FetchLike,
   type SubtitleRawCandidate,
   type SubtitleSearchQuery
@@ -26,9 +26,10 @@ function matchesPodnapisiEpisode(block: string, query: SubtitleSearchQuery): boo
 }
 
 function buildPodnapisiSearchParams(query: SubtitleSearchQuery): URLSearchParams {
+  const { providerCode } = resolveProviderLanguageCode(query, { spa: 'es', eng: 'en' });
   const params = new URLSearchParams({
     sXML: '1',
-    sL: 'es',
+    sL: providerCode,
     sK: query.title
   });
   if (query.year) {
@@ -81,11 +82,11 @@ export async function searchPodnapisiSubtitles(
       const downloadUrl = normalizedUrl.endsWith('/download')
         ? normalizedUrl
         : `${normalizedUrl.replace(/\/$/, '')}/download`;
+      const { targetLang } = resolveProviderLanguageCode(query, { spa: 'es', eng: 'en' });
       results.push({
         id: `podnapisi-${pid}`,
         provider: 'podnapisi',
-        language: asIso639_2Code('spa'),
-        variant: detectSpanishVariant(releaseName),
+        ...buildSubtitleCandidateLanguageMeta(targetLang, releaseName),
         releaseName,
         downloadUrl,
         hashMatch: false,

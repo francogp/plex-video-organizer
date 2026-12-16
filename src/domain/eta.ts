@@ -726,6 +726,47 @@ function simulateBlockingFinalizeSchedule(
  * Simulates the entire known queue item-by-item and step-by-step across `workerCount`
  * parallel slots, returning makespan ETA, time-weighted progress fraction, and slot schedules.
  */
+function assignItemsToStandardSlots(
+  slotBuckets: Array<{ totalSeconds: number; items: EtaSimulatedSlotItem[] }>,
+  activeItems: readonly SimulatedItemAccumulator[],
+  pendingItems: readonly SimulatedItemAccumulator[]
+): void {
+  for (const active of activeItems) {
+    assignItemToSlot(slotBuckets[active.item.activeSlot!]!, active, 'active');
+  }
+
+  for (const pending of pendingItems) {
+    let target = slotBuckets[0]!;
+    for (const candidate of slotBuckets) {
+      if (candidate.totalSeconds < target.totalSeconds) {
+        target = candidate;
+      }
+    }
+    assignItemToSlot(target, pending, 'pending');
+  }
+}
+
+function resolveQueueEtaState(
+  input: EtaQueueComputationInput,
+  totalWorkSeconds: number,
+  remainingWorkSeconds: number,
+  coldShare: number,
+  maxSlotSeconds: number
+): { etaSeconds: number | undefined; etaState: EtaState } {
+  if ((input.pendingFollowupStages ?? 0) > 0 || totalWorkSeconds <= 0) {
+    return { etaSeconds: undefined, etaState: 'calibrating' };
+  }
+  const hasAnyLiveSamples = [...input.rateIndex.values()].some((entry) => entry.liveSamples > 0);
+  const etaSeconds = Math.max(0, Math.round(maxSlotSeconds));
+  if (remainingWorkSeconds <= 0) {
+    return { etaSeconds, etaState: 'live_blended' };
+  }
+  if (coldShare >= ETA_FALLBACK_CALIBRATING_THRESHOLD) {
+    return { etaSeconds, etaState: 'calibrating' };
+  }
+  return { etaSeconds, etaState: hasAnyLiveSamples ? 'live_blended' : 'estimated' };
+}
+
 export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComputationResult {
   const workerCount = Math.max(1, Math.floor(input.workerCount));
   const slotBuckets: Array<{ totalSeconds: number; items: EtaSimulatedSlotItem[] }> = Array.from(
@@ -776,19 +817,7 @@ export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComput
   if (input.serializeFinalizeIo && workerCount > 1 && hasPositiveFinalizeIo) {
     simulateBlockingFinalizeSchedule(slotBuckets, activeItems, pendingItems);
   } else {
-    for (const active of activeItems) {
-      assignItemToSlot(slotBuckets[active.item.activeSlot!]!, active, 'active');
-    }
-
-    for (const pending of pendingItems) {
-      let target = slotBuckets[0]!;
-      for (const candidate of slotBuckets) {
-        if (candidate.totalSeconds < target.totalSeconds) {
-          target = candidate;
-        }
-      }
-      assignItemToSlot(target, pending, 'pending');
-    }
+    assignItemsToStandardSlots(slotBuckets, activeItems, pendingItems);
   }
 
   const maxSlotSeconds = slotBuckets.reduce((max, s) => Math.max(max, s.totalSeconds), 0);
@@ -797,32 +826,13 @@ export function computeQueueEta(input: EtaQueueComputationInput): EtaQueueComput
   const fallbackShare =
     remainingWorkSeconds > 0 ? nonDirectRemainingSeconds / remainingWorkSeconds : 0;
   const coldShare = remainingWorkSeconds > 0 ? coldRemainingSeconds / remainingWorkSeconds : 0;
-
-  let hasAnyLiveSamples = false;
-  for (const entry of input.rateIndex.values()) {
-    if (entry.liveSamples > 0) {
-      hasAnyLiveSamples = true;
-      break;
-    }
-  }
-
-  let etaSeconds: number | undefined;
-  let etaState: EtaState;
-  if ((input.pendingFollowupStages ?? 0) > 0 || totalWorkSeconds <= 0) {
-    etaSeconds = undefined;
-    etaState = 'calibrating';
-  } else {
-    etaSeconds = Math.max(0, Math.round(maxSlotSeconds));
-    if (remainingWorkSeconds <= 0) {
-      etaState = 'live_blended';
-    } else if (coldShare >= ETA_FALLBACK_CALIBRATING_THRESHOLD) {
-      etaState = 'calibrating';
-    } else if (hasAnyLiveSamples) {
-      etaState = 'live_blended';
-    } else {
-      etaState = 'estimated';
-    }
-  }
+  const { etaSeconds, etaState } = resolveQueueEtaState(
+    input,
+    totalWorkSeconds,
+    remainingWorkSeconds,
+    coldShare,
+    maxSlotSeconds
+  );
 
   const slots: EtaSimulatedSlot[] = slotBuckets.map((slot, slotIndex) => ({
     slotIndex,

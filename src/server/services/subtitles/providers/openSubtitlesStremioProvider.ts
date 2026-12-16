@@ -1,9 +1,10 @@
-import { asIso639_2Code } from '../../../../domain/types.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
+  buildSubtitleCandidateLanguageMeta,
   fetchSubtitleOk,
+  resolveProviderLanguageCode,
   type FetchLike,
   type SubtitleRawCandidate,
+  type SubtitleSearchLanguage,
   type SubtitleSearchQuery
 } from './providerTypes.ts';
 
@@ -34,11 +35,16 @@ interface StremioSubtitleResponse {
   readonly subtitles?: readonly StremioSubtitleEntry[];
 }
 
-function isSpanishLang(lang?: string): boolean {
+const ENGLISH_LANG_CODES = new Set(['eng', 'en', 'en-us', 'en-gb', 'english']);
+
+function matchesTargetLang(targetLang: SubtitleSearchLanguage, lang?: string): boolean {
   if (!lang) {
     return false;
   }
   const normalized = lang.trim().toLowerCase();
+  if (targetLang === 'eng') {
+    return ENGLISH_LANG_CODES.has(normalized) || normalized.startsWith('english');
+  }
   return SPANISH_LANG_CODES.has(normalized) || normalized.startsWith('spanish');
 }
 
@@ -79,8 +85,9 @@ export async function searchOpenSubtitlesStremio(
   const entries = payload.subtitles ?? [];
   const results: SubtitleRawCandidate[] = [];
 
+  const { targetLang } = resolveProviderLanguageCode(query, { spa: 'spa', eng: 'eng' });
   for (const entry of entries) {
-    if (!entry.url || !isSpanishLang(entry.lang)) {
+    if (!entry.url || !matchesTargetLang(targetLang, entry.lang)) {
       continue;
     }
     const releaseName = entry.SubFileName ?? query.title;
@@ -96,8 +103,7 @@ export async function searchOpenSubtitlesStremio(
     results.push({
       id: entry.id ?? entry.url,
       provider: 'opensubtitles-stremio',
-      language: asIso639_2Code('spa'),
-      variant: detectSpanishVariant(`${entry.lang ?? ''} ${releaseName}`),
+      ...buildSubtitleCandidateLanguageMeta(targetLang, `${entry.lang ?? ''} ${releaseName}`),
       releaseName,
       downloadUrl: entry.url,
       hashMatch,

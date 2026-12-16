@@ -1,9 +1,9 @@
-import { asIso639_2Code } from '../../../../domain/types.ts';
-import { detectSpanishVariant } from '../subtitleScorer.ts';
 import {
   applyMediaTypeAndEpisodeParams,
+  buildSubtitleCandidateLanguageMeta,
   fetchSubtitleOk,
   matchesRequestedTvEpisode,
+  resolveProviderLanguageCode,
   throwQuotaResponseError,
   type FetchLike,
   type SubtitleRawCandidate,
@@ -131,11 +131,11 @@ async function fetchSubdlCandidates(
     const downloadUrl = sub.url.startsWith('http')
       ? sub.url
       : `${SUBDL_DOWNLOAD_BASE_URL}${sub.url}`;
+    const { targetLang } = resolveProviderLanguageCode(query, { spa: 'es', eng: 'en' });
     results.push({
       id: sub.sd_id ? String(sub.sd_id) : downloadUrl,
       provider: 'subdl',
-      language: asIso639_2Code('spa'),
-      variant: detectSpanishVariant(`${sub.lang ?? ''} ${releaseName}`),
+      ...buildSubtitleCandidateLanguageMeta(targetLang, `${sub.lang ?? ''} ${releaseName}`),
       releaseName,
       downloadUrl,
       hashMatch: false,
@@ -151,9 +151,10 @@ function buildSubdlParams(
   query: SubtitleSearchQuery,
   useImdbId: boolean
 ): URLSearchParams {
+  const { providerCode } = resolveProviderLanguageCode(query, { spa: 'ES', eng: 'EN' });
   const params = new URLSearchParams({
     api_key: apiKey,
-    languages: 'ES',
+    languages: providerCode,
     subs_per_page: '10'
   });
   if (useImdbId && query.imdbId) {

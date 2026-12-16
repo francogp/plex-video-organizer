@@ -5,6 +5,7 @@ import {
   binarizeVocalEnvelope,
   computeDialogueWindowStarts,
   evaluateSubtitleSyncAgainstReference,
+  getMinWindowCorrForReport,
   isSubtitleSyncReportBlocking,
   parseFramecrcPgs,
   parseSrtDialogCues,
@@ -500,6 +501,70 @@ describe('isSubtitleSyncReportBlocking & selectActiveSpanishSubtitle', () => {
       });
 
       expect(reportMismatch.classification).toBe('LOW_CONFIDENCE');
+    }
+  );
+
+  it(
+    'keeps scaleFactor=1 when scaled FPS candidate stays below anchorCorr on noisy 2.0 stereo audio',
+    { timeout: 15000 },
+    () => {
+      const cues = buildDialogueCues(250, 20);
+      // Noisy 2.0 signal where random noise overlaps slightly better under 25/23.976 but never reaches anchorCorr (0.32).
+      const noisySignal = new Uint8Array(40_000);
+      for (let i = 0; i < noisySignal.length; i++) {
+        noisySignal[i] = i % 7 === 0 ? 1 : 0;
+      }
+
+      const report = evaluateSubtitleSyncAgainstReference(cues, noisySignal, {
+        durationSeconds: 3800,
+        referenceSource: 'direct_audio_fc',
+        sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+        isStereoAudio: true,
+        checkedAt: '2026-12-15T00:00:00Z'
+      });
+
+      expect(report.scaleFactor).toBe(1);
+      expect(report.classification).toBe('LOW_CONFIDENCE');
+    }
+  );
+
+  it(
+    'classifies 2.0 stereo documentary as OK via 4-window consensus when music lowers r and w4_end hits credits',
+    { timeout: 15000 },
+    () => {
+      const cues = buildDialogueCues(250, 20);
+      const signal = new Uint8Array(40_000);
+      for (let idx = 0; idx < cues.length; idx++) {
+        const cue = cues[idx]!;
+        if (idx % 3 !== 0 && cue.startSec <= 3200) {
+          continue;
+        }
+        // First 80% of movie aligned near 0s, final 20% shifted/noisy like end credits, plus dense music noise
+        const shift = cue.startSec > 3200 ? 115 : 0;
+        const s = Math.floor((cue.startSec + shift) * 10);
+        const e = Math.floor((cue.endSec + shift) * 10);
+        for (let i = s; i <= e && i < signal.length; i++) {
+          signal[i] = 1;
+        }
+      }
+      // Inject periodic background music frames so meanCorr drops into 0.20..0.29 stereo range
+      for (let i = 0; i < signal.length; i++) {
+        if (signal[i] === 0 && i % 4 === 0) {
+          signal[i] = 1;
+        }
+      }
+
+      const report = evaluateSubtitleSyncAgainstReference(cues, signal, {
+        durationSeconds: 3800,
+        referenceSource: 'direct_audio_fc',
+        sampleStepMs: SUBTITLE_SYNC_COARSE_STEP_MS,
+        isStereoAudio: true,
+        checkedAt: '2026-12-15T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('OK');
+      expect(report.meanCorr).toBeLessThan(0.3);
+      expect(getMinWindowCorrForReport(report)).toBe(0.13);
     }
   );
 });
