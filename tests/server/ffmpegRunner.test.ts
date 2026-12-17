@@ -984,7 +984,7 @@ describe('ffmpegRunner', () => {
       '-avoid_negative_ts',
       'make_non_negative',
       '-reserve_index_space',
-      '786432',
+      '802816',
       '-cues_to_front',
       '1',
       '-progress'
@@ -1005,7 +1005,7 @@ describe('ffmpegRunner', () => {
       []
     );
     const shortReserveIdx = shortMkvArgs.indexOf('-reserve_index_space');
-    expect(shortMkvArgs[shortReserveIdx + 1]).toBe('262144');
+    expect(shortMkvArgs[shortReserveIdx + 1]).toBe('278528');
 
     for (const edgeDuration of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
       const edgeArgs = buildFfmpegRemuxArgs(
@@ -1025,6 +1025,52 @@ describe('ffmpegRunner', () => {
       const edgeReserveIdx = edgeArgs.indexOf('-reserve_index_space');
       expect(edgeArgs[edgeReserveIdx + 1]).toBe('131072');
     }
+
+    const manyTrackSubs = Array.from({ length: 43 }, (_, idx) => ({
+      index: idx + 5,
+      streamOrder: idx,
+      codecName: 'subrip',
+      language: asIso639_2Code('eng'),
+      isDefault: false,
+      isForced: false,
+      isHearingImpaired: false
+    }));
+    const manyTrackAudio = Array.from({ length: 4 }, (_, idx) => ({
+      index: idx + 1,
+      streamOrder: idx,
+      codecName: 'truehd',
+      language: asIso639_2Code('jpn'),
+      channels: 8,
+      isDefault: idx === 0
+    }));
+    const manyTrackArgs = buildFfmpegRemuxArgs(
+      {
+        ...baseItem,
+        sourcePath: '/input/Paprika.mkv',
+        probe: {
+          ...baseItem.probe,
+          formatName: 'matroska',
+          durationSeconds: 5400,
+          videoStreams: [{ index: 0, codecName: 'hevc', width: 3840, height: 2160 }],
+          audioStreams: manyTrackAudio,
+          subtitleStreams: manyTrackSubs
+        },
+        trackSelection: {
+          ...baseItem.trackSelection,
+          audioTracks: manyTrackAudio.map((a) => ({
+            streamOrder: a.streamOrder,
+            include: true,
+            language: a.language,
+            isDefault: a.isDefault
+          })),
+          includedInternalSubtitles: manyTrackSubs.map((s) => s.streamOrder)
+        }
+      },
+      '/input/out.tmp.mkv',
+      []
+    );
+    const manyTrackReserveIdx = manyTrackArgs.indexOf('-reserve_index_space');
+    expect(manyTrackArgs[manyTrackReserveIdx + 1]).toBe('917504');
   });
 
   it('auto-transcodes legacy RealMedia codecs (rv40->h264, cook/atrac3->aac) with selective copy and explicit codec override', () => {

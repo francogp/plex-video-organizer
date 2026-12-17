@@ -87,6 +87,8 @@ interface FfprobeRawOutput {
 const PERCENT_MAX = 100;
 const MICROSECONDS_PER_SECOND = 1_000_000;
 const DEFAULT_FFMPEG_STALL_TIMEOUT_MS = 120_000;
+const REMUX_FFMPEG_STALL_TIMEOUT_MS = 300_000;
+const FFMPEG_STAT_TIMEOUT_MS = 5_000;
 const FFMPEG_VERSION_TIMEOUT_MS = 3000;
 const UTF8_BOM_FIRST = 0xef;
 const UTF8_BOM_SECOND = 0xbb;
@@ -95,7 +97,13 @@ const UTF16LE_BOM_FIRST = 0xff;
 const UTF16LE_BOM_SECOND = 0xfe;
 const MKV_MIN_RESERVE_INDEX_BYTES = 131_072;
 const MKV_RESERVE_INDEX_BYTES_PER_HOUR = 262_144;
+const MKV_RESERVE_BYTES_PER_STREAM = 8_192;
 const SECONDS_PER_HOUR = 3600;
+
+export interface FfmpegExecutionOptions {
+  readonly outputPath?: string;
+  readonly stallTimeoutMs?: number;
+}
 
 function resolveIsoCode(rawLang?: string): Iso639_2Code {
   if (!rawLang) {
@@ -467,16 +475,59 @@ function parseFfmpegProgressChunk(
   return nonProgressLines;
 }
 
+interface OutputFileSnapshot {
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+async function readOutputStatSnapshot(outputPath: string): Promise<OutputFileSnapshot | null> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const stat = await Promise.race([
+      fs.stat(outputPath),
+      new Promise<never>((_resolve, reject): void => {
+        timeoutId = setTimeout((): void => {
+          reject(new Error(`fs.stat timed out after ${String(FFMPEG_STAT_TIMEOUT_MS)}ms`));
+        }, FFMPEG_STAT_TIMEOUT_MS);
+      })
+    ]);
+    return { size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
 function createFfmpegStallWatchdog(
   child: ChildProcess,
-  stallTimeoutMs: number,
+  options: FfmpegExecutionOptions,
   isSettled: () => boolean,
   onStall: (err: Error) => void,
   registerChild?: (child: ChildProcess | null) => void
 ): { readonly clear: () => void; readonly reset: () => void } {
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_FFMPEG_STALL_TIMEOUT_MS;
+  const outputPath = options.outputPath;
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  let lastSnapshot: OutputFileSnapshot | undefined;
+
+  function triggerStall(): void {
+    registerChild?.(null);
+    try {
+      if (!child.kill('SIGKILL')) {
+        child.kill();
+      }
+    } catch {
+      // Process already exited before watchdog fired.
+    }
+    onStall(new Error(`ffmpeg stalled with no output for ${String(stallTimeoutMs)}ms`));
+  }
 
   function clear(): void {
+    generation += 1;
     if (stallTimer !== undefined) {
       clearTimeout(stallTimer);
       stallTimer = undefined;
@@ -488,19 +539,34 @@ function createFfmpegStallWatchdog(
     if (stallTimeoutMs <= 0 || isSettled()) {
       return;
     }
+    const scheduledGeneration = generation;
     stallTimer = setTimeout((): void => {
-      if (isSettled()) {
+      if (isSettled() || scheduledGeneration !== generation) {
         return;
       }
-      registerChild?.(null);
-      try {
-        if (!child.kill('SIGKILL')) {
-          child.kill();
-        }
-      } catch {
-        // Process already exited before watchdog fired.
+      if (!outputPath) {
+        triggerStall();
+        return;
       }
-      onStall(new Error(`ffmpeg stalled with no output for ${String(stallTimeoutMs)}ms`));
+      void readOutputStatSnapshot(outputPath).then((snapshot): void => {
+        if (isSettled() || scheduledGeneration !== generation) {
+          return;
+        }
+        if (!snapshot) {
+          triggerStall();
+          return;
+        }
+        if (
+          lastSnapshot === undefined ||
+          snapshot.size !== lastSnapshot.size ||
+          snapshot.mtimeMs !== lastSnapshot.mtimeMs
+        ) {
+          lastSnapshot = snapshot;
+          reset();
+          return;
+        }
+        triggerStall();
+      });
     }, stallTimeoutMs);
   }
 
@@ -515,7 +581,7 @@ interface FfmpegExecutionMonitor {
 
 function createFfmpegExecutionMonitor(
   child: ChildProcess,
-  stallTimeoutMs: number,
+  options: FfmpegExecutionOptions,
   reject: (err: Error) => void,
   registerChild?: (child: ChildProcess | null) => void
 ): FfmpegExecutionMonitor {
@@ -529,7 +595,7 @@ function createFfmpegExecutionMonitor(
   let settled = false;
   const watchdog = createFfmpegStallWatchdog(
     child,
-    stallTimeoutMs,
+    options,
     () => settled,
     (err) => {
       settled = true;
@@ -559,14 +625,14 @@ function runFfmpegProcess(
   durationSeconds: number,
   onProgress?: (update: FfmpegProgressUpdate) => void,
   registerChild?: (child: ChildProcess | null) => void,
-  stallTimeoutMs = DEFAULT_FFMPEG_STALL_TIMEOUT_MS
+  options: FfmpegExecutionOptions = {}
 ): Promise<string> {
   return new Promise((resolve, reject): void => {
     const ffmpegBin = process.env['FFMPEG_BIN'] ?? 'ffmpeg';
     const child = spawn(ffmpegBin, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     registerChild?.(child);
     const errChunks: Buffer[] = [];
-    const monitor = createFfmpegExecutionMonitor(child, stallTimeoutMs, reject, registerChild);
+    const monitor = createFfmpegExecutionMonitor(child, options, reject, registerChild);
 
     child.stdout?.on('data', (chunk: Buffer): void => {
       monitor.resetWatchdog();
@@ -612,7 +678,7 @@ function runFfmpegStderr(
   registerChild?: (child: ChildProcess | null) => void,
   stallTimeoutMs = DEFAULT_FFMPEG_STALL_TIMEOUT_MS
 ): Promise<string> {
-  return runFfmpegProcess(args, 0, undefined, registerChild, stallTimeoutMs);
+  return runFfmpegProcess(args, 0, undefined, registerChild, { stallTimeoutMs });
 }
 
 /** Runs `ffmpeg -vn -sn -dn -af volumedetect` for a single audio stream. */
@@ -650,7 +716,7 @@ export async function analyzeAudioVolume(
           durationSeconds,
           onProgress,
           registerChild,
-          stallTimeoutMs
+          { stallTimeoutMs }
         )
       : await runFfmpegStderr(args, registerChild, stallTimeoutMs);
   const parsed = parseVolumedetectStderr(stderr);
@@ -885,11 +951,14 @@ function needsGenptsInput(item: ScannedItem, options?: FfmpegRemuxOptions): bool
   return GENPTS_FALLBACK_EXTENSIONS.has(path.extname(item.sourcePath).toLowerCase());
 }
 
-function computeMkvReserveIndexBytes(durationSeconds: number): number {
+/** Computes Matroska `-reserve_index_space` bytes scaled by duration and total stream count. */
+function computeMkvReserveIndexBytes(durationSeconds: number, streamCount = 0): number {
   const safeSeconds = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
+  const safeStreams = Number.isFinite(streamCount) && streamCount > 0 ? Math.floor(streamCount) : 0;
   return Math.max(
     MKV_MIN_RESERVE_INDEX_BYTES,
-    Math.ceil(safeSeconds / SECONDS_PER_HOUR) * MKV_RESERVE_INDEX_BYTES_PER_HOUR
+    Math.ceil(safeSeconds / SECONDS_PER_HOUR) * MKV_RESERVE_INDEX_BYTES_PER_HOUR +
+      safeStreams * MKV_RESERVE_BYTES_PER_STREAM
   );
 }
 
@@ -1091,11 +1160,13 @@ export function buildFfmpegRemuxArgs(
     args.push('-metadata', `ORIGINAL_PATH=${item.relativePath}`);
   }
 
+  const streamCount = 1 + includedAudio.length + outSubIdx;
+
   args.push(
     '-avoid_negative_ts',
     'make_non_negative',
     '-reserve_index_space',
-    String(computeMkvReserveIndexBytes(item.probe.durationSeconds)),
+    String(computeMkvReserveIndexBytes(item.probe.durationSeconds, streamCount)),
     '-cues_to_front',
     '1',
     '-progress',
@@ -1111,13 +1182,18 @@ export async function runFfmpegRemux(
   args: readonly string[],
   durationSeconds: number,
   onProgress: (percent: number, etaSeconds?: number, update?: FfmpegProgressUpdate) => void,
-  registerChild?: (child: ChildProcess | null) => void
+  registerChild?: (child: ChildProcess | null) => void,
+  options?: FfmpegExecutionOptions
 ): Promise<void> {
   await runFfmpegProcess(
     args,
     durationSeconds,
     (update) => onProgress(update.percent, update.etaSeconds, update),
-    registerChild
+    registerChild,
+    {
+      outputPath: options?.outputPath,
+      stallTimeoutMs: options?.stallTimeoutMs ?? REMUX_FFMPEG_STALL_TIMEOUT_MS
+    }
   );
 }
 
@@ -1194,7 +1270,7 @@ function spawnFfmpegStdout(
     const stdoutChunks: Buffer[] = [];
     const errorLines: string[] = [];
     const stallTimeoutMs = progressContext?.stallTimeoutMs ?? DEFAULT_FFMPEG_STALL_TIMEOUT_MS;
-    const monitor = createFfmpegExecutionMonitor(child, stallTimeoutMs, reject, registerChild);
+    const monitor = createFfmpegExecutionMonitor(child, { stallTimeoutMs }, reject, registerChild);
 
     child.stdout.on('data', (chunk: Buffer) => {
       monitor.resetWatchdog();

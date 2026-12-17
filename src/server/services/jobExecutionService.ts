@@ -652,7 +652,8 @@ async function processSingleJobItem(options: {
           remuxStageLabel
         );
       },
-      createChildTracker()
+      createChildTracker(),
+      { outputPath: tempMkvPath }
     );
 
   try {

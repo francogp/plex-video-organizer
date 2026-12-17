@@ -9,6 +9,7 @@ class FakeChildProcess extends EventEmitter {
 }
 
 const spawnQueue: FakeChildProcess[] = [];
+const statMock = vi.fn<() => Promise<{ size: number; mtimeMs: number }>>();
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(() => {
@@ -17,11 +18,19 @@ vi.mock('node:child_process', () => ({
   })
 }));
 
-const { analyzeAudioVolume } = await import('../../src/server/services/media/ffmpegRunner.ts');
+vi.mock('node:fs/promises', () => ({
+  default: {
+    stat: statMock
+  }
+}));
+
+const { analyzeAudioVolume, runFfmpegRemux } =
+  await import('../../src/server/services/media/ffmpegRunner.ts');
 
 describe('ffmpegRunner stall watchdog', () => {
   afterEach(() => {
     spawnQueue.length = 0;
+    statMock.mockReset();
   });
 
   it('kills a stalled ffmpeg process and rejects when no output arrives within stallTimeoutMs', async () => {
@@ -72,6 +81,100 @@ describe('ffmpegRunner stall watchdog', () => {
       meanVolumeDb: -18.5,
       maxVolumeDb: -1.2
     });
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it('extends runFfmpegRemux when outputPath size or mtimeMs advances without stdout/stderr', async () => {
+    const child = new FakeChildProcess();
+    spawnQueue.push(child);
+
+    let callCount = 0;
+    statMock.mockImplementation(async () => {
+      callCount += 1;
+      return { size: 1000 + callCount * 512, mtimeMs: 10_000 + callCount * 100 };
+    });
+
+    const promise = runFfmpegRemux(
+      ['-i', '/data/in.mkv', '/data/out.tmp.mkv'],
+      5400,
+      () => undefined,
+      undefined,
+      { outputPath: '/data/out.tmp.mkv', stallTimeoutMs: 35 }
+    );
+
+    setTimeout(() => {
+      child.emit('close', 0);
+    }, 115);
+
+    await expect(promise).resolves.toBeUndefined();
+    expect(statMock).toHaveBeenCalled();
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it('kills runFfmpegRemux on the second consecutive silent timeout when outputPath stops changing', async () => {
+    const child = new FakeChildProcess();
+    spawnQueue.push(child);
+    statMock.mockResolvedValue({ size: 2048, mtimeMs: 5000 });
+
+    await expect(
+      runFfmpegRemux(
+        ['-i', '/data/in.mkv', '/data/out.tmp.mkv'],
+        5400,
+        () => undefined,
+        undefined,
+        { outputPath: '/data/out.tmp.mkv', stallTimeoutMs: 35 }
+      )
+    ).rejects.toThrow('ffmpeg stalled with no output for 35ms');
+
+    expect(statMock).toHaveBeenCalledTimes(2);
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('kills runFfmpegRemux immediately when fs.stat fails (ENOENT)', async () => {
+    const child = new FakeChildProcess();
+    spawnQueue.push(child);
+    statMock.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+    await expect(
+      runFfmpegRemux(
+        ['-i', '/data/in.mkv', '/data/missing.tmp.mkv'],
+        5400,
+        () => undefined,
+        undefined,
+        { outputPath: '/data/missing.tmp.mkv', stallTimeoutMs: 35 }
+      )
+    ).rejects.toThrow('ffmpeg stalled with no output for 35ms');
+
+    expect(statMock).toHaveBeenCalledTimes(1);
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('ignores an in-flight fs.stat that resolves after the process has settled', async () => {
+    const child = new FakeChildProcess();
+    spawnQueue.push(child);
+
+    let resolveStat!: (value: { size: number; mtimeMs: number }) => void;
+    statMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStat = resolve;
+        })
+    );
+
+    const promise = runFfmpegRemux(
+      ['-i', '/data/in.mkv', '/data/out.tmp.mkv'],
+      5400,
+      () => undefined,
+      undefined,
+      { outputPath: '/data/out.tmp.mkv', stallTimeoutMs: 30 }
+    );
+
+    await new Promise((r) => setTimeout(r, 45));
+    child.emit('close', 0);
+    await expect(promise).resolves.toBeUndefined();
+
+    resolveStat({ size: 1024, mtimeMs: 1000 });
+    await new Promise((r) => setTimeout(r, 15));
     expect(child.kill).not.toHaveBeenCalled();
   });
 });
