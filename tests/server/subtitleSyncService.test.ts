@@ -201,7 +201,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(6);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(7);
     }
   );
 
@@ -1244,6 +1244,224 @@ describe('subtitleSyncService', () => {
         algoVersion: SUBTITLE_SYNC_ALGO_VERSION
       });
       expect(cachedBest?.subContentHash).toBe(bestFp?.contentHash);
+    }
+  );
+
+  it(
+    'uses UTF-16LE non-English .ssa sidecar in Tier 4 (Armitage III regression) and prefers eng sidecar when both exist',
+    { timeout: 15000 },
+    async () => {
+      const buildSsa = (count: number, offsetSec = 0): string => {
+        const lines = [
+          '[Script Info]',
+          'ScriptType: v4.00',
+          '[Events]',
+          'Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+        ];
+        let cursor = 20;
+        for (let i = 0; i < count; i++) {
+          const gap = 4 + ((i * 7 + (i % 5) * 3) % 19);
+          const dur = 1.4 + ((i * 3) % 5) * 0.4;
+          const start = Math.max(0, cursor + offsetSec);
+          const end = start + dur;
+          const fmt = (s: number): string => {
+            const totalCs = Math.round(s * 100);
+            const cs = String(totalCs % 100).padStart(2, '0');
+            const totalSec = Math.floor(totalCs / 100);
+            const sec = String(totalSec % 60).padStart(2, '0');
+            const totalMin = Math.floor(totalSec / 60);
+            const min = String(totalMin % 60).padStart(2, '0');
+            const hr = String(Math.floor(totalMin / 60));
+            return `${hr}:${min}:${sec}.${cs}`;
+          };
+          lines.push(
+            `Dialogue: Marked=0,${fmt(start)},${fmt(end)},*Default,Actor,0000,0000,0000,,台词 ${String(i)}`
+          );
+          cursor += dur + gap;
+        }
+        return lines.join('\r\n');
+      };
+
+      const ssaPath = path.join(inputDir, 'Movie (2020).ssa');
+      const bom = Buffer.from([0xff, 0xfe]);
+      await fs.writeFile(ssaPath, Buffer.concat([bom, Buffer.from(buildSsa(220, 0), 'utf16le')]));
+      await fs.writeFile(spaPath, buildDialogueSrt(220, 0.2));
+      mockExtractVocalEnergyEnvelope.mockResolvedValue(new Float32Array(0));
+
+      const itemSsa = makeItem({
+        probe: {
+          ...makeItem().probe,
+          subtitleStreams: []
+        },
+        externalSubtitles: [
+          ...makeItem().externalSubtitles,
+          {
+            path: ssaPath,
+            relativePath: 'Movie (2020).ssa',
+            extension: '.ssa',
+            language: asIso639_2Code('zho'),
+            isForced: false,
+            isHearingImpaired: false,
+            isLanguageAmbiguous: false
+          }
+        ]
+      });
+
+      const resSsa = await verifyItemSubtitleSync(itemSsa, config, db, { autoRepair: true });
+      expect(resSsa.report?.referenceSource).toBe('external_eng_fallback');
+      expect(resSsa.report?.classification).toBe('OK');
+      expect(resSsa.report?.repaired).toBe(false);
+      expect(resSsa.report?.reviewWarning).toBeTruthy();
+
+      // When a valid .eng.srt is also present alongside a misaligned .ssa, eng takes priority
+      const engPath = path.join(inputDir, 'Movie (2020).eng.srt');
+      await fs.writeFile(engPath, buildDialogueSrt(220, 0.2));
+      await fs.writeFile(ssaPath, Buffer.concat([bom, Buffer.from(buildSsa(220, 12), 'utf16le')]));
+      const itemBoth = makeItem({
+        probe: {
+          ...makeItem().probe,
+          subtitleStreams: []
+        },
+        externalSubtitles: [
+          ...itemSsa.externalSubtitles,
+          {
+            path: engPath,
+            relativePath: 'Movie (2020).eng.srt',
+            extension: '.srt',
+            language: asIso639_2Code('eng'),
+            isForced: false,
+            isHearingImpaired: false,
+            isLanguageAmbiguous: false
+          }
+        ]
+      });
+      const resBoth = await verifyItemSubtitleSync(itemBoth, config, db, { bypassCache: true });
+      expect(resBoth.report?.referenceSource).toBe('external_eng_fallback');
+      expect(resBoth.report?.classification).toBe('OK');
+      expect(Math.abs(resBoth.report?.offsetSec ?? 99)).toBeLessThan(0.5);
+    }
+  );
+
+  it(
+    'prevents Stage 1 window shrinking into unextracted gaps and escalates to Stage 2 when tail window falls in filtered ASS songs (Bubblegum Crisis Ep. 06 regression)',
+    { timeout: 15000 },
+    async () => {
+      const fmtSrt = (s: number): string => {
+        const totalMs = Math.round(s * 1000);
+        const ms = String(totalMs % 1000).padStart(3, '0');
+        const totalSec = Math.floor(totalMs / 1000);
+        const sec = String(totalSec % 60).padStart(2, '0');
+        const totalMin = Math.floor(totalSec / 60);
+        const min = String(totalMin % 60).padStart(2, '0');
+        const hr = String(Math.floor(totalMin / 3600)).padStart(2, '0');
+        return `${hr}:${min}:${sec},${ms}`;
+      };
+      const fmtAss = (s: number): string => {
+        const totalCs = Math.round(s * 100);
+        const cs = String(totalCs % 100).padStart(2, '0');
+        const totalSec = Math.floor(totalCs / 100);
+        const sec = String(totalSec % 60).padStart(2, '0');
+        const totalMin = Math.floor(totalSec / 60);
+        const min = String(totalMin % 60).padStart(2, '0');
+        const hr = String(Math.floor(totalMin / 60));
+        return `${hr}:${min}:${sec}.${cs}`;
+      };
+
+      interface CueEntry {
+        readonly start: number;
+        readonly end: number;
+        readonly style: 'bubble' | 'bubble song';
+        readonly text: string;
+      }
+
+      const entries: CueEntry[] = [];
+      let cursor = 32;
+      let idx = 0;
+      while (cursor < 2740) {
+        const gap = 3 + ((idx * 7 + (idx % 5) * 3) % 13);
+        const dur = 1.4 + ((idx * 3) % 5) * 0.4;
+        const start = cursor;
+        const end = Math.min(2755, cursor + dur);
+        entries.push({ start, end, style: 'bubble', text: `Dialogue line ${String(idx + 1)}` });
+        cursor += dur + gap;
+        idx += 1;
+      }
+      for (let s = 0; s < 15; s++) {
+        const start = 2790 + s * 11;
+        const end = start + 5;
+        entries.push({ start, end, style: 'bubble song', text: `Ending lyric ${String(s + 1)}` });
+      }
+
+      const spaSrt = entries
+        .map((e, i) => `${String(i + 1)}\n${fmtSrt(e.start)} --> ${fmtSrt(e.end)}\n${e.text}`)
+        .join('\n\n');
+      await fs.writeFile(spaPath, spaSrt, 'utf8');
+
+      const assHeader = [
+        '[Script Info]',
+        'ScriptType: v4.00+',
+        '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+      ].join('\n');
+      const buildAssLines = (subset: readonly CueEntry[]): string =>
+        subset
+          .map(
+            (e) => `Dialogue: 0,${fmtAss(e.start)},${fmtAss(e.end)},${e.style},,0,0,0,,${e.text}`
+          )
+          .join('\n');
+      const fullAss = `${assHeader}\n${buildAssLines(entries)}`;
+
+      mockExtractEmbeddedTextSubtitle.mockImplementation(
+        async (_videoPath: string, _streamIndex: number, windows?: readonly number[]) => {
+          if (!windows || windows.length === 0) {
+            return fullAss;
+          }
+          const sliced = entries.filter((e) =>
+            windows.some((w) => e.end >= Math.max(0, w - 15) && e.start <= w + 180)
+          );
+          return `${assHeader}\n${buildAssLines(sliced)}`;
+        }
+      );
+
+      const item = makeItem({
+        probe: {
+          ...makeItem().probe,
+          durationSeconds: 2977,
+          audioStreams: [
+            {
+              index: 1,
+              streamOrder: 0,
+              codecName: 'aac',
+              language: asIso639_2Code('jpn'),
+              channels: 2,
+              isDefault: true
+            }
+          ],
+          subtitleStreams: [
+            {
+              index: 3,
+              streamOrder: 0,
+              codecName: 'ass',
+              language: asIso639_2Code('jpn'),
+              isForced: true,
+              isHearingImpaired: false
+            }
+          ]
+        }
+      });
+
+      const res = await verifyItemSubtitleSync(item, config, db, { bypassCache: true });
+      expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(2);
+      expect(Array.isArray(mockExtractEmbeddedTextSubtitle.mock.calls[0]?.[2])).toBe(true);
+      expect(mockExtractEmbeddedTextSubtitle.mock.calls[1]?.[2]).toBeUndefined();
+      expect(res.report?.referenceSource).toBe('embedded_text');
+      expect(res.report?.classification).toBe('OK');
+      expect(res.report?.reviewWarning).toBeUndefined();
+      expect(res.report?.windows).toHaveLength(5);
+      for (const win of res.report?.windows ?? []) {
+        expect(win.corr).toBeGreaterThanOrEqual(0.7);
+        expect(Math.abs(win.lagSec)).toBeLessThanOrEqual(0.35);
+      }
     }
   );
 });

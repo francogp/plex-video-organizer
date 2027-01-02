@@ -14,6 +14,7 @@ import {
   SUBTITLE_SYNC_AUTO_REPAIR_AUDIO_MIN_CORR,
   SUBTITLE_SYNC_COARSE_STEP_MS,
   SUBTITLE_SYNC_FIND_BEST_MIN_CORR,
+  SUBTITLE_SYNC_MIN_WINDOW_CORR,
   SUBTITLE_SYNC_MIN_WINDOW_CUES,
   SUBTITLE_SYNC_WINDOW_SEC,
   SURROUND_MIN_CHANNELS
@@ -66,6 +67,7 @@ import {
   type ScanCacheDb,
   type SubtitleSyncCacheKey
 } from '../scanCacheDb.ts';
+import { decodeSubtitleBuffer } from './subtitleLanguageDetector.ts';
 import {
   getSubtitleProviderAuthMode,
   type SubtitleProviderRegistry
@@ -337,11 +339,15 @@ async function evaluateWindowedCueTier(
   if (cues1.length > 0 && !hasSparseWindows(cues1, windows)) {
     const report1 = evaluateSubtitleSyncAgainstReference(spaCues, cues1, {
       durationSeconds,
-      referenceSource
+      referenceSource,
+      isWindowedStage1: true
     });
+    const hasWeakStage1Window = report1.windows.some((w) => w.corr < SUBTITLE_SYNC_MIN_WINDOW_CORR);
     if (
       report1.classification !== 'LOW_CONFIDENCE' &&
-      report1.classification !== 'PIECEWISE_SYNC'
+      report1.classification !== 'PIECEWISE_SYNC' &&
+      !report1.reviewWarning &&
+      !hasWeakStage1Window
     ) {
       return { report: report1, refCues: cues1 };
     }
@@ -551,15 +557,85 @@ async function evaluateTier3Audio(
   };
 }
 
-async function runCascadeForCues(
-  item: ScannedItem,
-  videoPath: string,
-  spaCues: readonly SubtitleCue[],
-  options: VerifySubtitleSyncOptions
-): Promise<{
+const TIER4_TEXT_SIDE_EXTENSIONS: ReadonlySet<string> = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+const TIER4_ASS_EXTENSIONS: ReadonlySet<string> = new Set(['.ass', '.ssa']);
+
+interface Tier4EvalParams {
+  readonly item: ScannedItem;
+  readonly config: AppConfig;
+  readonly spaCues: readonly SubtitleCue[];
+  readonly durationSeconds: number;
+}
+
+async function evaluateTier4ExternalSidecar(params: Tier4EvalParams): Promise<{
+  readonly report: SubtitleSyncReport;
+  readonly cachedRef: CachedReference;
+} | null> {
+  const { item, config, spaCues, durationSeconds } = params;
+  const sidecars = item.externalSubtitles.filter((sub) => {
+    if (sub.isForced || sub.language === 'spa') {
+      return false;
+    }
+    const ext = (sub.extension || path.extname(sub.path)).toLowerCase();
+    return TIER4_TEXT_SIDE_EXTENSIONS.has(ext);
+  });
+  // Prioritize English sidecars before other non-Spanish external subtitles.
+  const ordered = sidecars.toSorted((a, b) => {
+    const aRank = a.language === 'eng' ? 0 : 1;
+    const bRank = b.language === 'eng' ? 0 : 1;
+    return aRank - bRank;
+  });
+
+  let best: {
+    readonly report: SubtitleSyncReport;
+    readonly cachedRef: CachedReference;
+  } | null = null;
+  for (const sidecar of ordered) {
+    try {
+      const readablePath = await resolveReadablePath(config, sidecar.path, sidecar.relativePath);
+      const rawBuf = await fs.readFile(readablePath);
+      const decoded = decodeSubtitleBuffer(rawBuf);
+      const ext = (sidecar.extension || path.extname(sidecar.path)).toLowerCase();
+      const cues = TIER4_ASS_EXTENSIONS.has(ext)
+        ? parseAssDialogCues(decoded)
+        : parseSrtDialogCues(decoded);
+      if (cues.length < 2) {
+        continue;
+      }
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, cues, {
+        durationSeconds,
+        referenceSource: 'external_eng_fallback'
+      });
+      const candidate = {
+        report,
+        cachedRef: { source: 'external_eng_fallback' as const, refData: cues }
+      };
+      if (report.classification === 'OK') {
+        return candidate;
+      }
+      if (!best || report.meanCorr > best.report.meanCorr) {
+        best = candidate;
+      }
+    } catch {
+      // Try next external sidecar candidate.
+    }
+  }
+  return best;
+}
+
+interface RunCascadeParams {
+  readonly item: ScannedItem;
+  readonly config: AppConfig;
+  readonly videoPath: string;
+  readonly spaCues: readonly SubtitleCue[];
+  readonly options: VerifySubtitleSyncOptions;
+}
+
+async function runCascadeForCues(params: RunCascadeParams): Promise<{
   readonly report: SubtitleSyncReport;
   readonly cachedRef?: CachedReference;
 }> {
+  const { item, config, videoPath, spaCues, options } = params;
   const durationSeconds = item.probe.durationSeconds;
   const windows = computeDialogueWindowStarts(spaCues, durationSeconds);
   const primaryLangs = buildPrimaryRefLanguages(item);
@@ -692,23 +768,14 @@ async function runCascadeForCues(
     }
   }
 
-  const engSub = item.externalSubtitles.find((s) => s.language === 'eng' && !s.isForced);
-  if (engSub) {
-    try {
-      const rawEng = await fs.readFile(engSub.path, 'utf8');
-      const engCues = parseSrtDialogCues(rawEng);
-      if (engCues.length >= 2) {
-        return {
-          report: evaluateSubtitleSyncAgainstReference(spaCues, engCues, {
-            durationSeconds,
-            referenceSource: 'external_eng_fallback'
-          }),
-          cachedRef: { source: 'external_eng_fallback', refData: engCues }
-        };
-      }
-    } catch {
-      // Fall through to Tier 3 diagnostic fallback or none.
-    }
+  const tier4Result = await evaluateTier4ExternalSidecar({
+    item,
+    config,
+    spaCues,
+    durationSeconds
+  });
+  if (tier4Result) {
+    return tier4Result;
   }
 
   if (fallbackTier3) {
@@ -1074,12 +1141,13 @@ export async function verifyItemSubtitleSync(
     'info',
     `Analyzing subtitle sync for ${item.fileName} (${String(spaCues.length)} cues)...`
   );
-  const { report: baseReport, cachedRef } = await runCascadeForCues(
+  const { report: baseReport, cachedRef } = await runCascadeForCues({
     item,
+    config,
     videoPath,
     spaCues,
     options
-  );
+  });
 
   // If an explicit Re-check found a real reference, clear stale manualVerified override.
   if (options.bypassCache && baseReport.referenceSource !== 'none' && manualVerified) {
@@ -1204,7 +1272,13 @@ export async function repairItemSubtitleSync(
     sourceRaw = await fs.readFile(readableSubPath, 'utf8');
   }
   const sourceCues = parseSrtDialogCues(sourceRaw);
-  const { report, cachedRef } = await runCascadeForCues(item, videoPath, sourceCues, {});
+  const { report, cachedRef } = await runCascadeForCues({
+    item,
+    config,
+    videoPath,
+    spaCues: sourceCues,
+    options: {}
+  });
   if (!isRepairableClassification(report.classification)) {
     throw new SubtitleSyncValidationError('Subtitle sync report is not repairable.');
   }
@@ -1330,7 +1404,7 @@ async function downloadAndEvaluateCandidate(
     });
     return { rawCandidate, report, cachedRef };
   }
-  const cascade = await runCascadeForCues(item, videoPath, spaCues, {});
+  const cascade = await runCascadeForCues({ item, config, videoPath, spaCues, options: {} });
   return {
     rawCandidate,
     report: cascade.report,

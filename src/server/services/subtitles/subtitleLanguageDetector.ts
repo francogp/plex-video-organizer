@@ -13,12 +13,31 @@ const ASS_DIALOGUE_PREFIX = 'dialogue:';
 const ASS_DIALOGUE_TEXT_FIELD_INDEX = 9;
 const BOM_UTF16_LE_FIRST = 0xff;
 const BOM_UTF16_LE_SECOND = 0xfe;
+const BOM_UTF16_BE_FIRST = 0xfe;
+const BOM_UTF16_BE_SECOND = 0xff;
+const BOM_UTF8_FIRST = 0xef;
+const BOM_UTF8_SECOND = 0xbb;
+const BOM_UTF8_THIRD = 0xbf;
 
-function decodeSubtitleBuffer(buf: Buffer): string {
+/** Decodes subtitle bytes supporting UTF-16LE/BE BOM, UTF-8 BOM/strict UTF-8, and windows-1252. */
+export function decodeSubtitleBuffer(buf: Buffer): string {
   if (buf.length >= 2 && buf[0] === BOM_UTF16_LE_FIRST && buf[1] === BOM_UTF16_LE_SECOND) {
-    return buf.subarray(2).toString('utf16le');
+    return new TextDecoder('utf-16le').decode(buf.subarray(2));
   }
-  return buf.toString('utf8').replace(/^\uFEFF/, '');
+  if (buf.length >= 2 && buf[0] === BOM_UTF16_BE_FIRST && buf[1] === BOM_UTF16_BE_SECOND) {
+    return new TextDecoder('utf-16be').decode(buf.subarray(2));
+  }
+  const hasUtf8Bom =
+    buf.length >= 3 &&
+    buf[0] === BOM_UTF8_FIRST &&
+    buf[1] === BOM_UTF8_SECOND &&
+    buf[2] === BOM_UTF8_THIRD;
+  const utf8Slice = hasUtf8Bom ? buf.subarray(3) : buf;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(utf8Slice);
+  } catch {
+    return new TextDecoder('windows-1252').decode(buf);
+  }
 }
 
 /** Strips cue indices, timestamps, ASS metadata, and formatting tags to isolate dialogue prose. */

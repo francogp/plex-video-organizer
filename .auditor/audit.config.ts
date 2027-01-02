@@ -45,6 +45,12 @@ export default defineAuditConfig({
   },
   coverage: {
     enabled: true,
+    exemptGlobs: [
+      {
+        glob: 'public/robots.txt',
+        reason: 'Static SEO asset served verbatim by Vite/production server for Lighthouse SEO 100'
+      }
+    ],
     acknowledgedDegradations: [
       {
         policy: 'scripts',

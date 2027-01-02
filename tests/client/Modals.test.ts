@@ -2036,4 +2036,73 @@ describe('Client Modals & App', () => {
     ).toBe(true);
     wrapper.unmount();
   });
+
+  it('TrackInspectorModal shows manualVerified checkbox for LOW_CONFIDENCE direct_audio_fc reports', async () => {
+    const item: ScannedItem = {
+      id: asItemId('item-lowconf'),
+      sourcePath: '/in/Armitage.mkv',
+      relativePath: 'Armitage.mkv',
+      fileName: 'Armitage.mkv',
+      mediaKind: 'movie',
+      category: 'animated-movies',
+      include: true,
+      parsedTitle: 'Armitage',
+      tags: [],
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 5400,
+        sizeBytes: 1_000_000,
+        bitrateBps: 1_000_000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: '/in/Armitage.spa.srt',
+          relativePath: 'Armitage.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            classification: 'LOW_CONFIDENCE',
+            confidencePercent: 18,
+            meanCorr: 0.08,
+            offsetSec: 0,
+            scaleFactor: 1,
+            maxMidResSec: 0,
+            referenceSource: 'direct_audio_fc',
+            windows: [],
+            repaired: false,
+            ignoredByUser: false,
+            checkedAt: '2027-01-02T00:00:00Z'
+          }
+        }
+      ],
+      candidates: [],
+      episodeOrder: 'aired',
+      warnings: [],
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: ['/in/Armitage.spa.srt'],
+        needsUserPrompt: false
+      }
+    };
+    const wrapper = mount(TrackInspectorModal, {
+      props: { item, mode: 'subtitles' }
+    });
+    const manualBox = wrapper.find<HTMLInputElement>('#sub-sync-manual-verified-checkbox');
+    expect(manualBox.exists()).toBe(true);
+    await manualBox.setValue(true);
+    await wrapper.find('#track-inspector-save-btn').trigger('click');
+    expect(
+      (wrapper.emitted('save')?.[0]?.[1] as { readonly manualVerified?: boolean } | undefined)
+        ?.manualVerified
+    ).toBe(true);
+    wrapper.unmount();
+  });
 });

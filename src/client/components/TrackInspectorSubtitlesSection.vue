@@ -460,7 +460,11 @@ async function handleMoveExternal(idx: number, delta: -1 | 1): Promise<void> {
           <span>Ignore sync warning (allow queue)</span>
         </label>
         <label
-          v-if="isUnverifiableNoReference(activeSpaReport) || activeSpaReport.manualVerified"
+          v-if="
+            isUnverifiableNoReference(activeSpaReport) ||
+            activeSpaReport.classification === 'LOW_CONFIDENCE' ||
+            activeSpaReport.manualVerified
+          "
           class="vo-sync-ignore-toggle"
         >
           <input

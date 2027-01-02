@@ -58,7 +58,10 @@ const REFERENCE_BADGES: Readonly<
   embedded_text: { label: 'TEXT', title: 'Verified against embedded text subtitle' },
   embedded_pgs: { label: 'PGS', title: 'Verified against embedded PGS subtitle' },
   direct_audio_fc: { label: 'AUDIO', title: 'Verified against audio vocal track' },
-  external_eng_fallback: { label: 'ENG SRT', title: 'Verified against external English SRT' },
+  external_eng_fallback: {
+    label: 'EXT SUB',
+    title: 'Verified against external sidecar subtitle'
+  },
   none: null
 };
 
@@ -265,7 +268,7 @@ const provenanceBadge = computed<string | null>(() => {
         title="Manually verified by user. Future sync checks are skipped."
       >
         <SubtitleSyncBars
-          :windows="props.summary.syncReport.windows"
+          :windows="[]"
           variant="compact"
           summary-text="Manually verified by user"
         />
