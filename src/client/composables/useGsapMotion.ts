@@ -36,8 +36,6 @@ const GANTT_STAGGER_SEC = 0.04;
 const SYNC_BAR_GROW_DURATION_SEC = 0.24;
 const SYNC_BAR_STAGGER_SEC = 0.035;
 const SYNC_BAR_START_OPACITY = 0.35;
-const BUTTON_HOVER_Y_PX = -2;
-const BUTTON_HOVER_SCALE = 1.03;
 const BUTTON_PRESS_SCALE = 0.94;
 const BUTTON_PRESS_Y_PX = 1;
 const BUTTON_PRESS_DURATION_SEC = 0.09;
@@ -637,20 +635,6 @@ export function useGsapMotion(rootRef: Ref<HTMLElement | null>): {
     const bindings: ReadonlyArray<
       readonly [keyof HTMLElementEventMap, string, gsap.TweenVars, boolean, boolean]
     > = [
-      [
-        'pointerover',
-        INTERACTIVE_TRIGGER_SELECTOR,
-        {
-          y: BUTTON_HOVER_Y_PX,
-          scale: BUTTON_HOVER_SCALE,
-          duration: INTERACTION_DURATION_SEC,
-          ease: 'power2.out',
-          overwrite: 'auto'
-        },
-        true,
-        true
-      ],
-      ['pointerout', INTERACTIVE_TRIGGER_SELECTOR, restoreTransform, true, true],
       [
         'pointerover',
         INTERACTIVE_ROW_SELECTOR,

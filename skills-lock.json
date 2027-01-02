@@ -1,33 +1,33 @@
 {
-  "version": 2,
   "skills": {
     "ffmpeg": {
-      "source": "digitalsamba/claude-code-video-toolkit",
-      "commit": "463f7be001e51cbb7f28f848cd323541acff8ad8",
-      "sourceType": "github",
+      "commit": "c7a709c411af65975ae53ca2b3bc43e2c703a11a",
+      "computedHash": "efdf2420dc6340589b0a02a72f1f5b3c7b998f63f13689bda225570b9a67f886",
       "skillPath": ".claude/skills/ffmpeg/SKILL.md",
-      "computedHash": "ff8e85c81bac9a0bc655b94893f06e60e34c42f3faa98ee60e2cdd51a0215013"
+      "source": "digitalsamba/claude-code-video-toolkit",
+      "sourceType": "github"
     },
     "ffmpeg-analyse-video": {
-      "source": "fabriqaai/ffmpeg-analyse-video-skill",
       "commit": "8d2e377419e34cece9b11213a711d57fdf109f06",
-      "sourceType": "github",
+      "computedHash": "b6f7ec2e2bfc7389fe75f8d21c87e19abe58a3adc864d731465a712b95654590",
       "skillPath": "SKILL.md",
-      "computedHash": "b6f7ec2e2bfc7389fe75f8d21c87e19abe58a3adc864d731465a712b95654590"
+      "source": "fabriqaai/ffmpeg-analyse-video-skill",
+      "sourceType": "github"
     },
     "nodejs-backend-patterns": {
-      "source": "wshobson/agents",
-      "commit": "c96b5f6552dba32e4492307493ee613581430715",
-      "sourceType": "github",
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "e1018eab8152033903575c1235a64b440c9ab9fac5176baebab2aab0e453adfa",
       "skillPath": "plugins/javascript-typescript/skills/nodejs-backend-patterns/SKILL.md",
-      "computedHash": "e478380e9c9d245d0c4caf6574d00934aca71fc62101e571262cdd26f958f4f1"
+      "source": "wshobson/agents",
+      "sourceType": "github"
     },
     "ui-craft-dense-dashboard": {
-      "source": "educlopez/ui-craft",
-      "commit": "57606b2c7d4c3f00deb9dff67826fe3057f38114",
-      "sourceType": "github",
+      "commit": "f322839494339066a22029bea87737fe7784e18d",
+      "computedHash": "ec997f6a677f63ce0501cd4a323da6ce5f6e77a30832c44b8efafc9513b36130",
       "skillPath": "skills/ui-craft-dense-dashboard/SKILL.md",
-      "computedHash": "966301437243347e91c0e74dc9d70638542b304e4c5184883d0a2b1b69b23ad3"
+      "source": "educlopez/ui-craft",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

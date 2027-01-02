@@ -5,7 +5,8 @@ import { hasEffectiveSpanishAudio } from '../../src/domain/spanishAudioDetector.
 import { needsSpanishSubtitles } from '../../src/domain/spanishSubtitlePolicy.ts';
 import {
   buildFilteredAudioTracks,
-  buildMergedTrackSelection
+  buildMergedTrackSelection,
+  forceAudioOrderOnItem
 } from '../../src/domain/trackSelection.ts';
 import {
   asIso639_2Code,
@@ -225,5 +226,95 @@ describe('buildFilteredAudioTracks', () => {
       skipAutoSubtitles: false
     };
     expect(buildMergedTrackSelection(target, clearTemplate).skipAutoSubtitles).toBe(false);
+  });
+
+  it('overrides original container default when forcePriorityDefault is true', () => {
+    const engAndJpn = [
+      makeAudioStream(0, 'eng', { isDefault: true }),
+      makeAudioStream(1, 'jpn', { isDefault: false })
+    ];
+    const order = ['spa', 'jpn', 'eng', 'zho', 'und'] as const;
+
+    // Default behavior preserves container default (`eng`)
+    const defaultTracks = buildFilteredAudioTracks(engAndJpn, order);
+    expect(defaultTracks.map((t) => ({ lang: t.language, def: t.isDefault }))).toEqual([
+      { lang: asIso639_2Code('eng'), def: true },
+      { lang: asIso639_2Code('jpn'), def: false }
+    ]);
+
+    // Force priority default selects `jpn` because `spa` is absent
+    const forcedJpn = buildFilteredAudioTracks(engAndJpn, order, { forcePriorityDefault: true });
+    expect(forcedJpn.map((t) => ({ lang: t.language, def: t.isDefault }))).toEqual([
+      { lang: asIso639_2Code('eng'), def: false },
+      { lang: asIso639_2Code('jpn'), def: true }
+    ]);
+
+    // With `spa` present (LatAm + Spain), LatAm `spa` becomes default and Spain `spa` is excluded
+    const withSpa = [
+      makeAudioStream(0, 'eng', { isDefault: true }),
+      makeAudioStream(1, 'jpn', { isDefault: false }),
+      makeAudioStream(2, 'spa', { isDefault: false, title: 'Spanish (Spain)' }),
+      makeAudioStream(3, 'spa', { isDefault: false, title: 'Spanish (Latin America)' })
+    ];
+    const forcedSpa = buildFilteredAudioTracks(withSpa, order, { forcePriorityDefault: true });
+    expect(
+      forcedSpa.map((t) => ({ order: t.streamOrder, include: t.include, def: t.isDefault }))
+    ).toEqual([
+      { order: 0, include: true, def: false },
+      { order: 1, include: true, def: false },
+      { order: 2, include: false, def: false },
+      { order: 3, include: true, def: true }
+    ]);
+  });
+
+  it('forceAudioOrderOnItem overrides audioFilterCustomized and returns same ref when already compliant', () => {
+    const item: ScannedItem = {
+      id: asItemId('force-1'),
+      sourcePath: '/input/Anime.S01E01.mkv',
+      relativePath: 'Anime.S01E01.mkv',
+      fileName: 'Anime.S01E01.mkv',
+      mediaKind: 'tv',
+      category: 'animated-series',
+      parsedTitle: 'Anime',
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 1024,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [
+          makeAudioStream(0, 'eng', { isDefault: true }),
+          makeAudioStream(1, 'jpn', { isDefault: false })
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true },
+          { streamOrder: 1, include: true, language: asIso639_2Code('jpn'), isDefault: false }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        audioFilterCustomized: true
+      },
+      warnings: []
+    };
+
+    const order = ['spa', 'jpn', 'eng', 'und'] as const;
+    const updated = forceAudioOrderOnItem(item, 'Anime.S01E01', order);
+    expect(updated).not.toBe(item);
+    expect(updated.trackSelection.audioFilterCustomized).toBe(false);
+    expect(updated.trackSelection.audioTracks.map((t) => t.isDefault)).toEqual([false, true]);
+
+    // Running again on the already-compliant item preserves referential equality
+    const unchanged = forceAudioOrderOnItem(updated, 'Anime.S01E01', order);
+    expect(unchanged).toBe(updated);
   });
 });

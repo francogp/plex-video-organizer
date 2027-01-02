@@ -14,7 +14,8 @@ export const PAL_TO_NTSC_FACTOR = 25.0 / (24000.0 / 1001.0);
 
 export const CREDIT_RX =
   /(argenteam|opensubtitles|subt[ií]tulos?\s+por|subtitled\s+by|synced\s+by|traducci[oó]n|www\.|http|best\s+watched|encoded\s+by|captioned\s+by|subdivx|tusubtitulo|addic7ed)/i;
-export const TS_LINE_RX = /^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})(.*)$/;
+export const TS_LINE_RX =
+  /^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})(.*)$/;
 
 export type SyncClassification = 'OK' | 'LINEAR_SYNC' | 'PIECEWISE_SYNC' | 'LOW_CONFIDENCE';
 export type WindowSlot = 'w0_start' | 'w1_25' | 'w2_50' | 'w3_75' | 'w4_end';

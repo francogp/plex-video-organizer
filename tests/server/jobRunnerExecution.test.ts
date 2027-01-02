@@ -2559,7 +2559,8 @@ describe('JobRunner execution pipeline', () => {
         await new Promise((r) => setTimeout(r, 10));
       }
 
-      expect(secondaryLookupCount).toBe(1);
+      // Dual TVDB + TVmaze fallback search already returns the TVmaze title upfront, avoiding an extra lookupSeriesByTvdbId call.
+      expect(secondaryLookupCount).toBe(0);
       const scannedItems = runner.getState().items;
       expect(scannedItems).toHaveLength(2);
       for (const item of scannedItems) {

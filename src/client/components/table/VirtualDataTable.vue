@@ -6,6 +6,7 @@ import { useTableColumns } from './useTableColumns.js';
 import { useTableVirtualizer } from './useTableVirtualizer.js';
 
 const KEYBOARD_RESIZE_STEP_PX = 16;
+const MAX_COLUMN_WIDTH_PX = 960;
 
 const props = withDefaults(
   defineProps<{
@@ -269,6 +270,9 @@ defineExpose({
                 role="separator"
                 tabindex="0"
                 aria-orientation="vertical"
+                :aria-valuenow="Math.round(resolveEffectiveWidth(col))"
+                :aria-valuemin="col.minWidthPx"
+                :aria-valuemax="MAX_COLUMN_WIDTH_PX"
                 :aria-label="`Resize ${col.label} column`"
                 @pointerdown.stop.prevent="startResize(col.id, $event.clientX)"
                 @keydown.left.prevent="nudgeColumnWidth(col.id, -KEYBOARD_RESIZE_STEP_PX)"
@@ -342,6 +346,7 @@ defineExpose({
   border: 1px solid var(--vo-border);
   border-radius: var(--vo-radius-md);
   background: var(--vo-surface);
+  min-block-size: 520px;
   overflow: clip;
 }
 

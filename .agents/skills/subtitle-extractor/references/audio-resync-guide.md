@@ -71,7 +71,7 @@ When there is **no second video release** (only a single MKV folder with desynce
 ### Why Embedded-Subtitle Cadence Works
 
 - Speech timing (when someone starts and stops speaking) is language-independent.
-- Converting both the external `.srt` and the synced embedded `.srt` (filtering out fansub credit cues) into 20 ms binary speech-activity signals (`1` during cues, `0` during silence) and cross-correlating **5 × 180-second windows** (`start`, `25%`, `50%`, `75%`, `end` across `-30 s..+120 s` lag) detects both missing opening recaps (*"Previously on..."*, typically +50–65 s) and mid-episode Uncut/Extended differences.
+- Converting both the external `.srt` and the synced embedded `.srt` (filtering out fansub credit cues) into 20 ms binary speech-activity signals (`1` during cues, `0` during silence) and cross-correlating **5 × 180-second windows** (`start`, `25%`, `50%`, `75%`, `end` across `-30 s..+120 s` lag) detects both missing opening recaps (_"Previously on..."_, typically +50–65 s) and mid-episode Uncut/Extended differences.
 - Filter anchors to `r >= 0.55` and apply piecewise-linear interpolation.
 
 ### Center-Channel (`FC`) Audio Validation for 5.1 Tracks

@@ -202,37 +202,39 @@ onBeforeUnmount(() => {
       >
         <span class="vo-lang-chip__rank">{{ idx + 1 }}</span>
         <span>{{ lang }}</span>
-        <button
-          :id="`${searchInputId}-move-left-${lang}`"
-          type="button"
-          class="vo-lang-chip__btn"
-          :disabled="Boolean(props.disabled) || idx === 0"
-          :aria-label="`Move ${lang} earlier`"
-          @click="moveLanguage(idx, -1)"
-        >
-          ‹
-        </button>
-        <button
-          :id="`${searchInputId}-move-right-${lang}`"
-          type="button"
-          class="vo-lang-chip__btn"
-          :disabled="Boolean(props.disabled) || idx === props.languages.length - 1"
-          :aria-label="`Move ${lang} later`"
-          @click="moveLanguage(idx, 1)"
-        >
-          ›
-        </button>
-        <button
-          v-if="canRemove(lang)"
-          :id="`${searchInputId}-remove-${lang}`"
-          type="button"
-          class="vo-lang-chip__btn vo-lang-chip__btn--remove"
-          :disabled="Boolean(props.disabled)"
-          :aria-label="`Remove ${lang}`"
-          @click="removeLanguage(lang)"
-        >
-          ×
-        </button>
+        <span class="vo-lang-chip__actions">
+          <button
+            :id="`${searchInputId}-move-left-${lang}`"
+            type="button"
+            class="vo-lang-chip__btn"
+            :disabled="Boolean(props.disabled) || idx === 0"
+            :aria-label="`Move ${lang} earlier`"
+            @click="moveLanguage(idx, -1)"
+          >
+            ‹
+          </button>
+          <button
+            :id="`${searchInputId}-move-right-${lang}`"
+            type="button"
+            class="vo-lang-chip__btn"
+            :disabled="Boolean(props.disabled) || idx === props.languages.length - 1"
+            :aria-label="`Move ${lang} later`"
+            @click="moveLanguage(idx, 1)"
+          >
+            ›
+          </button>
+          <button
+            v-if="canRemove(lang)"
+            :id="`${searchInputId}-remove-${lang}`"
+            type="button"
+            class="vo-lang-chip__btn vo-lang-chip__btn--remove"
+            :disabled="Boolean(props.disabled)"
+            :aria-label="`Remove ${lang}`"
+            @click="removeLanguage(lang)"
+          >
+            ×
+          </button>
+        </span>
       </span>
       <div v-if="availableExtraLanguages.length > 0" ref="pickerRef" class="vo-lang-picker">
         <button
@@ -301,13 +303,19 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--vo-space-2);
-  padding: var(--vo-space-1) var(--vo-space-3);
+  padding: 4px var(--vo-space-3);
+
+  @media (width >= 1024px) {
+    flex-wrap: nowrap;
+  }
 }
 
 .vo-lang-bar__label {
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
   font-weight: var(--vo-weight-semibold);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .vo-lang-bar__chips {
@@ -321,11 +329,18 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--vo-space-1);
-  padding: 2px var(--vo-space-2);
+  padding: 0 2px 0 var(--vo-space-2);
   border: 1px solid var(--vo-border);
   border-radius: var(--vo-radius-sm);
   background: color-mix(in oklch, var(--vo-accent) 8%, var(--vo-surface));
   font-size: var(--vo-text-xs);
+  block-size: 26px;
+}
+
+.vo-lang-chip__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
 }
 
 .vo-lang-chip__rank {
@@ -333,10 +348,16 @@ onBeforeUnmount(() => {
 }
 
 .vo-lang-chip__btn {
-  padding: 0 3px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  padding: 0;
   border: none;
+  border-radius: var(--vo-radius-sm);
   background: transparent;
   color: var(--vo-text-muted);
+  inline-size: 24px;
+  block-size: 24px;
   cursor: pointer;
 
   &:disabled {
@@ -358,12 +379,16 @@ onBeforeUnmount(() => {
 }
 
 .vo-lang-bar__add-btn {
-  padding: 2px var(--vo-space-2);
+  display: inline-flex;
+  align-items: center;
   border: 1px dashed var(--vo-border);
   border-radius: var(--vo-radius-sm);
   background: var(--vo-surface);
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
+  padding-block: 0;
+  padding-inline: var(--vo-space-2);
+  block-size: 26px;
   cursor: pointer;
 
   &:hover:not(:disabled) {

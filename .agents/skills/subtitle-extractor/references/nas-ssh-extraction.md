@@ -12,11 +12,11 @@ ssh -o BatchMode=yes -o ConnectTimeout=8 nas-host "uname -a; which ffmpeg ffprob
 
 Common NAS share root paths:
 
-| NAS Platform | Typical Share Path |
-| :--- | :--- |
-| **QNAP** | `/share/Media/...` (symlink to `CACHEDEV1_DATA/Media/...`) |
-| **Synology** | `/volume1/<share>/...` |
-| **TrueNAS / Unraid** | `/mnt/<pool>/<dataset>/...` or `/mnt/user/<share>/...` |
+| NAS Platform         | Typical Share Path                                         |
+| :------------------- | :--------------------------------------------------------- |
+| **QNAP**             | `/share/Media/...` (symlink to `CACHEDEV1_DATA/Media/...`) |
+| **Synology**         | `/volume1/<share>/...`                                     |
+| **TrueNAS / Unraid** | `/mnt/<pool>/<dataset>/...` or `/mnt/user/<share>/...`     |
 
 Verify the exact target folder on the NAS:
 
@@ -68,26 +68,26 @@ scp nas-host:/tmp/out.tar.gz .\out.tar.gz
 
 [scripts/nas-extract-subtitles.sh](../scripts/nas-extract-subtitles.sh) is parameterized via environment variables:
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `ROOT` | *(required)* | Source directory on the NAS |
-| `OUT_DIR` | *(empty)* | Optional flat output directory (e.g. `/tmp/ref-subs`); when empty, writes alongside each video |
-| `FFMPEG` | `/usr/bin/ffmpeg` | Path to `ffmpeg` binary on the NAS |
-| `LANG_PRIMARY` | `spa` | Primary ISO 639-2 language tag |
-| `LANG_FALLBACK` | `es` | Fallback language tag (skipped when equal to `LANG_PRIMARY`) |
-| `SUFFIX` | `.spa.srt` | Output filename suffix |
-| `CODEC_MODE` | `copy` | `copy` for `subrip`, or `srt` to transcode other text subtitle codecs |
-| `CONCURRENCY` | `2` | Worker count (`2` for spinning HDDs, `4` for SSD/NVMe) |
+| Variable        | Default           | Purpose                                                                                        |
+| :-------------- | :---------------- | :--------------------------------------------------------------------------------------------- |
+| `ROOT`          | _(required)_      | Source directory on the NAS                                                                    |
+| `OUT_DIR`       | _(empty)_         | Optional flat output directory (e.g. `/tmp/ref-subs`); when empty, writes alongside each video |
+| `FFMPEG`        | `/usr/bin/ffmpeg` | Path to `ffmpeg` binary on the NAS                                                             |
+| `LANG_PRIMARY`  | `spa`             | Primary ISO 639-2 language tag                                                                 |
+| `LANG_FALLBACK` | `es`              | Fallback language tag (skipped when equal to `LANG_PRIMARY`)                                   |
+| `SUFFIX`        | `.spa.srt`        | Output filename suffix                                                                         |
+| `CODEC_MODE`    | `copy`            | `copy` for `subrip`, or `srt` to transcode other text subtitle codecs                          |
+| `CONCURRENCY`   | `2`               | Worker count (`2` for spinning HDDs, `4` for SSD/NVMe)                                         |
 
 ## 7. Troubleshooting
 
-| Symptom | Cause | Fix |
-| :--- | :--- | :--- |
-| `bash: line 1: \ufeffset: command not found` | PowerShell added UTF-8 BOM / CRLF | Pipe BOM-free LF script via `cmd /c "type script.sh \| ssh nas-host bash -s"` |
-| `xargs: invalid option -- 'P'` / `sort: invalid option -- 'z'` | BusyBox lacks GNU `-P` / `-z` | Use [scripts/nas-extract-subtitles.sh](../scripts/nas-extract-subtitles.sh) (uses `jobs -rp`) |
-| `Trailing garbage after stream specifier: 0` | FFmpeg 8 rejects `:0` after `:m:language:spa` | Use `-map 0:s:m:language:spa` without `:0` |
-| `sh: -c: syntax error near unexpected token '('` | Unquoted spaces/parentheses in inline `ssh` command | Pass script via `bash -s` and quote `"$f"` everywhere |
-| Very slow SMB throughput (~20 MB/s) | Reading full MKVs over SMB from client PC | Run directly on NAS via SSH; use `CONCURRENCY=2` on HDDs |
-| Fake `.mkv` files under `.@__thumb` on QNAP | QNAP Multimedia Console creates thumbnail caches with `.mkv` names | Always prune `.@__thumb` in `find`: `-path '*/.@__thumb*' -prune -o` |
-| `tar.exe: Unrecognized archive format` / `base64: invalid input` | PowerShell pipeline mangles binary `tar` stdout; QNAP BusyBox `base64 -d` rejects PowerShell strings | Upload `.sh` scripts (`sed -i 's/\r$//'`) and transfer `.tar.gz` archives via `scp` |
-| `Unknown encoder 'srt'` on QNAP `/usr/bin/ffmpeg` | Stripped NAS build lacks SubRip encoder | Extract raw `.ass`/`.vtt` on NAS with `-c:s copy`, download `.tar.gz` via `scp`, convert to `.srt` locally |
+| Symptom                                                          | Cause                                                                                                | Fix                                                                                                        |
+| :--------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
+| `bash: line 1: \ufeffset: command not found`                     | PowerShell added UTF-8 BOM / CRLF                                                                    | Pipe BOM-free LF script via `cmd /c "type script.sh \| ssh nas-host bash -s"`                              |
+| `xargs: invalid option -- 'P'` / `sort: invalid option -- 'z'`   | BusyBox lacks GNU `-P` / `-z`                                                                        | Use [scripts/nas-extract-subtitles.sh](../scripts/nas-extract-subtitles.sh) (uses `jobs -rp`)              |
+| `Trailing garbage after stream specifier: 0`                     | FFmpeg 8 rejects `:0` after `:m:language:spa`                                                        | Use `-map 0:s:m:language:spa` without `:0`                                                                 |
+| `sh: -c: syntax error near unexpected token '('`                 | Unquoted spaces/parentheses in inline `ssh` command                                                  | Pass script via `bash -s` and quote `"$f"` everywhere                                                      |
+| Very slow SMB throughput (~20 MB/s)                              | Reading full MKVs over SMB from client PC                                                            | Run directly on NAS via SSH; use `CONCURRENCY=2` on HDDs                                                   |
+| Fake `.mkv` files under `.@__thumb` on QNAP                      | QNAP Multimedia Console creates thumbnail caches with `.mkv` names                                   | Always prune `.@__thumb` in `find`: `-path '*/.@__thumb*' -prune -o`                                       |
+| `tar.exe: Unrecognized archive format` / `base64: invalid input` | PowerShell pipeline mangles binary `tar` stdout; QNAP BusyBox `base64 -d` rejects PowerShell strings | Upload `.sh` scripts (`sed -i 's/\r$//'`) and transfer `.tar.gz` archives via `scp`                        |
+| `Unknown encoder 'srt'` on QNAP `/usr/bin/ffmpeg`                | Stripped NAS build lacks SubRip encoder                                                              | Extract raw `.ass`/`.vtt` on NAS with `-c:s copy`, download `.tar.gz` via `scp`, convert to `.srt` locally |

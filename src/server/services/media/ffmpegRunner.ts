@@ -1368,16 +1368,24 @@ async function runWindowedFfmpegSubtitleExtract(
   return chunks.join(joiner);
 }
 
-/** Extracts an embedded text subtitle stream (all or 5 pre-rolled windows) as SRT text. */
+const EMBEDDED_TEXT_SUBTITLE_FORMATS = ['srt', 'ass'] as const;
+export type EmbeddedTextSubtitleFormat = (typeof EMBEDDED_TEXT_SUBTITLE_FORMATS)[number];
+
+/** Extracts an embedded text subtitle stream (all or 5 pre-rolled windows) as SRT or native ASS text. */
 export async function extractEmbeddedTextSubtitle(
   inputPath: string,
   streamIndex: number,
   windows?: readonly number[],
-  registerChild?: (child: ChildProcess | null) => void
+  registerChild?: (child: ChildProcess | null) => void,
+  outputFormat: EmbeddedTextSubtitleFormat = 'srt'
 ): Promise<string> {
+  const codecArgs =
+    outputFormat === 'ass'
+      ? (['-c:s', 'copy', '-f', 'ass', 'pipe:1'] as const)
+      : (['-c:s', 'srt', '-f', 'srt', 'pipe:1'] as const);
   if (!windows || windows.length === 0) {
     const buf = await spawnFfmpegStdout(
-      ['-i', inputPath, '-map', `0:${String(streamIndex)}`, '-c:s', 'srt', '-f', 'srt', 'pipe:1'],
+      ['-i', inputPath, '-map', `0:${String(streamIndex)}`, ...codecArgs],
       registerChild
     );
     return buf.toString('utf8');
@@ -1386,7 +1394,7 @@ export async function extractEmbeddedTextSubtitle(
     inputPath,
     streamIndex,
     windows,
-    ['-c:s', 'srt', '-f', 'srt', 'pipe:1'],
+    codecArgs,
     '\n\n',
     registerChild
   );

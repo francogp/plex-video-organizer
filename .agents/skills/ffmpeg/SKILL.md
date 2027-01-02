@@ -102,6 +102,10 @@ ffmpeg -i input.mp4 -filter_complex "[0:v]setpts=2.0*PTS[v];[0:a]atempo=0.5[a]" 
 ffmpeg -i input.mp4 -filter:v "setpts=0.5*PTS" -an output.mp4
 ```
 
+A half-speed replay cut from the middle of a clip can end on the wrong repeated frame. Take one source frame more than you show,
+then trim it off at the end. For frames 60 to 131 shown twice each at 30 fps:
+`trim=start_frame=60:end_frame=133,settb=1/30,setpts=2*N,fps=30,trim=end_frame=144`. Look at the last frames. Other speeds were not tried.
+
 ### Concatenate Videos
 
 ```bash
@@ -116,6 +120,23 @@ ffmpeg -f concat -safe 0 -i list.txt -c copy output.mp4
 # Concatenate with re-encoding (different sources)
 ffmpeg -f concat -safe 0 -i list.txt -c:v libx264 -c:a aac output.mp4
 ```
+
+`-c copy` needs more than the same codec and size: every part must also have the same pixel format, colour range
+and frame rate. A phone or screen clip is often full range (`yuvj420p`, BT.601), and joined to limited-range parts
+the file changes range in the middle with no warning. Probe each part, not the joined file, whose stream reports
+the first part only:
+
+```bash
+ffprobe -v error -select_streams v:0 \
+  -show_entries stream=pix_fmt,color_range,color_space,color_primaries,color_transfer,r_frame_rate part.mp4
+
+# Bring a full-range BT.601 clip to limited-range BT.709 before the join
+ffmpeg -i phone.mp4 -vf "scale=in_range=pc:out_range=tv:in_color_matrix=bt601:out_color_matrix=bt709,format=yuv420p,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709" \
+  -c:v libx264 -crf 18 -c:a copy phone_tv.mp4
+```
+
+Set the tags with `setparams`: the `-color_primaries` and `-color_trc` output options left them unknown in a test
+on FFmpeg 9.0.2. What a long film taught about joins is in `docs/blender/sets.md` ("A film in this room").
 
 ### Add Fade In/Out
 
@@ -416,6 +437,8 @@ ffmpeg -v error -i input.mp4 -f null - 2>&1 | head -20
 | "height not divisible by 2" | Odd dimensions | Add scale filter with trunc |
 | "encoder not found" | Missing codec | Install FFmpeg with full codecs |
 | Output 0 bytes | Silent failure | Check full ffmpeg output for errors |
+| `Unable to parse "d" option value ".04"` | A duration in a filter with no leading zero | Write `0.04`; format numbers with `f"{x:.3f}"` |
+| Ducked music stops when the voice ends | `sidechaincompress` ends with its shorter input | Pad the voice to the full length first: `apad=whole_dur=60` |
 
 ---
 
@@ -427,6 +450,6 @@ If this skill is missing information or could be improved:
 - **Found an error?** Let me know what's wrong
 - **Want to contribute?** I can help you:
   1. Update this skill with improvements
-  2. Create a PR to github.com/digitalsamba/claude-code-video-toolkit
+  2. Create a PR to github.com/digitalsamba/agent-video-toolkit
 
 Just say "improve this skill" and I'll guide you through updating `.claude/skills/ffmpeg/SKILL.md`.

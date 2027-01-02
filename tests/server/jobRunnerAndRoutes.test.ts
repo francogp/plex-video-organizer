@@ -16,6 +16,7 @@ import {
 } from '../../src/domain/types.ts';
 import { loadConfig } from '../../src/server/config.ts';
 import { createRequestHandler } from '../../src/server/routes.ts';
+import { computeFastFileFingerprint } from '../../src/server/services/fileFingerprint.ts';
 import { JobRunner, LockConflictError } from '../../src/server/services/jobRunner.ts';
 import { openScanCacheDb } from '../../src/server/services/scanCacheDb.ts';
 
@@ -1715,6 +1716,344 @@ describe('JobRunner & HTTP routes', () => {
       expect(unlocked.phase).toBe('READY');
     } finally {
       await runner.unlock(cid, true);
+    }
+  });
+
+  it('forces audio language priority order only on selected queued items via POST /api/queue/force-audio-order', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-force-audio-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    const outputDir = path.join(tmpDir, 'output');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true });
+
+    const mediaPath1 = path.join(inputDir, 'Show.S01E01.mkv');
+    const mediaPath2 = path.join(inputDir, 'Show.S01E02.mkv');
+    await fs.writeFile(mediaPath1, 'fake-mkv');
+    await fs.writeFile(mediaPath2, 'fake-mkv');
+
+    const makeItem = (id: string, fileName: string, sourcePath: string): ScannedItem => ({
+      id: asItemId(id),
+      sourcePath,
+      relativePath: fileName,
+      fileName,
+      mediaKind: 'tv',
+      category: 'animated-series',
+      parsedTitle: 'Show',
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 100,
+        sizeBytes: 1024,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [
+          {
+            index: 0,
+            streamOrder: 0,
+            codecName: 'ac3',
+            language: asIso639_2Code('eng'),
+            channels: 2,
+            isDefault: true
+          },
+          {
+            index: 1,
+            streamOrder: 1,
+            codecName: 'ac3',
+            language: asIso639_2Code('jpn'),
+            channels: 2,
+            isDefault: false
+          }
+        ],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: true },
+          { streamOrder: 1, include: true, language: asIso639_2Code('jpn'), isDefault: false }
+        ],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        audioFilterCustomized: true
+      },
+      warnings: []
+    });
+
+    const item1 = makeItem('force-audio-1', 'Show.S01E01.mkv', mediaPath1);
+    const item2 = makeItem('force-audio-2', 'Show.S01E02.mkv', mediaPath2);
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outputDir,
+      OUTPUT_DOCUMENTARIES_DIR: outputDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputDir,
+      OUTPUT_TV_SHOWS_DIR: outputDir,
+      OUTPUT_ANIMATED_SERIES_DIR: outputDir
+    });
+    const db = await openScanCacheDb(configDir);
+    db.saveQueueState(2, [item1, item2]);
+    db.close();
+
+    const runner = new JobRunner(cfg);
+    await runner.init();
+    const server = http.createServer(createRequestHandler(runner, tmpDir));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${String(port)}`;
+
+      const prefRes = await fetch(`${baseUrl}/api/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audioPreferredLanguages: ['spa', 'jpn', 'eng', 'und'] })
+      });
+      expect(prefRes.status).toBe(200);
+      const prefState = (await prefRes.json()) as {
+        readonly revision: number;
+        readonly items: readonly ScannedItem[];
+      };
+      // Customized items are untouched by preference change alone
+      expect(prefState.items[0]?.trackSelection.audioTracks[0]?.isDefault).toBe(true);
+      expect(prefState.items[1]?.trackSelection.audioTracks[0]?.isDefault).toBe(true);
+
+      // Empty itemIds is rejected with 400
+      const badForceRes = await fetch(`${baseUrl}/api/queue/force-audio-order`, {
+        method: 'POST',
+        headers: { 'X-Client-Id': 'client-force:1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: prefState.revision, itemIds: [] })
+      });
+      expect(badForceRes.status).toBe(400);
+
+      // Only item 1 is selected; item 2 remains unchanged
+      const forceRes = await fetch(`${baseUrl}/api/queue/force-audio-order`, {
+        method: 'POST',
+        headers: { 'X-Client-Id': 'client-force:1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: prefState.revision, itemIds: ['force-audio-1'] })
+      });
+      expect(forceRes.status).toBe(200);
+      const forcedState = (await forceRes.json()) as {
+        readonly revision: number;
+        readonly items: readonly ScannedItem[];
+      };
+      expect(forcedState.revision).toBe(prefState.revision + 1);
+      expect(forcedState.items[0]?.trackSelection.audioFilterCustomized).toBe(false);
+      expect(
+        forcedState.items[0]?.trackSelection.audioTracks.map((t) => ({
+          lang: t.language,
+          isDefault: t.isDefault
+        }))
+      ).toEqual([
+        { lang: 'eng', isDefault: false },
+        { lang: 'jpn', isDefault: true }
+      ]);
+      expect(forcedState.items[1]?.trackSelection.audioFilterCustomized).toBe(true);
+      expect(forcedState.items[1]?.trackSelection.audioTracks[0]?.isDefault).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists contentHash on overrides and writes/clears hash sync flags across patchItem, flag toggles, and downloadItemSubtitle', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-runner-hash-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    const outputDir = path.join(tmpDir, 'output');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.mkdir(outputDir, { recursive: true });
+
+    const videoPath = path.join(inputDir, 'HashMovie (2024).mkv');
+    const srtPath = path.join(inputDir, 'HashMovie (2024).spa.srt');
+    await fs.writeFile(videoPath, 'unique-video-payload-for-jobrunner-hash-test');
+    await fs.writeFile(srtPath, '1\n00:00:01,000 --> 00:00:02,000\nViejo\n');
+
+    const expectedVideoFp = await computeFastFileFingerprint(videoPath);
+    const expectedOldSubFp = await computeFastFileFingerprint(srtPath);
+    expect(expectedVideoFp?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(expectedOldSubFp?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const item: ScannedItem = {
+      id: asItemId('hash-item-1'),
+      sourcePath: videoPath,
+      relativePath: 'HashMovie (2024).mkv',
+      fileName: 'HashMovie (2024).mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      parsedTitle: 'HashMovie',
+      parsedYear: 2024,
+      include: true,
+      tags: [],
+      episodeOrder: 'aired',
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 120,
+        sizeBytes: 1024,
+        bitrateBps: 500_000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: srtPath,
+          relativePath: 'HashMovie (2024).spa.srt',
+          language: asIso639_2Code('spa'),
+          extension: '.srt',
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ],
+      candidates: [],
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [srtPath],
+        needsUserPrompt: false
+      },
+      warnings: []
+    };
+
+    const cfg = loadConfig({
+      CONFIG_DIR: configDir,
+      INPUT_DIR: inputDir,
+      OUTPUT_MOVIES_DIR: outputDir,
+      OUTPUT_DOCUMENTARIES_DIR: outputDir,
+      OUTPUT_ANIMATED_MOVIES_DIR: outputDir,
+      OUTPUT_TV_SHOWS_DIR: outputDir,
+      OUTPUT_ANIMATED_SERIES_DIR: outputDir
+    });
+    const seedDb = await openScanCacheDb(configDir);
+    seedDb.saveQueueState(1, [item]);
+    seedDb.close();
+
+    const runner = new JobRunner(cfg, {
+      downloadSubtitle: async () => {
+        await fs.writeFile(srtPath, '1\n00:00:01,000 --> 00:00:02,000\nNuevo subtitulo\n');
+        return {
+          path: srtPath,
+          relativePath: 'HashMovie (2024).spa.srt',
+          language: asIso639_2Code('spa'),
+          extension: '.srt',
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        };
+      }
+    });
+    try {
+      await runner.init();
+      const clientId = asClientId('client-hash:1');
+
+      // patchItem pre-resolves and persists contentHash on both track and manual overrides
+      const patched = await runner.patchItem(clientId, runner.getState().revision, item.id, {
+        include: false,
+        trackSelection: {
+          ...item.trackSelection,
+          audioFilterCustomized: true
+        }
+      });
+      const db1 = await openScanCacheDb(configDir);
+      try {
+        expect(db1.getAllItemTrackOverrides().get('HashMovie (2024).mkv')?.contentHash).toBe(
+          expectedVideoFp!.contentHash
+        );
+        expect(db1.getAllItemManualOverrides().get('HashMovie (2024).mkv')?.contentHash).toBe(
+          expectedVideoFp!.contentHash
+        );
+      } finally {
+        db1.close();
+      }
+
+      // Flag toggles persist hash:<subContentHash>:<sizeBytes> keys reusable from moved path
+      await runner.setItemSubtitleSyncIgnored(clientId, patched.revision, item.id, true);
+      await runner.setItemSubtitleSyncManualVerified(
+        clientId,
+        runner.getState().revision,
+        item.id,
+        true
+      );
+      const db2 = await openScanCacheDb(configDir);
+      try {
+        expect(
+          db2.getSubtitleSyncOverride(
+            'input',
+            'Moved/HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes,
+            expectedOldSubFp!.contentHash
+          )
+        ).toBe(true);
+        expect(
+          db2.getSubtitleSyncManualVerified(
+            'input',
+            'Moved/HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes,
+            expectedOldSubFp!.contentHash
+          )
+        ).toBe(true);
+      } finally {
+        db2.close();
+      }
+
+      // downloadItemSubtitle pre-captures preSubFp before overwriting and clears both path & hash flags
+      await runner.downloadItemSubtitle(clientId, runner.getState().revision, item.id, {
+        id: 'cand-dl',
+        provider: 'gestdown',
+        releaseName: 'HashMovie.spa.srt',
+        language: asIso639_2Code('spa'),
+        variant: 'latam',
+        score: 99,
+        hashMatch: false,
+        downloadUrl: 'https://example.invalid/new.srt'
+      });
+      const db3 = await openScanCacheDb(configDir);
+      try {
+        expect(
+          db3.getSubtitleSyncOverride(
+            'input',
+            'HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes
+          )
+        ).toBe(false);
+        expect(
+          db3.getSubtitleSyncOverride(
+            'input',
+            'Moved/HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes,
+            expectedOldSubFp!.contentHash
+          )
+        ).toBe(false);
+        expect(
+          db3.getSubtitleSyncManualVerified(
+            'input',
+            'HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes
+          )
+        ).toBe(false);
+        expect(
+          db3.getSubtitleSyncManualVerified(
+            'input',
+            'Moved/HashMovie (2024).spa.srt',
+            expectedOldSubFp!.sizeBytes,
+            expectedOldSubFp!.contentHash
+          )
+        ).toBe(false);
+      } finally {
+        db3.close();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

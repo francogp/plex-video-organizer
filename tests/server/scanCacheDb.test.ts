@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Database } from 'node:sqlite';
 
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 import { SCAN_CACHE_RETENTION_MS } from '../../src/domain/constants.ts';
 import {
@@ -13,6 +13,7 @@ import {
   type AudioTrackAnalysis,
   type MediaProbeSummary
 } from '../../src/domain/types.ts';
+import { computeFastFileFingerprint } from '../../src/server/services/fileFingerprint.ts';
 import { openScanCacheDb } from '../../src/server/services/scanCacheDb.ts';
 import {
   enrichItemsWithAudioAnalysis,
@@ -52,7 +53,7 @@ describe('scanCacheDb (node:sqlite)', () => {
   it('initializes versioned STRICT tables in-memory, supports upsert/touch, and prunes expired rows', async () => {
     const db = await openScanCacheDb('', ':memory:');
     try {
-      expect(db.getDbVersion()).toBe('20261214223000_add_manual_overrides_column');
+      expect(db.getDbVersion()).toBe('20270101223500_add_content_hash_scan_cache_indexes');
 
       const t0 = 1_700_000_000_000;
       db.setProbe(
@@ -464,6 +465,355 @@ describe('scanCacheDb (node:sqlite)', () => {
       expect(db.getAllAutoDownloadedSubtitles().size).toBe(0);
     } finally {
       db.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates legacy schema forward-only, supports content-hash Tier 2 hits, COALESCE, sizeBytes > 0 guard, and hash sync flags', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-cache-hash-'));
+    try {
+      const dbFile = path.join(tmpDir, 'legacy.sqlite');
+      // Create legacy DB stopped right before 20270101223500_add_content_hash_scan_cache_indexes
+      const legacy = new Database(dbFile);
+      legacy.exec(`
+        CREATE TABLE _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE probe_cache (cache_key TEXT PRIMARY KEY, relative_path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE audio_cache (cache_key TEXT PRIMARY KEY, relative_path TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE item_track_overrides (relative_path TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, track_selection_json TEXT NOT NULL, manual_overrides_json TEXT, updated_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE subtitle_sync_cache (sub_storage_scope TEXT NOT NULL CHECK (sub_storage_scope IN ('input','config')), sub_relative_path TEXT NOT NULL, sub_size_bytes INTEGER NOT NULL, sub_mtime_ms INTEGER NOT NULL, video_size_bytes INTEGER NOT NULL, video_mtime_ms INTEGER NOT NULL, algo_version INTEGER NOT NULL, report_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (sub_storage_scope, sub_relative_path, sub_size_bytes, sub_mtime_ms, video_size_bytes, video_mtime_ms, algo_version)) STRICT;
+        CREATE TABLE auto_downloaded_subtitles (storage_scope TEXT NOT NULL CHECK (storage_scope IN ('input','config')), relative_path TEXT NOT NULL, item_relative_path TEXT NOT NULL, provider TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (storage_scope, relative_path)) STRICT;
+        CREATE TABLE queue_state (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, items_json TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE metadata_cache (bucket TEXT NOT NULL, cache_key TEXT NOT NULL, payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (bucket, cache_key)) STRICT;
+        CREATE TABLE eta_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, host_key TEXT NOT NULL, work_type TEXT NOT NULL, profile TEXT NOT NULL, throughput REAL NOT NULL CHECK (throughput > 0), work_units REAL NOT NULL CHECK (work_units > 0), duration_ms INTEGER NOT NULL CHECK (duration_ms > 0), created_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE server_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT NOT NULL, message TEXT NOT NULL, timestamp TEXT NOT NULL) STRICT;
+        CREATE TABLE subtitle_provider_state (provider TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, remaining_downloads INTEGER, allowed_downloads INTEGER, reset_at TEXT, last_error TEXT, updated_at INTEGER NOT NULL) STRICT;
+      `);
+      const insertMig = legacy.prepare('INSERT INTO _migrations (id, applied_at) VALUES (?, 1)');
+      for (const id of [
+        '20261114150000_create_scan_cache_tables',
+        '20261114152000_add_queue_and_metadata_tables',
+        '20261116195000_add_eta_samples_table',
+        '20261117201500_add_server_logs_table',
+        '20261210220000_add_item_track_overrides_table',
+        '20261210230000_add_auto_downloaded_subtitles_table',
+        '20261212160000_refresh_probe_cache_for_pix_fmt_bit_depth',
+        '20261213010000_add_subtitle_provider_state_table',
+        '20261213230000_add_subtitle_sync_cache_table',
+        '20261214223000_add_manual_overrides_column'
+      ]) {
+        insertMig.run(id);
+      }
+      legacy
+        .prepare('INSERT INTO probe_cache VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          'old/A.mkv::1024::1000',
+          'old/A.mkv',
+          1024,
+          1000,
+          JSON.stringify(SAMPLE_PROBE),
+          100,
+          100
+        );
+      legacy.close();
+
+      const db = await openScanCacheDb('', dbFile, undefined, true);
+      try {
+        expect(db.getDbVersion()).toBe('20270101223500_add_content_hash_scan_cache_indexes');
+
+        // Lazy backfill on legacy row with NULL content_hash
+        expect(db.getProbeEntry('old/A.mkv::1024::1000')?.contentHash).toBeNull();
+        db.backfillProbeContentHash('old/A.mkv::1024::1000', 'hash-a');
+        expect(db.getProbeEntry('old/A.mkv::1024::1000')?.contentHash).toBe('hash-a');
+
+        // COALESCE keeps content_hash when upserting without one
+        db.setProbe(
+          'old/A.mkv::1024::1000',
+          { relativePath: 'old/A.mkv', sizeBytes: 1024, mtimeMs: 1000 },
+          SAMPLE_PROBE
+        );
+        expect(db.getProbeEntry('old/A.mkv::1024::1000')?.contentHash).toBe('hash-a');
+
+        // Tier 2 hit by content_hash + sizeBytes (> 0)
+        expect(db.getProbeByContent('hash-a', 1024)?.durationSeconds).toBe(120);
+        // Zero-byte guard never matches Tier 2
+        db.setProbe(
+          'zero.mkv::0::100',
+          { relativePath: 'zero.mkv', sizeBytes: 0, mtimeMs: 100, contentHash: 'e3b0c442' },
+          SAMPLE_PROBE
+        );
+        expect(db.getProbeByContent('e3b0c442', 0)).toBeUndefined();
+
+        // Non-destructive re-key retains previous path row in probe_cache & audio_cache
+        db.setProbe(
+          'moved/A.mkv::1024::1000',
+          { relativePath: 'moved/A.mkv', sizeBytes: 1024, mtimeMs: 1000, contentHash: 'hash-a' },
+          SAMPLE_PROBE
+        );
+        expect(db.getProbeEntry('old/A.mkv::1024::1000')?.contentHash).toBe('hash-a');
+        expect(db.getProbeEntry('moved/A.mkv::1024::1000')?.contentHash).toBe('hash-a');
+
+        // Audio Tier 2 + backfill + COALESCE + non-destructive re-key + zero-byte guard
+        db.setAudio(
+          'legacy-audio.mkv::1024::1000',
+          { relativePath: 'legacy-audio.mkv', sizeBytes: 1024, mtimeMs: 1000 },
+          SAMPLE_AUDIO
+        );
+        expect(db.getAudioEntry('legacy-audio.mkv::1024::1000')?.contentHash).toBeNull();
+        db.backfillAudioContentHash('legacy-audio.mkv::1024::1000', 'hash-audio-legacy');
+        expect(db.getAudioEntry('legacy-audio.mkv::1024::1000')?.contentHash).toBe(
+          'hash-audio-legacy'
+        );
+        db.setAudio(
+          'old/A.mkv::1024::1000',
+          { relativePath: 'old/A.mkv', sizeBytes: 1024, mtimeMs: 1000, contentHash: 'hash-audio' },
+          SAMPLE_AUDIO
+        );
+        expect(db.getAudioByContent('hash-audio', 1024)?.[0]?.meanVolumeDb).toBe(-18.5);
+        expect(db.getAudioByContent('hash-audio', 0)).toBeUndefined();
+        db.setAudio(
+          'moved/A.mkv::1024::1000',
+          {
+            relativePath: 'moved/A.mkv',
+            sizeBytes: 1024,
+            mtimeMs: 1000,
+            contentHash: 'hash-audio'
+          },
+          SAMPLE_AUDIO
+        );
+        expect(db.getAudioEntry('old/A.mkv::1024::1000')?.contentHash).toBe('hash-audio');
+        expect(db.getAudioEntry('moved/A.mkv::1024::1000')?.contentHash).toBe('hash-audio');
+        db.setAudio(
+          'old/A.mkv::1024::1000',
+          { relativePath: 'old/A.mkv', sizeBytes: 1024, mtimeMs: 1000 },
+          SAMPLE_AUDIO
+        );
+        expect(db.getAudioEntry('old/A.mkv::1024::1000')?.contentHash).toBe('hash-audio');
+
+        // Subtitle sync cache Tier 2 cross-scope + backfill + COALESCE + zero-byte guard
+        const syncKey = {
+          subStorageScope: 'input' as const,
+          subRelativePath: 'old/A.spa.srt',
+          subSizeBytes: 500,
+          subMtimeMs: 100,
+          videoSizeBytes: 1024,
+          videoMtimeMs: 200,
+          algoVersion: 6,
+          subContentHash: 'sub-h1',
+          videoContentHash: 'vid-h1'
+        };
+        const sampleReport = {
+          classification: 'OK' as const,
+          confidencePercent: 90,
+          meanCorr: 0.9,
+          offsetSec: 0,
+          scaleFactor: 1,
+          maxMidResSec: 0.1,
+          referenceSource: 'embedded_text' as const,
+          windows: [],
+          repaired: false,
+          ignoredByUser: false,
+          checkedAt: '2027-01-01T00:00:00Z'
+        };
+        db.setSubtitleSyncCache(syncKey, sampleReport);
+        expect(
+          db.getSubtitleSyncCacheByContent('sub-h1', 'vid-h1', 6, 500, 1024)?.classification
+        ).toBe('OK');
+        expect(db.getSubtitleSyncCacheByContent('sub-h1', 'vid-h1', 6, 0, 1024)).toBeNull();
+        expect(db.getSubtitleSyncCacheByContent('sub-h1', 'vid-h1', 6, 500, 0)).toBeNull();
+        db.setSubtitleSyncCache(
+          { ...syncKey, subContentHash: undefined, videoContentHash: undefined },
+          sampleReport
+        );
+        expect(db.getSubtitleSyncCacheEntry(syncKey)?.subContentHash).toBe('sub-h1');
+        const legacySyncKey = {
+          subStorageScope: 'input' as const,
+          subRelativePath: 'legacy/B.spa.srt',
+          subSizeBytes: 400,
+          subMtimeMs: 10,
+          videoSizeBytes: 2048,
+          videoMtimeMs: 20,
+          algoVersion: 6
+        };
+        db.setSubtitleSyncCache(legacySyncKey, sampleReport);
+        expect(db.getSubtitleSyncCacheEntry(legacySyncKey)?.subContentHash).toBeNull();
+        db.backfillSubtitleSyncContentHashes(legacySyncKey, 'sub-legacy', 'vid-legacy');
+        expect(db.getSubtitleSyncCacheEntry(legacySyncKey)?.subContentHash).toBe('sub-legacy');
+        expect(db.getSubtitleSyncCacheEntry(legacySyncKey)?.videoContentHash).toBe('vid-legacy');
+
+        // Dual write + dual delete for subtitle sync flags (no resurrection + old path deleted + zero-byte guard)
+        db.setSubtitleSyncOverride('input', 'old/A.spa.srt', 500, true, 'sub-h1');
+        db.setSubtitleSyncManualVerified('input', 'old/A.spa.srt', 500, true, 'sub-h1');
+        db.setSubtitleSyncOverride('input', 'zero/Z.spa.srt', 0, true, 'e3b0c442');
+        db.setSubtitleSyncManualVerified('input', 'zero/Z.spa.srt', 0, true, 'e3b0c442');
+        expect(db.getSubtitleSyncOverride('input', 'moved/Z.spa.srt', 0, 'e3b0c442')).toBe(false);
+        expect(db.getSubtitleSyncManualVerified('input', 'moved/Z.spa.srt', 0, 'e3b0c442')).toBe(
+          false
+        );
+        expect(db.getSubtitleSyncOverride('input', 'moved/A.spa.srt', 500, 'sub-h1')).toBe(true);
+        expect(db.getSubtitleSyncManualVerified('input', 'moved/A.spa.srt', 500, 'sub-h1')).toBe(
+          true
+        );
+        db.deleteSubtitleSyncOverride('input', 'old/A.spa.srt', 'sub-h1', 500);
+        db.deleteSubtitleSyncManualVerified('input', 'old/A.spa.srt', 'sub-h1', 500);
+        expect(db.getSubtitleSyncOverride('input', 'old/A.spa.srt', 500)).toBe(false);
+        expect(db.getSubtitleSyncOverride('input', 'moved/A.spa.srt', 500, 'sub-h1')).toBe(false);
+        expect(db.getSubtitleSyncManualVerified('input', 'old/A.spa.srt', 500)).toBe(false);
+        expect(db.getSubtitleSyncManualVerified('input', 'moved/A.spa.srt', 500, 'sub-h1')).toBe(
+          false
+        );
+
+        // setSubtitleSyncManualVerified(..., false, subHash) & setSubtitleSyncOverride(..., false, subHash) clear hash keys without resurrection
+        db.setSubtitleSyncManualVerified('input', 'moved/A.spa.srt', 500, true, 'sub-h2');
+        db.setSubtitleSyncManualVerified('input', 'moved/A.spa.srt', 500, false, 'sub-h2');
+        expect(db.getSubtitleSyncManualVerified('input', 'other/A.spa.srt', 500, 'sub-h2')).toBe(
+          false
+        );
+        db.setSubtitleSyncOverride('input', 'moved/A.spa.srt', 500, true, 'sub-h3');
+        db.setSubtitleSyncOverride('input', 'moved/A.spa.srt', 500, false, 'sub-h3');
+        expect(db.getSubtitleSyncOverride('input', 'other/A.spa.srt', 500, 'sub-h3')).toBe(false);
+
+        // Auto-downloaded subtitle sub_content_hash roundtrip + batch + index lookup + COALESCE
+        db.upsertAutoDownloadedSubtitles([
+          {
+            storageScope: 'input',
+            relativePath: 'old/A.spa.srt',
+            itemRelativePath: 'old/A.mkv',
+            provider: 'gestdown',
+            subContentHash: 'sub-h1'
+          },
+          {
+            storageScope: 'input',
+            relativePath: 'old/B.spa.srt',
+            itemRelativePath: 'old/B.mkv',
+            provider: 'yify',
+            subContentHash: 'sub-h2'
+          }
+        ]);
+        db.upsertAutoDownloadedSubtitle({
+          storageScope: 'input',
+          relativePath: 'old/A.spa.srt',
+          itemRelativePath: 'old/A.mkv',
+          provider: 'gestdown'
+        });
+        expect(db.getAllAutoDownloadedSubtitles().get('input:old/A.spa.srt')?.subContentHash).toBe(
+          'sub-h1'
+        );
+        expect(db.hasAutoDownloadedSubtitleByContentHash('sub-h1')).toBe(true);
+        expect(db.hasAutoDownloadedSubtitleByContentHash('sub-h2')).toBe(true);
+        expect(db.hasAutoDownloadedSubtitleByContentHash('missing-hash')).toBe(false);
+        expect(db.hasAutoDownloadedSubtitleByContentHash('')).toBe(false);
+
+        // Item track & manual override content_hash roundtrip + backfill + batch backfill + COALESCE
+        db.upsertItemTrackOverrides([
+          {
+            relativePath: 'old/A.mkv',
+            sizeBytes: 1024,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false
+            },
+            contentHash: 'hash-item'
+          },
+          {
+            relativePath: 'legacy/C.mkv',
+            sizeBytes: 1024,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false
+            }
+          },
+          {
+            relativePath: 'legacy/D.mkv',
+            sizeBytes: 1024,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false
+            }
+          }
+        ]);
+        db.backfillItemOverrideContentHashes([
+          { relativePath: 'legacy/C.mkv', contentHash: 'hash-legacy-c' },
+          { relativePath: 'legacy/D.mkv', contentHash: 'hash-legacy-d' }
+        ]);
+        db.upsertItemManualOverrides([
+          {
+            relativePath: 'old/A.mkv',
+            sizeBytes: 1024,
+            payload: { include: false }
+          }
+        ]);
+        expect(db.getAllItemTrackOverrides().get('old/A.mkv')?.contentHash).toBe('hash-item');
+        expect(db.getAllItemTrackOverrides().get('legacy/C.mkv')?.contentHash).toBe(
+          'hash-legacy-c'
+        );
+        expect(db.getAllItemTrackOverrides().get('legacy/D.mkv')?.contentHash).toBe(
+          'hash-legacy-d'
+        );
+        expect(db.getAllItemManualOverrides().get('old/A.mkv')?.contentHash).toBe('hash-item');
+      } finally {
+        db.close();
+        expect(db.hasAutoDownloadedSubtitleByContentHash('sub-h1')).toBe(false);
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('computeFastFileFingerprint handles small files, large >256KiB files, and short reads', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-fp-'));
+    try {
+      const smallPath = path.join(tmpDir, 'small.srt');
+      await fs.writeFile(smallPath, '1\n00:00:01,000 --> 00:00:02,000\nHola\n');
+      const smallFp1 = await computeFastFileFingerprint(smallPath);
+      expect(smallFp1?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(smallFp1?.sizeBytes).toBeGreaterThan(0);
+
+      const bigPath = path.join(tmpDir, 'big.mkv');
+      const bigBuf = Buffer.alloc(300 * 1024, 0x41);
+      bigBuf.writeUInt32LE(0x12345678, 150 * 1024);
+      await fs.writeFile(bigPath, bigBuf);
+      const bigFp1 = await computeFastFileFingerprint(bigPath);
+      expect(bigFp1?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+
+      // Mutating middle chunk must alter large-file fingerprint
+      bigBuf.writeUInt32LE(0x87654321, 150 * 1024);
+      await fs.writeFile(bigPath, bigBuf);
+      const bigFp2 = await computeFastFileFingerprint(bigPath);
+      expect(bigFp2?.contentHash).not.toBe(bigFp1?.contentHash);
+
+      // Verify short reads return identical fingerprint via readExact loop
+      const origOpen = fs.open;
+      const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (p, flags) => {
+        const handle = await origOpen(p, flags);
+        const origRead = handle.read.bind(handle);
+        handle.read = ((
+          buffer: Buffer,
+          offset?: number,
+          length?: number,
+          position?: number | null
+        ) => {
+          const cappedLen = Math.min(length ?? buffer.length, 7);
+          return origRead(buffer, offset, cappedLen, position);
+        }) as typeof handle.read;
+        return handle;
+      });
+      try {
+        const shortReadFp = await computeFastFileFingerprint(smallPath);
+        expect(shortReadFp?.contentHash).toBe(smallFp1?.contentHash);
+      } finally {
+        openSpy.mockRestore();
+      }
+    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

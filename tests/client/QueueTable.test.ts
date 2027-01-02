@@ -1240,4 +1240,155 @@ describe('QueueTable', () => {
     expect(bar.attributes('value')).toBe('42');
     expect(wrapper.find('.vo-subs-sync-pct').text()).toBe('42%');
   });
+
+  it('orders audio tracks with default first and renders default audio pill badge', () => {
+    const dualAudioItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('dual-audio-default'),
+      probe: {
+        ...SAMPLE_ITEM.probe,
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'flac',
+            channels: 6,
+            language: asIso639_2Code('eng'),
+            isDefault: false
+          },
+          {
+            index: 2,
+            streamOrder: 1,
+            codecName: 'ac3',
+            channels: 2,
+            language: asIso639_2Code('jpn'),
+            isDefault: true
+          }
+        ]
+      },
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        needsUserPrompt: false,
+        promptReason: undefined,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('eng'), isDefault: false },
+          { streamOrder: 1, include: true, language: asIso639_2Code('jpn'), isDefault: true }
+        ]
+      }
+    };
+
+    const undDefaultItem: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('und-audio-default'),
+      probe: {
+        ...SAMPLE_ITEM.probe,
+        audioStreams: [
+          {
+            index: 1,
+            streamOrder: 0,
+            codecName: 'aac',
+            channels: 2,
+            language: asIso639_2Code('und'),
+            isDefault: true
+          }
+        ]
+      },
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        needsUserPrompt: false,
+        promptReason: undefined,
+        audioTracks: [
+          { streamOrder: 0, include: true, language: asIso639_2Code('und'), isDefault: true }
+        ]
+      }
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: { items: [dualAudioItem, undDefaultItem], disabled: false }
+    });
+
+    const rows = wrapper.findAll('tr.vo-queue-row');
+    expect(rows[0]?.find('.vo-audio-tracks-text').text()).toBe('2 (jpn, eng)');
+    expect(rows[0]?.find('.vo-audio-default-pill').text()).toBe('★ JPN');
+    expect(rows[0]?.find('.vo-audio-default-pill').classes()).toContain(
+      'vo-audio-default-pill--ok'
+    );
+    expect(rows[0]?.find('.vo-audio-codec-pill').text()).toBe('AC3 2.0');
+
+    expect(rows[1]?.find('.vo-audio-default-pill').text()).toBe('★ UND');
+    expect(rows[1]?.find('.vo-audio-default-pill').classes()).toContain(
+      'vo-audio-default-pill--danger'
+    );
+  });
+
+  it('emits bulk-force-audio-order with selected item IDs from the bulk selection toolbar', async () => {
+    const wrapper = mount(QueueTable, {
+      props: { items: [SAMPLE_ITEM], disabled: false }
+    });
+
+    expect(wrapper.find('#toolbar-force-audio-order-bulk-btn').exists()).toBe(false);
+
+    const rowCheckbox = wrapper.get('tr.vo-queue-row input[type="checkbox"]');
+    await rowCheckbox.setValue(true);
+
+    const bulkBtn = wrapper.get('#toolbar-force-audio-order-bulk-btn');
+    await bulkBtn.trigger('click');
+
+    expect(wrapper.emitted('bulk-force-audio-order')).toEqual([[[SAMPLE_ITEM.id]]]);
+  });
+
+  it('renders OK report with reviewWarning as non-blocking Verified · Review with warning tone and tooltip', () => {
+    const warningMsg =
+      'Tail window (w4_end) diverged or had low correlation while w0–w3 matched. Spot-check the ending manually.';
+    const item: ScannedItem = {
+      ...SAMPLE_ITEM,
+      id: asItemId('tail-review-item'),
+      externalSubtitles: [
+        {
+          path: '/in/Movie.spa.srt',
+          relativePath: 'Movie.spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false,
+          syncReport: {
+            classification: 'OK',
+            confidencePercent: 75,
+            meanCorr: 0.75,
+            offsetSec: 0,
+            scaleFactor: 1,
+            maxMidResSec: 0.02,
+            referenceSource: 'embedded_text',
+            windows: [
+              { slot: 'w0_start', srcStartSec: 15, lagSec: 0, corr: 0.85 },
+              { slot: 'w1_25', srcStartSec: 300, lagSec: 0, corr: 0.9 },
+              { slot: 'w2_50', srcStartSec: 600, lagSec: 0.02, corr: 0.84 },
+              { slot: 'w3_75', srcStartSec: 900, lagSec: 0, corr: 0.9 },
+              { slot: 'w4_end', srcStartSec: 1200, lagSec: -110.68, corr: 0.17 }
+            ],
+            repaired: false,
+            ignoredByUser: false,
+            reviewWarning: warningMsg,
+            checkedAt: '2027-01-01T00:00:00Z'
+          }
+        }
+      ],
+      trackSelection: {
+        ...SAMPLE_ITEM.trackSelection,
+        needsUserPrompt: false,
+        externalSubtitleOrder: ['/in/Movie.spa.srt']
+      }
+    };
+
+    const wrapper = mount(QueueTable, {
+      props: { items: [item], disabled: false }
+    });
+
+    const syncRow = wrapper.get('.vo-subs-sync-row');
+    expect(syncRow.classes()).toContain('vo-audio-option--warning');
+    expect(syncRow.text()).toContain('Verified · Review');
+    expect(syncRow.attributes('title')).toContain(warningMsg);
+    expect(syncRow.find('.vo-subs-flag--block').exists()).toBe(false);
+  });
 });

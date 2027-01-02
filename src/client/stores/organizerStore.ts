@@ -444,6 +444,29 @@ export const useOrganizerStore = defineStore('organizer', () => {
     );
   }
 
+  async function forceAudioLanguageOrder(itemIds: readonly ItemId[]): Promise<void> {
+    if (itemIds.length === 0) {
+      return;
+    }
+    await enqueueMutation(async () => {
+      await trackPendingAction(
+        'force-audio-order',
+        'Forcing audio order…',
+        async () => {
+          const next = await requestRevisionMutation<OrganizerStatePayload>(
+            '/api/queue/force-audio-order',
+            () => ({
+              method: 'POST',
+              body: JSON.stringify({ revision: revision.value, itemIds })
+            })
+          );
+          applyServerState(next);
+        },
+        { deduplicate: true }
+      );
+    });
+  }
+
   async function clearLogs(): Promise<void> {
     logs.value = [];
     const next = await requestJson<OrganizerStatePayload>('/api/logs/clear', { method: 'POST' });
@@ -1340,6 +1363,7 @@ export const useOrganizerStore = defineStore('organizer', () => {
     toggleTheme,
     setPreferredLanguages,
     setAudioPreferredLanguages,
+    forceAudioLanguageOrder,
     fetchState,
     bootstrapConnection,
     connectSse,

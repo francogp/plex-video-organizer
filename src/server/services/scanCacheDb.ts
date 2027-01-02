@@ -39,6 +39,7 @@ import {
   type SubtitleSyncReport,
   type TrackSelection
 } from '../../domain/types.ts';
+import { computeFastFileFingerprint, type FingerprintCache } from './fileFingerprint.ts';
 import { isDirUnwritable } from './fileMover.ts';
 
 export interface PersistedPreferences {
@@ -96,6 +97,7 @@ export interface ScanCacheFileMeta {
   readonly relativePath: string;
   readonly sizeBytes: number;
   readonly mtimeMs: number;
+  readonly contentHash?: string;
 }
 
 export interface ScanCachePruneResult {
@@ -123,7 +125,13 @@ export interface ItemTrackOverride {
   readonly relativePath: string;
   readonly sizeBytes: number;
   readonly trackSelection: TrackSelection;
+  readonly contentHash?: string;
   readonly updatedAt: number;
+}
+
+export interface OverrideContentHashEntry {
+  readonly relativePath: string;
+  readonly contentHash: string;
 }
 
 export type AutoDownloadedSubtitleScope = 'input' | 'config';
@@ -137,6 +145,8 @@ export interface SubtitleSyncCacheKey {
   readonly videoSizeBytes: number;
   readonly videoMtimeMs: number;
   readonly algoVersion: number;
+  readonly subContentHash?: string;
+  readonly videoContentHash?: string;
 }
 
 export interface AutoDownloadedSubtitleKey {
@@ -147,6 +157,7 @@ export interface AutoDownloadedSubtitleKey {
 export interface AutoDownloadedSubtitleRecord extends AutoDownloadedSubtitleKey {
   readonly itemRelativePath: string;
   readonly provider: SubtitleProviderId;
+  readonly subContentHash?: string;
   readonly createdAt: number;
 }
 
@@ -172,7 +183,24 @@ export interface ItemManualOverride {
   readonly relativePath: string;
   readonly sizeBytes: number;
   readonly payload: ItemManualOverridePayload;
+  readonly contentHash?: string;
   readonly updatedAt: number;
+}
+
+export interface ProbeCacheEntry {
+  readonly summary: MediaProbeSummary;
+  readonly contentHash: string | null;
+}
+
+export interface AudioCacheEntry {
+  readonly analyses: readonly AudioTrackAnalysis[];
+  readonly contentHash: string | null;
+}
+
+export interface SubtitleSyncCacheEntry {
+  readonly report: SubtitleSyncReport;
+  readonly subContentHash: string | null;
+  readonly videoContentHash: string | null;
 }
 
 const MIGRATION_ETA_SAMPLES = '20261116195000_add_eta_samples_table';
@@ -184,6 +212,7 @@ const MIGRATION_REFRESH_PROBE_CACHE_BIT_DEPTH =
 const MIGRATION_SUBTITLE_PROVIDER_STATE = '20261213010000_add_subtitle_provider_state_table';
 const MIGRATION_SUBTITLE_SYNC_CACHE = '20261213230000_add_subtitle_sync_cache_table';
 const MIGRATION_ITEM_MANUAL_OVERRIDES = '20261214223000_add_manual_overrides_column';
+const MIGRATION_CONTENT_HASH_SCAN_CACHE = '20270101223500_add_content_hash_scan_cache_indexes';
 
 interface MigrationSpec {
   readonly id: string;
@@ -352,6 +381,36 @@ const MIGRATIONS: readonly MigrationSpec[] = [
     upSql: `
       ALTER TABLE item_track_overrides ADD COLUMN manual_overrides_json TEXT;
     `
+  },
+  {
+    id: MIGRATION_CONTENT_HASH_SCAN_CACHE,
+    upSql: `
+      ALTER TABLE probe_cache ADD COLUMN content_hash TEXT;
+      CREATE INDEX IF NOT EXISTS idx_probe_cache_content
+        ON probe_cache(content_hash, size_bytes, last_seen_at DESC)
+        WHERE content_hash IS NOT NULL;
+
+      ALTER TABLE audio_cache ADD COLUMN content_hash TEXT;
+      CREATE INDEX IF NOT EXISTS idx_audio_cache_content
+        ON audio_cache(content_hash, size_bytes, last_seen_at DESC)
+        WHERE content_hash IS NOT NULL;
+
+      ALTER TABLE item_track_overrides ADD COLUMN content_hash TEXT;
+      CREATE INDEX IF NOT EXISTS idx_item_track_overrides_content
+        ON item_track_overrides(content_hash, size_bytes, updated_at DESC)
+        WHERE content_hash IS NOT NULL;
+
+      ALTER TABLE subtitle_sync_cache ADD COLUMN sub_content_hash TEXT;
+      ALTER TABLE subtitle_sync_cache ADD COLUMN video_content_hash TEXT;
+      CREATE INDEX IF NOT EXISTS idx_subtitle_sync_cache_content
+        ON subtitle_sync_cache(sub_content_hash, video_content_hash, algo_version, updated_at DESC)
+        WHERE sub_content_hash IS NOT NULL AND video_content_hash IS NOT NULL;
+
+      ALTER TABLE auto_downloaded_subtitles ADD COLUMN sub_content_hash TEXT;
+      CREATE INDEX IF NOT EXISTS idx_auto_downloaded_subtitles_content
+        ON auto_downloaded_subtitles(sub_content_hash)
+        WHERE sub_content_hash IS NOT NULL;
+    `
   }
 ];
 
@@ -395,9 +454,13 @@ export class ScanCacheDb {
   public readonly dbPath: string;
   readonly #db: Database;
   readonly #getProbeStmt: Statement;
+  readonly #getProbeByContentStmt: Statement;
+  readonly #backfillProbeContentHashStmt: Statement;
   readonly #touchProbeStmt: Statement;
   readonly #upsertProbeStmt: Statement;
   readonly #getAudioStmt: Statement;
+  readonly #getAudioByContentStmt: Statement;
+  readonly #backfillAudioContentHashStmt: Statement;
   readonly #touchAudioStmt: Statement;
   readonly #upsertAudioStmt: Statement;
   readonly #pruneProbeStmt: Statement;
@@ -429,13 +492,17 @@ export class ScanCacheDb {
   readonly #upsertManualOverrideStmt: Statement;
   readonly #clearManualOverrideStmt: Statement;
   readonly #pruneEmptyManualOverrideStmt: Statement;
+  readonly #backfillOverrideContentHashStmt: Statement;
   readonly #getSubtitleSyncCacheStmt: Statement;
+  readonly #getSubtitleSyncCacheByContentStmt: Statement;
+  readonly #backfillSubtitleSyncHashesStmt: Statement;
   readonly #upsertSubtitleSyncCacheStmt: Statement;
   readonly #deleteSubtitleSyncCacheStmt: Statement;
   readonly #pruneSubtitleSyncCacheStmt: Statement;
   readonly #getSystemConfigStmt: Statement;
   readonly #upsertSystemConfigStmt: Statement;
   readonly #getAllAutoSubtitlesStmt: Statement;
+  readonly #hasAutoSubtitleByContentStmt: Statement;
   readonly #upsertAutoSubtitleStmt: Statement;
   readonly #deleteAutoSubtitleByKeyStmt: Statement;
   readonly #deleteAutoSubtitlesByItemStmt: Statement;
@@ -450,38 +517,52 @@ export class ScanCacheDb {
     this.#applyMigrations();
 
     this.#getProbeStmt = this.#db.prepare(
-      'SELECT payload_json FROM probe_cache WHERE cache_key = ?'
+      'SELECT payload_json, content_hash FROM probe_cache WHERE cache_key = ?'
+    );
+    this.#getProbeByContentStmt = this.#db.prepare(
+      'SELECT cache_key, payload_json FROM probe_cache WHERE content_hash = ? AND size_bytes = ? ORDER BY last_seen_at DESC LIMIT 1'
+    );
+    this.#backfillProbeContentHashStmt = this.#db.prepare(
+      'UPDATE probe_cache SET content_hash = ? WHERE cache_key = ? AND size_bytes > 0 AND content_hash IS NULL'
     );
     this.#touchProbeStmt = this.#db.prepare(
       'UPDATE probe_cache SET last_seen_at = ? WHERE cache_key = ?'
     );
     this.#upsertProbeStmt = this.#db.prepare(`
       INSERT INTO probe_cache (
-        cache_key, relative_path, size_bytes, mtime_ms, payload_json, created_at, last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        cache_key, relative_path, size_bytes, mtime_ms, payload_json, content_hash, created_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(cache_key) DO UPDATE SET
         relative_path = excluded.relative_path,
         size_bytes = excluded.size_bytes,
         mtime_ms = excluded.mtime_ms,
         payload_json = excluded.payload_json,
+        content_hash = COALESCE(excluded.content_hash, probe_cache.content_hash),
         last_seen_at = excluded.last_seen_at
     `);
 
     this.#getAudioStmt = this.#db.prepare(
-      'SELECT payload_json FROM audio_cache WHERE cache_key = ?'
+      'SELECT payload_json, content_hash FROM audio_cache WHERE cache_key = ?'
+    );
+    this.#getAudioByContentStmt = this.#db.prepare(
+      'SELECT cache_key, payload_json FROM audio_cache WHERE content_hash = ? AND size_bytes = ? ORDER BY last_seen_at DESC LIMIT 1'
+    );
+    this.#backfillAudioContentHashStmt = this.#db.prepare(
+      'UPDATE audio_cache SET content_hash = ? WHERE cache_key = ? AND size_bytes > 0 AND content_hash IS NULL'
     );
     this.#touchAudioStmt = this.#db.prepare(
       'UPDATE audio_cache SET last_seen_at = ? WHERE cache_key = ?'
     );
     this.#upsertAudioStmt = this.#db.prepare(`
       INSERT INTO audio_cache (
-        cache_key, relative_path, size_bytes, mtime_ms, payload_json, created_at, last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        cache_key, relative_path, size_bytes, mtime_ms, payload_json, content_hash, created_at, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(cache_key) DO UPDATE SET
         relative_path = excluded.relative_path,
         size_bytes = excluded.size_bytes,
         mtime_ms = excluded.mtime_ms,
         payload_json = excluded.payload_json,
+        content_hash = COALESCE(excluded.content_hash, audio_cache.content_hash),
         last_seen_at = excluded.last_seen_at
     `);
 
@@ -532,14 +613,15 @@ export class ScanCacheDb {
     );
     this.#clearServerLogsStmt = this.#db.prepare('DELETE FROM server_logs');
     this.#getAllTrackOverridesStmt = this.#db.prepare(
-      'SELECT relative_path, size_bytes, track_selection_json, updated_at FROM item_track_overrides'
+      'SELECT relative_path, size_bytes, track_selection_json, content_hash, updated_at FROM item_track_overrides'
     );
     this.#upsertTrackOverrideStmt = this.#db.prepare(`
-      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, updated_at)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, content_hash, updated_at)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(relative_path) DO UPDATE SET
         size_bytes = excluded.size_bytes,
         track_selection_json = excluded.track_selection_json,
+        content_hash = COALESCE(excluded.content_hash, item_track_overrides.content_hash),
         updated_at = excluded.updated_at
     `);
     this.#touchTrackOverrideStmt = this.#db.prepare(
@@ -552,16 +634,20 @@ export class ScanCacheDb {
       'DELETE FROM item_track_overrides WHERE updated_at < ?'
     );
     this.#getAllManualOverridesStmt = this.#db.prepare(
-      'SELECT relative_path, size_bytes, manual_overrides_json, updated_at FROM item_track_overrides WHERE manual_overrides_json IS NOT NULL'
+      'SELECT relative_path, size_bytes, manual_overrides_json, content_hash, updated_at FROM item_track_overrides WHERE manual_overrides_json IS NOT NULL'
     );
     this.#upsertManualOverrideStmt = this.#db.prepare(`
-      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, manual_overrides_json, updated_at)
-      VALUES (?, ?, '', ?, ?)
+      INSERT INTO item_track_overrides (relative_path, size_bytes, track_selection_json, manual_overrides_json, content_hash, updated_at)
+      VALUES (?, ?, '', ?, ?, ?)
       ON CONFLICT(relative_path) DO UPDATE SET
         size_bytes = excluded.size_bytes,
         manual_overrides_json = excluded.manual_overrides_json,
+        content_hash = COALESCE(excluded.content_hash, item_track_overrides.content_hash),
         updated_at = excluded.updated_at
     `);
+    this.#backfillOverrideContentHashStmt = this.#db.prepare(
+      'UPDATE item_track_overrides SET content_hash = ? WHERE relative_path = ? AND size_bytes > 0 AND content_hash IS NULL'
+    );
     this.#clearManualOverrideStmt = this.#db.prepare(
       'UPDATE item_track_overrides SET manual_overrides_json = NULL WHERE relative_path = ?'
     );
@@ -569,7 +655,7 @@ export class ScanCacheDb {
       "DELETE FROM item_track_overrides WHERE relative_path = ? AND track_selection_json = '' AND manual_overrides_json IS NULL"
     );
     this.#getSubtitleSyncCacheStmt = this.#db.prepare(`
-      SELECT report_json FROM subtitle_sync_cache
+      SELECT report_json, sub_content_hash, video_content_hash FROM subtitle_sync_cache
       WHERE sub_storage_scope = ?
         AND sub_relative_path = ?
         AND sub_size_bytes = ?
@@ -578,16 +664,44 @@ export class ScanCacheDb {
         AND video_mtime_ms = ?
         AND algo_version = ?
     `);
+    this.#getSubtitleSyncCacheByContentStmt = this.#db.prepare(`
+      SELECT report_json FROM subtitle_sync_cache
+      WHERE sub_content_hash = ?
+        AND video_content_hash = ?
+        AND algo_version = ?
+        AND sub_size_bytes = ?
+        AND video_size_bytes = ?
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `);
+    this.#backfillSubtitleSyncHashesStmt = this.#db.prepare(`
+      UPDATE subtitle_sync_cache
+      SET
+        sub_content_hash = COALESCE(sub_content_hash, ?),
+        video_content_hash = COALESCE(video_content_hash, ?)
+      WHERE sub_storage_scope = ?
+        AND sub_relative_path = ?
+        AND sub_size_bytes = ?
+        AND sub_mtime_ms = ?
+        AND video_size_bytes = ?
+        AND video_mtime_ms = ?
+        AND algo_version = ?
+        AND sub_size_bytes > 0
+        AND video_size_bytes > 0
+    `);
     this.#upsertSubtitleSyncCacheStmt = this.#db.prepare(`
       INSERT INTO subtitle_sync_cache (
         sub_storage_scope, sub_relative_path, sub_size_bytes, sub_mtime_ms,
-        video_size_bytes, video_mtime_ms, algo_version, report_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        video_size_bytes, video_mtime_ms, algo_version, report_json,
+        sub_content_hash, video_content_hash, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(
         sub_storage_scope, sub_relative_path, sub_size_bytes, sub_mtime_ms,
         video_size_bytes, video_mtime_ms, algo_version
       ) DO UPDATE SET
         report_json = excluded.report_json,
+        sub_content_hash = COALESCE(excluded.sub_content_hash, subtitle_sync_cache.sub_content_hash),
+        video_content_hash = COALESCE(excluded.video_content_hash, subtitle_sync_cache.video_content_hash),
         updated_at = excluded.updated_at
     `);
     this.#deleteSubtitleSyncCacheStmt = this.#db.prepare(
@@ -602,14 +716,18 @@ export class ScanCacheDb {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
     this.#getAllAutoSubtitlesStmt = this.#db.prepare(
-      'SELECT storage_scope, relative_path, item_relative_path, provider, created_at FROM auto_downloaded_subtitles'
+      'SELECT storage_scope, relative_path, item_relative_path, provider, sub_content_hash, created_at FROM auto_downloaded_subtitles'
+    );
+    this.#hasAutoSubtitleByContentStmt = this.#db.prepare(
+      'SELECT 1 AS found FROM auto_downloaded_subtitles WHERE sub_content_hash = ? LIMIT 1'
     );
     this.#upsertAutoSubtitleStmt = this.#db.prepare(`
-      INSERT INTO auto_downloaded_subtitles (storage_scope, relative_path, item_relative_path, provider, created_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO auto_downloaded_subtitles (storage_scope, relative_path, item_relative_path, provider, sub_content_hash, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(storage_scope, relative_path) DO UPDATE SET
         item_relative_path = excluded.item_relative_path,
         provider = excluded.provider,
+        sub_content_hash = COALESCE(excluded.sub_content_hash, auto_downloaded_subtitles.sub_content_hash),
         created_at = excluded.created_at
     `);
     this.#deleteAutoSubtitleByKeyStmt = this.#db.prepare(
@@ -707,13 +825,46 @@ export class ScanCacheDb {
     return row && typeof row.value === 'string' ? row.value : null;
   }
 
-  public getProbe(key: string, nowMs: number = nowEpochMs()): MediaProbeSummary | undefined {
+  public getProbeEntry(key: string, nowMs: number = nowEpochMs()): ProbeCacheEntry | undefined {
+    if (this.#closed) {
+      return undefined;
+    }
     const row = this.#getProbeStmt.get(key);
     if (!row || typeof row.payload_json !== 'string') {
       return undefined;
     }
     this.#touchProbeStmt.run(nowMs, key);
+    return {
+      summary: JSON.parse(row.payload_json) as MediaProbeSummary,
+      contentHash: typeof row.content_hash === 'string' ? row.content_hash : null
+    };
+  }
+
+  public getProbe(key: string, nowMs: number = nowEpochMs()): MediaProbeSummary | undefined {
+    return this.getProbeEntry(key, nowMs)?.summary;
+  }
+
+  public getProbeByContent(
+    contentHash: string,
+    sizeBytes: number,
+    nowMs: number = nowEpochMs()
+  ): MediaProbeSummary | undefined {
+    if (this.#closed || !contentHash || sizeBytes <= 0) {
+      return undefined;
+    }
+    const row = this.#getProbeByContentStmt.get(contentHash, Math.trunc(sizeBytes));
+    if (!row || typeof row.payload_json !== 'string' || typeof row.cache_key !== 'string') {
+      return undefined;
+    }
+    this.#touchProbeStmt.run(nowMs, row.cache_key);
     return JSON.parse(row.payload_json) as MediaProbeSummary;
+  }
+
+  public backfillProbeContentHash(key: string, contentHash: string): void {
+    if (this.#closed || !contentHash) {
+      return;
+    }
+    this.#backfillProbeContentHashStmt.run(contentHash, key);
   }
 
   public setProbe(
@@ -722,27 +873,66 @@ export class ScanCacheDb {
     summary: MediaProbeSummary,
     nowMs: number = nowEpochMs()
   ): void {
+    if (this.#closed) {
+      return;
+    }
+    const sizeBytes = Math.trunc(meta.sizeBytes);
+    const contentHash = sizeBytes > 0 && meta.contentHash ? meta.contentHash : null;
     this.#upsertProbeStmt.run(
       key,
       meta.relativePath,
-      Math.trunc(meta.sizeBytes),
+      sizeBytes,
       Math.trunc(meta.mtimeMs),
       JSON.stringify(summary),
+      contentHash,
       nowMs,
       nowMs
     );
+  }
+
+  public getAudioEntry(key: string, nowMs: number = nowEpochMs()): AudioCacheEntry | undefined {
+    if (this.#closed) {
+      return undefined;
+    }
+    const row = this.#getAudioStmt.get(key);
+    if (!row || typeof row.payload_json !== 'string') {
+      return undefined;
+    }
+    this.#touchAudioStmt.run(nowMs, key);
+    return {
+      analyses: JSON.parse(row.payload_json) as readonly AudioTrackAnalysis[],
+      contentHash: typeof row.content_hash === 'string' ? row.content_hash : null
+    };
   }
 
   public getAudio(
     key: string,
     nowMs: number = nowEpochMs()
   ): readonly AudioTrackAnalysis[] | undefined {
-    const row = this.#getAudioStmt.get(key);
-    if (!row || typeof row.payload_json !== 'string') {
+    return this.getAudioEntry(key, nowMs)?.analyses;
+  }
+
+  public getAudioByContent(
+    contentHash: string,
+    sizeBytes: number,
+    nowMs: number = nowEpochMs()
+  ): readonly AudioTrackAnalysis[] | undefined {
+    if (this.#closed || !contentHash || sizeBytes <= 0) {
       return undefined;
     }
-    this.#touchAudioStmt.run(nowMs, key);
+    const row = this.#getAudioByContentStmt.get(contentHash, Math.trunc(sizeBytes));
+    if (!row || typeof row.payload_json !== 'string' || typeof row.cache_key !== 'string') {
+      return undefined;
+    }
+    this.#touchAudioStmt.run(nowMs, row.cache_key);
     return JSON.parse(row.payload_json) as readonly AudioTrackAnalysis[];
+  }
+
+  public backfillAudioContentHash(key: string, contentHash: string): void {
+    if (this.#closed || !contentHash) {
+      return;
+    }
+    this.#backfillAudioContentHashStmt.run(contentHash, key);
   }
 
   public setAudio(
@@ -751,12 +941,18 @@ export class ScanCacheDb {
     analyses: readonly AudioTrackAnalysis[],
     nowMs: number = nowEpochMs()
   ): void {
+    if (this.#closed) {
+      return;
+    }
+    const sizeBytes = Math.trunc(meta.sizeBytes);
+    const contentHash = sizeBytes > 0 && meta.contentHash ? meta.contentHash : null;
     this.#upsertAudioStmt.run(
       key,
       meta.relativePath,
-      Math.trunc(meta.sizeBytes),
+      sizeBytes,
       Math.trunc(meta.mtimeMs),
       JSON.stringify(analyses),
+      contentHash,
       nowMs,
       nowMs
     );
@@ -1360,6 +1556,7 @@ export class ScanCacheDb {
       readonly relative_path: string;
       readonly size_bytes: number;
       readonly track_selection_json: string;
+      readonly content_hash: string | null;
       readonly updated_at: number;
     }>;
     for (const row of rows) {
@@ -1373,6 +1570,7 @@ export class ScanCacheDb {
             relativePath: row.relative_path,
             sizeBytes: row.size_bytes,
             trackSelection: parsed,
+            ...(row.content_hash ? { contentHash: row.content_hash } : {}),
             updatedAt: row.updated_at
           });
         }
@@ -1405,10 +1603,12 @@ export class ScanCacheDb {
     nowMs: number = nowEpochMs()
   ): void {
     this.#runWriteBatch(entries, (entry) => {
+      const contentHash = entry.sizeBytes > 0 && entry.contentHash ? entry.contentHash : null;
       this.#upsertTrackOverrideStmt.run(
         entry.relativePath,
         entry.sizeBytes,
         JSON.stringify(entry.trackSelection),
+        contentHash,
         nowMs
       );
     });
@@ -1441,6 +1641,7 @@ export class ScanCacheDb {
       readonly relative_path: string;
       readonly size_bytes: number;
       readonly manual_overrides_json: string;
+      readonly content_hash: string | null;
       readonly updated_at: number;
     }>;
     for (const row of rows) {
@@ -1452,6 +1653,7 @@ export class ScanCacheDb {
             relativePath: row.relative_path,
             sizeBytes: row.size_bytes,
             payload: parsed.output,
+            ...(row.content_hash ? { contentHash: row.content_hash } : {}),
             updatedAt: row.updated_at
           });
         } else {
@@ -1470,12 +1672,25 @@ export class ScanCacheDb {
     nowMs: number = nowEpochMs()
   ): void {
     this.#runWriteBatch(entries, (entry) => {
+      const contentHash = entry.sizeBytes > 0 && entry.contentHash ? entry.contentHash : null;
       this.#upsertManualOverrideStmt.run(
         entry.relativePath,
         entry.sizeBytes,
         JSON.stringify(entry.payload),
+        contentHash,
         nowMs
       );
+    });
+  }
+
+  /** Batch-backfills content_hash on existing override rows where still NULL. */
+  public backfillItemOverrideContentHashes(entries: readonly OverrideContentHashEntry[]): void {
+    const valid = entries.filter((entry) => Boolean(entry.contentHash));
+    if (this.#closed || valid.length === 0) {
+      return;
+    }
+    this.#runWriteBatch(valid, (entry) => {
+      this.#backfillOverrideContentHashStmt.run(entry.contentHash, entry.relativePath);
     });
   }
 
@@ -1495,8 +1710,8 @@ export class ScanCacheDb {
     });
   }
 
-  /** Reads a cached `SubtitleSyncReport` matching subtitle + video stats and algorithm version. */
-  public getSubtitleSyncCache(params: SubtitleSyncCacheKey): SubtitleSyncReport | null {
+  /** Reads a cached `SubtitleSyncReport` entry along with its stored content hashes. */
+  public getSubtitleSyncCacheEntry(params: SubtitleSyncCacheKey): SubtitleSyncCacheEntry | null {
     if (this.#closed) {
       return null;
     }
@@ -1514,10 +1729,79 @@ export class ScanCacheDb {
     }
     try {
       const parsed = v.safeParse(SubtitleSyncReportSchema, JSON.parse(row.report_json));
+      if (!parsed.success) {
+        return null;
+      }
+      return {
+        report: parsed.output,
+        subContentHash: typeof row.sub_content_hash === 'string' ? row.sub_content_hash : null,
+        videoContentHash: typeof row.video_content_hash === 'string' ? row.video_content_hash : null
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Reads a cached `SubtitleSyncReport` matching subtitle + video stats and algorithm version. */
+  public getSubtitleSyncCache(params: SubtitleSyncCacheKey): SubtitleSyncReport | null {
+    return this.getSubtitleSyncCacheEntry(params)?.report ?? null;
+  }
+
+  /** Reads a cached `SubtitleSyncReport` across storage scopes matching content hashes and sizes. */
+  public getSubtitleSyncCacheByContent(
+    subContentHash: string,
+    videoContentHash: string,
+    algoVersion: number,
+    subSizeBytes: number,
+    videoSizeBytes: number
+  ): SubtitleSyncReport | null {
+    if (
+      this.#closed ||
+      !subContentHash ||
+      !videoContentHash ||
+      subSizeBytes <= 0 ||
+      videoSizeBytes <= 0
+    ) {
+      return null;
+    }
+    const row = this.#getSubtitleSyncCacheByContentStmt.get(
+      subContentHash,
+      videoContentHash,
+      Math.trunc(algoVersion),
+      Math.trunc(subSizeBytes),
+      Math.trunc(videoSizeBytes)
+    );
+    if (!row || typeof row.report_json !== 'string') {
+      return null;
+    }
+    try {
+      const parsed = v.safeParse(SubtitleSyncReportSchema, JSON.parse(row.report_json));
       return parsed.success ? parsed.output : null;
     } catch {
       return null;
     }
+  }
+
+  /** Backfills missing content hashes on an existing `subtitle_sync_cache` entry. */
+  public backfillSubtitleSyncContentHashes(
+    params: SubtitleSyncCacheKey,
+    subContentHash: string,
+    videoContentHash: string
+  ): void {
+    if (this.#closed || !subContentHash || !videoContentHash) {
+      return;
+    }
+    this.#backfillSubtitleSyncHashesStmt.run(
+      subContentHash,
+      videoContentHash,
+      params.subStorageScope,
+      params.subRelativePath,
+      Math.trunc(params.subSizeBytes),
+      Math.round(params.subMtimeMs),
+      Math.trunc(params.videoSizeBytes),
+      Math.round(params.videoMtimeMs),
+      Math.trunc(params.algoVersion)
+    );
   }
 
   /** Persists a `SubtitleSyncReport` in `subtitle_sync_cache`. */
@@ -1529,15 +1813,21 @@ export class ScanCacheDb {
     if (this.#closed) {
       return;
     }
+    const subSize = Math.trunc(params.subSizeBytes);
+    const videoSize = Math.trunc(params.videoSizeBytes);
+    const subHash = subSize > 0 && params.subContentHash ? params.subContentHash : null;
+    const videoHash = videoSize > 0 && params.videoContentHash ? params.videoContentHash : null;
     this.#upsertSubtitleSyncCacheStmt.run(
       params.subStorageScope,
       params.subRelativePath,
-      Math.trunc(params.subSizeBytes),
+      subSize,
       Math.round(params.subMtimeMs),
-      Math.trunc(params.videoSizeBytes),
+      videoSize,
       Math.round(params.videoMtimeMs),
       Math.trunc(params.algoVersion),
       JSON.stringify(report),
+      subHash,
+      videoHash,
       nowMs
     );
   }
@@ -1582,10 +1872,19 @@ export class ScanCacheDb {
     configKey: string,
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
-    subSizeBytes: number
+    subSizeBytes: number,
+    subContentHash?: string
   ): boolean {
-    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
-    return Boolean(this.#readSubtitleSyncFlagMap(configKey).get(key));
+    const truncatedSize = Math.trunc(subSizeBytes);
+    const key = `${subStorageScope}:${subRelativePath}:${String(truncatedSize)}`;
+    const map = this.#readSubtitleSyncFlagMap(configKey);
+    if (map.get(key)) {
+      return true;
+    }
+    if (subContentHash && truncatedSize > 0) {
+      return Boolean(map.get(`hash:${subContentHash}:${String(truncatedSize)}`));
+    }
+    return false;
   }
 
   #setSubtitleSyncFlag(
@@ -1593,17 +1892,29 @@ export class ScanCacheDb {
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
     subSizeBytes: number,
-    enabled: boolean
+    enabled: boolean,
+    subContentHash?: string
   ): void {
     if (this.#closed) {
       return;
     }
-    const key = `${subStorageScope}:${subRelativePath}:${String(Math.trunc(subSizeBytes))}`;
+    const truncatedSize = Math.trunc(subSizeBytes);
+    const key = `${subStorageScope}:${subRelativePath}:${String(truncatedSize)}`;
+    const hashKey =
+      subContentHash && truncatedSize > 0
+        ? `hash:${subContentHash}:${String(truncatedSize)}`
+        : null;
     const map = this.#readSubtitleSyncFlagMap(configKey);
     if (enabled) {
       map.set(key, true);
+      if (hashKey) {
+        map.set(hashKey, true);
+      }
     } else {
       map.delete(key);
+      if (hashKey) {
+        map.delete(hashKey);
+      }
     }
     this.#upsertSystemConfigStmt.run(configKey, JSON.stringify(Object.fromEntries(map)));
   }
@@ -1611,7 +1922,9 @@ export class ScanCacheDb {
   #deleteSubtitleSyncFlagByPrefix(
     configKey: string,
     subStorageScope: AutoDownloadedSubtitleScope,
-    subRelativePath: string
+    subRelativePath: string,
+    subContentHash?: string,
+    subSizeBytes?: number
   ): void {
     if (this.#closed) {
       return;
@@ -1625,6 +1938,13 @@ export class ScanCacheDb {
         changed = true;
       }
     }
+    const truncatedSize = typeof subSizeBytes === 'number' ? Math.trunc(subSizeBytes) : 0;
+    if (subContentHash && truncatedSize > 0) {
+      const hashKey = `hash:${subContentHash}:${String(truncatedSize)}`;
+      if (map.delete(hashKey)) {
+        changed = true;
+      }
+    }
     if (changed) {
       this.#upsertSystemConfigStmt.run(configKey, JSON.stringify(Object.fromEntries(map)));
     }
@@ -1634,13 +1954,15 @@ export class ScanCacheDb {
   public getSubtitleSyncOverride(
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
-    subSizeBytes: number
+    subSizeBytes: number,
+    subContentHash?: string
   ): boolean {
     return this.#getSubtitleSyncFlag(
       'subtitle_sync_overrides',
       subStorageScope,
       subRelativePath,
-      subSizeBytes
+      subSizeBytes,
+      subContentHash
     );
   }
 
@@ -1649,26 +1971,32 @@ export class ScanCacheDb {
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
     subSizeBytes: number,
-    ignored: boolean
+    ignored: boolean,
+    subContentHash?: string
   ): void {
     this.#setSubtitleSyncFlag(
       'subtitle_sync_overrides',
       subStorageScope,
       subRelativePath,
       subSizeBytes,
-      ignored
+      ignored,
+      subContentHash
     );
   }
 
-  /** Deletes any persisted ignore override matching `(subStorageScope, subRelativePath)`. */
+  /** Deletes any persisted ignore override matching `(subStorageScope, subRelativePath)` and optional hash key. */
   public deleteSubtitleSyncOverride(
     subStorageScope: AutoDownloadedSubtitleScope,
-    subRelativePath: string
+    subRelativePath: string,
+    subContentHash?: string,
+    subSizeBytes?: number
   ): void {
     this.#deleteSubtitleSyncFlagByPrefix(
       'subtitle_sync_overrides',
       subStorageScope,
-      subRelativePath
+      subRelativePath,
+      subContentHash,
+      subSizeBytes
     );
   }
 
@@ -1676,13 +2004,15 @@ export class ScanCacheDb {
   public getSubtitleSyncManualVerified(
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
-    subSizeBytes: number
+    subSizeBytes: number,
+    subContentHash?: string
   ): boolean {
     return this.#getSubtitleSyncFlag(
       'subtitle_sync_manual_verified',
       subStorageScope,
       subRelativePath,
-      subSizeBytes
+      subSizeBytes,
+      subContentHash
     );
   }
 
@@ -1691,26 +2021,32 @@ export class ScanCacheDb {
     subStorageScope: AutoDownloadedSubtitleScope,
     subRelativePath: string,
     subSizeBytes: number,
-    manualVerified: boolean
+    manualVerified: boolean,
+    subContentHash?: string
   ): void {
     this.#setSubtitleSyncFlag(
       'subtitle_sync_manual_verified',
       subStorageScope,
       subRelativePath,
       subSizeBytes,
-      manualVerified
+      manualVerified,
+      subContentHash
     );
   }
 
-  /** Deletes any persisted manual verification matching `(subStorageScope, subRelativePath)`. */
+  /** Deletes any persisted manual verification matching `(subStorageScope, subRelativePath)` and optional hash key. */
   public deleteSubtitleSyncManualVerified(
     subStorageScope: AutoDownloadedSubtitleScope,
-    subRelativePath: string
+    subRelativePath: string,
+    subContentHash?: string,
+    subSizeBytes?: number
   ): void {
     this.#deleteSubtitleSyncFlagByPrefix(
       'subtitle_sync_manual_verified',
       subStorageScope,
-      subRelativePath
+      subRelativePath,
+      subContentHash,
+      subSizeBytes
     );
   }
 
@@ -1726,6 +2062,7 @@ export class ScanCacheDb {
       const relPath = row.relative_path;
       const itemRelPath = row.item_relative_path;
       const provider = row.provider;
+      const subContentHash = row.sub_content_hash;
       const createdAt = row.created_at;
       if (
         (scope !== 'input' && scope !== 'config') ||
@@ -1741,10 +2078,19 @@ export class ScanCacheDb {
         relativePath: relPath,
         itemRelativePath: itemRelPath,
         provider: provider as SubtitleProviderId,
+        ...(typeof subContentHash === 'string' && subContentHash ? { subContentHash } : {}),
         createdAt
       });
     }
     return out;
+  }
+
+  /** Returns true if any auto-downloaded subtitle row matches the given SHA-256 content hash via index. */
+  public hasAutoDownloadedSubtitleByContentHash(subContentHash: string): boolean {
+    if (this.#closed || !subContentHash) {
+      return false;
+    }
+    return this.#hasAutoSubtitleByContentStmt.get(subContentHash) !== undefined;
   }
 
   /** Records an auto-downloaded subtitle so future cleanup can safely identify app-owned files. */
@@ -1752,12 +2098,24 @@ export class ScanCacheDb {
     entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>,
     nowMs: number = nowEpochMs()
   ): void {
-    this.#runWriteBatch([entry], (item) => {
+    this.upsertAutoDownloadedSubtitles([entry], nowMs);
+  }
+
+  /** Batch-records auto-downloaded subtitles inside a single write transaction. */
+  public upsertAutoDownloadedSubtitles(
+    entries: readonly Omit<AutoDownloadedSubtitleRecord, 'createdAt'>[],
+    nowMs: number = nowEpochMs()
+  ): void {
+    if (this.#closed || entries.length === 0) {
+      return;
+    }
+    this.#runWriteBatch(entries, (item) => {
       this.#upsertAutoSubtitleStmt.run(
         item.storageScope,
         item.relativePath,
         item.itemRelativePath,
         item.provider,
+        item.subContentHash || null,
         nowMs
       );
     });
@@ -1936,29 +2294,58 @@ export async function buildFileStatCacheEntry(
   }
 }
 
-/** Reads a cached `ffprobe` summary from SQLite or probes the file and persists immediately. */
+/** Reads a cached `ffprobe` summary from SQLite (path key then content hash) or probes and persists. */
 export async function probeVideoWithCache(
   db: ScanCacheDb | undefined | null,
   filePath: string,
   relativePosixPath: string,
   probeFile: (targetPath: string) => Promise<MediaProbeSummary>,
   keyPrefix = '',
-  onCacheResult?: (hit: boolean) => void
+  onCacheResult?: (hit: boolean) => void,
+  fingerprintCache?: FingerprintCache,
+  onContentHash?: (contentHash: string) => void
 ): Promise<MediaProbeSummary> {
   const statEntry = db
     ? await buildFileStatCacheEntry(filePath, relativePosixPath, keyPrefix)
     : null;
   if (db && statEntry) {
-    const hit = db.getProbe(statEntry.key);
-    if (hit) {
+    const entry = db.getProbeEntry(statEntry.key);
+    if (entry) {
+      if (entry.contentHash) {
+        onContentHash?.(entry.contentHash);
+      } else if (statEntry.meta.sizeBytes > 0) {
+        const fp = await computeFastFileFingerprint(filePath, fingerprintCache);
+        if (fp && fp.sizeBytes > 0) {
+          db.backfillProbeContentHash(statEntry.key, fp.contentHash);
+          onContentHash?.(fp.contentHash);
+        }
+      }
       onCacheResult?.(true);
-      return hit;
+      return entry.summary;
+    }
+  }
+  const fp =
+    db && statEntry && statEntry.meta.sizeBytes > 0
+      ? await computeFastFileFingerprint(filePath, fingerprintCache)
+      : null;
+  if (db && statEntry && fp && fp.sizeBytes > 0) {
+    const byContent = db.getProbeByContent(fp.contentHash, fp.sizeBytes);
+    if (byContent) {
+      db.setProbe(statEntry.key, { ...statEntry.meta, contentHash: fp.contentHash }, byContent);
+      onContentHash?.(fp.contentHash);
+      onCacheResult?.(true);
+      return byContent;
     }
   }
   onCacheResult?.(false);
   const fresh = await probeFile(filePath);
   if (db && statEntry) {
-    db.setProbe(statEntry.key, statEntry.meta, fresh);
+    const meta =
+      fp && fp.sizeBytes > 0 ? { ...statEntry.meta, contentHash: fp.contentHash } : statEntry.meta;
+    db.setProbe(statEntry.key, meta, fresh);
+    if (fp && fp.sizeBytes > 0) {
+      onContentHash?.(fp.contentHash);
+    }
   }
   return fresh;
 }

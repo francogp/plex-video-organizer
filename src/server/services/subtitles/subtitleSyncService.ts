@@ -25,6 +25,7 @@ import {
   evaluateSubtitleSyncAgainstReference,
   formatConfigSubtitlesPrefix,
   isRepairableClassification,
+  parseAssDialogCues,
   parseFramecrcPgs,
   parseSrtDialogCues,
   resolveSubtitleStorageScope,
@@ -46,6 +47,12 @@ import {
 } from '../../../domain/types.ts';
 import { type AppConfig, resolvePortableInputPath } from '../../config.ts';
 import { ApiRateLimitError } from '../apiRateLimitGuard.ts';
+import {
+  computeFastFileFingerprint,
+  getNonEmptyContentHash,
+  type FileContentFingerprint,
+  type FingerprintCache
+} from '../fileFingerprint.ts';
 import {
   extractEmbeddedTextSubtitle,
   extractPgsFramecrcFull,
@@ -81,6 +88,10 @@ const EMBEDDED_TEXT_CODECS = [
   ...CONVERTIBLE_TEXT_SUBTITLE_CODEC_SET
 ] as const;
 const EMBEDDED_TEXT_SUBTITLE_CODECS: ReadonlySet<string> = new Set(EMBEDDED_TEXT_CODECS);
+const EMBEDDED_RANK_CLEAN_OK = 3;
+const EMBEDDED_RANK_OK_REVIEW = 2;
+const EMBEDDED_RANK_ACTIONABLE = 1;
+const EMBEDDED_RANK_LOW_CONFIDENCE = 0;
 
 /** Domain validation error for subtitle-sync endpoints (maps to HTTP 422). */
 export class SubtitleSyncValidationError extends Error {
@@ -98,6 +109,7 @@ export interface VerifySubtitleSyncOptions {
   readonly onLog?: (level: LogLevel, message: string) => void;
   readonly onProgress?: (update: FfmpegProgressUpdate) => void;
   readonly registerChild?: (child: ChildProcess | null) => void;
+  readonly fingerprintCache?: FingerprintCache;
 }
 
 export interface VerifySubtitleSyncResult {
@@ -133,12 +145,35 @@ function getBackupFilePath(
   return path.join(getBackupDir(configDir), `${hash}.bak.srt`);
 }
 
-function buildSubtitleSyncCacheKey(
-  subStorageScope: AutoDownloadedSubtitleScope,
-  subRelativePath: string,
-  subStat: { readonly size: number; readonly mtimeMs: number },
-  videoStat: { readonly size: number; readonly mtimeMs: number }
-): SubtitleSyncCacheKey {
+interface ClearSubtitleSyncFlagsParams {
+  readonly db: ScanCacheDb | null;
+  readonly scope: AutoDownloadedSubtitleScope;
+  readonly relativePath: string;
+  readonly preSubFp: FileContentFingerprint | null;
+}
+
+function clearSubtitleSyncFlags(params: ClearSubtitleSyncFlagsParams): void {
+  const { db, scope, relativePath, preSubFp } = params;
+  if (!db) {
+    return;
+  }
+  const preSubHash = getNonEmptyContentHash(preSubFp);
+  db.deleteSubtitleSyncManualVerified(scope, relativePath, preSubHash, preSubFp?.sizeBytes);
+  db.deleteSubtitleSyncOverride(scope, relativePath, preSubHash, preSubFp?.sizeBytes);
+}
+
+interface BuildSubtitleSyncCacheKeyParams {
+  readonly subStorageScope: AutoDownloadedSubtitleScope;
+  readonly subRelativePath: string;
+  readonly subStat: { readonly size: number; readonly mtimeMs: number };
+  readonly videoStat: { readonly size: number; readonly mtimeMs: number };
+  readonly subContentHash?: string;
+  readonly videoContentHash?: string;
+}
+
+function buildSubtitleSyncCacheKey(params: BuildSubtitleSyncCacheKeyParams): SubtitleSyncCacheKey {
+  const { subStorageScope, subRelativePath, subStat, videoStat, subContentHash, videoContentHash } =
+    params;
   return {
     subStorageScope,
     subRelativePath,
@@ -146,7 +181,9 @@ function buildSubtitleSyncCacheKey(
     subMtimeMs: subStat.mtimeMs,
     videoSizeBytes: videoStat.size,
     videoMtimeMs: videoStat.mtimeMs,
-    algoVersion: SUBTITLE_SYNC_ALGO_VERSION
+    algoVersion: SUBTITLE_SYNC_ALGO_VERSION,
+    ...(subContentHash && subStat.size > 0 ? { subContentHash } : {}),
+    ...(videoContentHash && videoStat.size > 0 ? { videoContentHash } : {})
   };
 }
 
@@ -338,11 +375,22 @@ function evaluateTier1Text(
   readonly report: SubtitleSyncReport;
   readonly refCues: readonly SubtitleCue[];
 } | null> {
+  const codec = stream.codecName.toLowerCase();
+  const isAss = codec === 'ass' || codec === 'ssa';
+  const format = isAss ? 'ass' : 'srt';
   return evaluateWindowedCueTier(
     'embedded_text',
-    () => extractEmbeddedTextSubtitle(videoPath, stream.index, windows, options.registerChild),
-    () => extractEmbeddedTextSubtitle(videoPath, stream.index, undefined, options.registerChild),
-    parseSrtDialogCues,
+    () =>
+      extractEmbeddedTextSubtitle(videoPath, stream.index, windows, options.registerChild, format),
+    () =>
+      extractEmbeddedTextSubtitle(
+        videoPath,
+        stream.index,
+        undefined,
+        options.registerChild,
+        format
+      ),
+    isAss ? parseAssDialogCues : parseSrtDialogCues,
     spaCues,
     durationSeconds,
     windows,
@@ -542,29 +590,67 @@ async function runCascadeForCues(
     }
   };
 
-  const orderedEmbedded: readonly {
+  type EmbeddedCandidate = {
     readonly kind: 'text' | 'pgs';
     readonly stream: SubtitleStreamInfo;
-  }[] = [
-    ...rankReferenceSubtitleStreams(textStreams, primaryLangs, 'primary').map((stream) => ({
+  };
+  const collectEmbeddedCandidates = (
+    mode: 'primary' | 'fallback'
+  ): readonly EmbeddedCandidate[] => [
+    ...rankReferenceSubtitleStreams(textStreams, primaryLangs, mode).map((stream) => ({
       kind: 'text' as const,
       stream
     })),
-    ...rankReferenceSubtitleStreams(pgsStreams, primaryLangs, 'primary').map((stream) => ({
-      kind: 'pgs' as const,
-      stream
-    })),
-    ...rankReferenceSubtitleStreams(textStreams, primaryLangs, 'fallback').map((stream) => ({
-      kind: 'text' as const,
-      stream
-    })),
-    ...rankReferenceSubtitleStreams(pgsStreams, primaryLangs, 'fallback').map((stream) => ({
+    ...rankReferenceSubtitleStreams(pgsStreams, primaryLangs, mode).map((stream) => ({
       kind: 'pgs' as const,
       stream
     }))
   ];
+  const isCleanOk = (report: SubtitleSyncReport): boolean =>
+    report.classification === 'OK' && !report.reviewWarning;
+  const getEmbeddedRank = (report: SubtitleSyncReport): number => {
+    if (isCleanOk(report)) {
+      return EMBEDDED_RANK_CLEAN_OK;
+    }
+    if (report.classification === 'OK') {
+      return EMBEDDED_RANK_OK_REVIEW;
+    }
+    return report.classification === 'LOW_CONFIDENCE'
+      ? EMBEDDED_RANK_LOW_CONFIDENCE
+      : EMBEDDED_RANK_ACTIONABLE;
+  };
+  const isBetterEmbeddedCandidate = (
+    next: SubtitleSyncReport,
+    current: SubtitleSyncReport
+  ): boolean => {
+    const rankDiff = getEmbeddedRank(next) - getEmbeddedRank(current);
+    if (rankDiff !== 0) {
+      return rankDiff > 0;
+    }
+    return next.meanCorr > current.meanCorr;
+  };
 
-  for (const candidate of orderedEmbedded) {
+  let bestEmbedded: {
+    readonly report: SubtitleSyncReport;
+    readonly cachedRef: CachedReference;
+  } | null = null;
+  for (const candidate of collectEmbeddedCandidates('primary')) {
+    const result = await tryEvaluateStream(candidate.kind, candidate.stream);
+    if (!result) {
+      continue;
+    }
+    if (isCleanOk(result.report)) {
+      return result;
+    }
+    if (!bestEmbedded || isBetterEmbeddedCandidate(result.report, bestEmbedded.report)) {
+      bestEmbedded = result;
+    }
+  }
+  if (bestEmbedded) {
+    return bestEmbedded;
+  }
+
+  for (const candidate of collectEmbeddedCandidates('fallback')) {
     const result = await tryEvaluateStream(candidate.kind, candidate.stream);
     if (result) {
       return result;
@@ -752,6 +838,7 @@ interface ActiveSubSyncContext {
   readonly storageScope: AutoDownloadedSubtitleScope;
   readonly readableSubPath: string;
   readonly subStat: { readonly size: number; readonly mtimeMs: number };
+  readonly subFp: FileContentFingerprint | null;
   readonly ignoredByUser: boolean;
   readonly manualVerified: boolean;
 }
@@ -759,7 +846,8 @@ interface ActiveSubSyncContext {
 async function resolveActiveSubSyncContext(
   item: ScannedItem,
   config: AppConfig,
-  db: ScanCacheDb | null
+  db: ScanCacheDb | null,
+  fingerprintCache?: FingerprintCache
 ): Promise<ActiveSubSyncContext | null> {
   const activeSub = selectActiveSpanishSubtitle(
     item.externalSubtitles,
@@ -771,20 +859,91 @@ async function resolveActiveSubSyncContext(
   const storageScope = resolveSubtitleStorageScope(activeSub.path, config.configDir);
   const readableSubPath = await resolveReadablePath(config, activeSub.path, activeSub.relativePath);
   const subStat = await fs.stat(readableSubPath);
+  const subFp =
+    subStat.size > 0 ? await computeFastFileFingerprint(readableSubPath, fingerprintCache) : null;
+  const subContentHash = getNonEmptyContentHash(subFp);
   const ignoredByUser = db
-    ? db.getSubtitleSyncOverride(storageScope, activeSub.relativePath, subStat.size)
+    ? db.getSubtitleSyncOverride(storageScope, activeSub.relativePath, subStat.size, subContentHash)
     : false;
   const manualVerified = db
-    ? db.getSubtitleSyncManualVerified(storageScope, activeSub.relativePath, subStat.size)
+    ? db.getSubtitleSyncManualVerified(
+        storageScope,
+        activeSub.relativePath,
+        subStat.size,
+        subContentHash
+      )
     : false;
   return {
     activeSub,
     storageScope,
     readableSubPath,
     subStat,
+    subFp,
     ignoredByUser,
     manualVerified
   };
+}
+
+interface LookupSubtitleSyncCacheParams {
+  readonly db: ScanCacheDb;
+  readonly ctx: ActiveSubSyncContext;
+  readonly videoPath: string;
+  readonly videoStat: { readonly size: number; readonly mtimeMs: number };
+  readonly fingerprintCache?: FingerprintCache;
+}
+
+async function lookupSubtitleSyncCacheWithContentFallback(
+  params: LookupSubtitleSyncCacheParams
+): Promise<{
+  readonly cached: SubtitleSyncReport | null;
+  readonly videoFp: FileContentFingerprint | null;
+}> {
+  const { db, ctx, videoPath, videoStat, fingerprintCache } = params;
+  const subHash = getNonEmptyContentHash(ctx.subFp);
+  const baseKey = buildSubtitleSyncCacheKey({
+    subStorageScope: ctx.storageScope,
+    subRelativePath: ctx.activeSub.relativePath,
+    subStat: ctx.subStat,
+    videoStat,
+    subContentHash: subHash
+  });
+  const entry = db.getSubtitleSyncCacheEntry(baseKey);
+  if (entry) {
+    let videoFp: FileContentFingerprint | null = null;
+    if ((!entry.subContentHash || !entry.videoContentHash) && subHash && videoStat.size > 0) {
+      videoFp = await computeFastFileFingerprint(videoPath, fingerprintCache);
+      if (videoFp && videoFp.sizeBytes > 0) {
+        db.backfillSubtitleSyncContentHashes(baseKey, subHash, videoFp.contentHash);
+      }
+    }
+    return { cached: entry.report, videoFp };
+  }
+  const videoFp =
+    videoStat.size > 0 ? await computeFastFileFingerprint(videoPath, fingerprintCache) : null;
+  if (subHash && videoFp && videoFp.sizeBytes > 0) {
+    const byContent = db.getSubtitleSyncCacheByContent(
+      subHash,
+      videoFp.contentHash,
+      SUBTITLE_SYNC_ALGO_VERSION,
+      ctx.subStat.size,
+      videoStat.size
+    );
+    if (byContent) {
+      db.setSubtitleSyncCache(
+        buildSubtitleSyncCacheKey({
+          subStorageScope: ctx.storageScope,
+          subRelativePath: ctx.activeSub.relativePath,
+          subStat: ctx.subStat,
+          videoStat,
+          subContentHash: subHash,
+          videoContentHash: videoFp.contentHash
+        }),
+        byContent
+      );
+      return { cached: byContent, videoFp };
+    }
+  }
+  return { cached: null, videoFp };
 }
 
 function hydrateFromSkippedContext(
@@ -833,12 +992,13 @@ function hydrateFromSkippedContext(
 export async function hydrateSkippedSubtitleSync(
   item: ScannedItem,
   config: AppConfig,
-  db: ScanCacheDb | null
+  db: ScanCacheDb | null,
+  fingerprintCache?: FingerprintCache
 ): Promise<VerifySubtitleSyncResult | null> {
   if (!db) {
     return null;
   }
-  const ctx = await resolveActiveSubSyncContext(item, config, db);
+  const ctx = await resolveActiveSubSyncContext(item, config, db, fingerprintCache);
   if (!ctx || (!ctx.ignoredByUser && !ctx.manualVerified)) {
     return null;
   }
@@ -847,14 +1007,14 @@ export async function hydrateSkippedSubtitleSync(
   try {
     const videoPath = await resolveReadableVideoPath(item, config);
     const videoStat = await fs.stat(videoPath);
-    cached = db.getSubtitleSyncCache(
-      buildSubtitleSyncCacheKey(
-        ctx.storageScope,
-        ctx.activeSub.relativePath,
-        ctx.subStat,
-        videoStat
-      )
-    );
+    const lookedUp = await lookupSubtitleSyncCacheWithContentFallback({
+      db,
+      ctx,
+      videoPath,
+      videoStat,
+      fingerprintCache
+    });
+    cached = lookedUp.cached;
   } catch {
     cached = null;
   }
@@ -870,20 +1030,28 @@ export async function verifyItemSubtitleSync(
   db: ScanCacheDb | null,
   options: VerifySubtitleSyncOptions = {}
 ): Promise<VerifySubtitleSyncResult> {
-  const ctx = await resolveActiveSubSyncContext(item, config, db);
+  const ctx = await resolveActiveSubSyncContext(item, config, db, options.fingerprintCache);
   if (!ctx) {
     return { item, report: null };
   }
 
-  const { activeSub, storageScope, readableSubPath, subStat, ignoredByUser } = ctx;
-  let { manualVerified } = ctx;
+  const { activeSub, storageScope, readableSubPath, subStat, subFp } = ctx;
+  let { ignoredByUser, manualVerified } = ctx;
+  const subHash = getNonEmptyContentHash(subFp);
   const videoPath = await resolveReadableVideoPath(item, config);
   const videoStat = await fs.stat(videoPath);
+  let videoFp: FileContentFingerprint | null = null;
 
   if (!options.bypassCache && db) {
-    const cached = db.getSubtitleSyncCache(
-      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, subStat, videoStat)
-    );
+    const lookedUp = await lookupSubtitleSyncCacheWithContentFallback({
+      db,
+      ctx,
+      videoPath,
+      videoStat,
+      fingerprintCache: options.fingerprintCache
+    });
+    videoFp = lookedUp.videoFp;
+    const cached = lookedUp.cached;
     if (ignoredByUser || manualVerified) {
       const rawSrt = cached ? undefined : await fs.readFile(readableSubPath, 'utf8');
       return hydrateFromSkippedContext(item, ctx, cached, rawSrt);
@@ -915,14 +1083,24 @@ export async function verifyItemSubtitleSync(
 
   // If an explicit Re-check found a real reference, clear stale manualVerified override.
   if (options.bypassCache && baseReport.referenceSource !== 'none' && manualVerified) {
-    db?.setSubtitleSyncManualVerified(storageScope, activeSub.relativePath, subStat.size, false);
+    db?.setSubtitleSyncManualVerified(
+      storageScope,
+      activeSub.relativePath,
+      subStat.size,
+      false,
+      subHash
+    );
     manualVerified = false;
   }
 
   const autoKey = formatAutoSubtitleCompositeKey(storageScope, activeSub.relativePath);
   const isAuto =
     activeSub.downloadOrigin === 'auto' ||
-    Boolean(db?.getAllAutoDownloadedSubtitles().has(autoKey));
+    Boolean(
+      db &&
+      (db.getAllAutoDownloadedSubtitles().has(autoKey) ||
+        (subHash && db.hasAutoDownloadedSubtitleByContentHash(subHash)))
+    );
 
   let finalReport: SubtitleSyncReport = { ...baseReport, ignoredByUser, manualVerified };
   let updatedSub: ExternalSubtitleFile = { ...activeSub, syncReport: finalReport };
@@ -941,6 +1119,11 @@ export async function verifyItemSubtitleSync(
         )
       : null;
 
+  if (db && !videoFp && videoStat.size > 0) {
+    videoFp = await computeFastFileFingerprint(videoPath, options.fingerprintCache);
+  }
+  const videoHash = getNonEmptyContentHash(videoFp);
+
   if (candidateAutoSrt !== null && autoVerify && !autoVerify.degraded) {
     await ensurePristineBackup(
       readableSubPath,
@@ -949,16 +1132,43 @@ export async function verifyItemSubtitleSync(
       activeSub.relativePath
     );
     await writeAtomicFileSameDir(readableSubPath, candidateAutoSrt);
+    options.fingerprintCache?.delete(readableSubPath);
     const postStat = await fs.stat(readableSubPath);
+    const postSubFp = postStat.size > 0 ? await computeFastFileFingerprint(readableSubPath) : null;
+    if (postSubFp) {
+      options.fingerprintCache?.set(readableSubPath, postSubFp);
+    }
+    clearSubtitleSyncFlags({
+      db,
+      scope: storageScope,
+      relativePath: activeSub.relativePath,
+      preSubFp: subFp
+    });
+    ignoredByUser = false;
+    manualVerified = false;
     finalReport = { ...autoVerify.postReport, ignoredByUser, manualVerified };
     updatedSub = { ...updatedSub, syncReport: finalReport };
     db?.setSubtitleSyncCache(
-      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, postStat, videoStat),
+      buildSubtitleSyncCacheKey({
+        subStorageScope: storageScope,
+        subRelativePath: activeSub.relativePath,
+        subStat: postStat,
+        videoStat,
+        subContentHash: getNonEmptyContentHash(postSubFp),
+        videoContentHash: videoHash
+      }),
       finalReport
     );
   } else {
     db?.setSubtitleSyncCache(
-      buildSubtitleSyncCacheKey(storageScope, activeSub.relativePath, subStat, videoStat),
+      buildSubtitleSyncCacheKey({
+        subStorageScope: storageScope,
+        subRelativePath: activeSub.relativePath,
+        subStat,
+        videoStat,
+        subContentHash: subHash,
+        videoContentHash: videoHash
+      }),
       finalReport
     );
   }
@@ -1013,12 +1223,28 @@ export async function repairItemSubtitleSync(
   }
 
   await ensurePristineBackup(readableSubPath, config.configDir, origScope, activeSub.relativePath);
+  const preSubFp = await computeFastFileFingerprint(readableSubPath);
   const target = await resolveWritableRepairTarget(item, activeSub, config);
   await writeAtomicFileSameDir(target.targetPath, repairedContent);
 
-  const [postStat, videoStat] = await Promise.all([fs.stat(target.targetPath), fs.stat(videoPath)]);
-  db?.deleteSubtitleSyncManualVerified(origScope, activeSub.relativePath);
-  db?.deleteSubtitleSyncManualVerified(target.scope, target.relativePath);
+  const [postStat, videoStat, postSubFp, videoFp] = await Promise.all([
+    fs.stat(target.targetPath),
+    fs.stat(videoPath),
+    computeFastFileFingerprint(target.targetPath),
+    computeFastFileFingerprint(videoPath)
+  ]);
+  clearSubtitleSyncFlags({
+    db,
+    scope: origScope,
+    relativePath: activeSub.relativePath,
+    preSubFp
+  });
+  clearSubtitleSyncFlags({
+    db,
+    scope: target.scope,
+    relativePath: target.relativePath,
+    preSubFp
+  });
 
   const repairedReport: SubtitleSyncReport = {
     ...postReport,
@@ -1026,7 +1252,14 @@ export async function repairItemSubtitleSync(
   };
 
   db?.setSubtitleSyncCache(
-    buildSubtitleSyncCacheKey(target.scope, target.relativePath, postStat, videoStat),
+    buildSubtitleSyncCacheKey({
+      subStorageScope: target.scope,
+      subRelativePath: target.relativePath,
+      subStat: postStat,
+      videoStat,
+      subContentHash: getNonEmptyContentHash(postSubFp),
+      videoContentHash: getNonEmptyContentHash(videoFp)
+    }),
     repairedReport
   );
 
@@ -1163,6 +1396,12 @@ export async function findBestSubtitleCandidateForItem(
         item.externalSubtitles,
         formatConfigSubtitlesPrefix(config.configDir)
       );
+      const readableExistingPath = existing
+        ? await resolveReadablePath(config, existing.path, existing.relativePath)
+        : undefined;
+      const preSubFp = readableExistingPath
+        ? await computeFastFileFingerprint(readableExistingPath)
+        : null;
       const target = existing
         ? await resolveWritableRepairTarget(item, existing, config)
         : {
@@ -1183,11 +1422,27 @@ export async function findBestSubtitleCandidateForItem(
         db?.deleteAutoDownloadedSubtitlesByKeys([
           { storageScope: existingScope, relativePath: existing.relativePath }
         ]);
-        db?.deleteSubtitleSyncManualVerified(existingScope, existing.relativePath);
+        clearSubtitleSyncFlags({
+          db,
+          scope: existingScope,
+          relativePath: existing.relativePath,
+          preSubFp
+        });
       }
-      const postStat = await fs.stat(target.targetPath);
+      const [postStat, postSubFp, videoFp] = await Promise.all([
+        fs.stat(target.targetPath),
+        computeFastFileFingerprint(target.targetPath),
+        computeFastFileFingerprint(videoPath)
+      ]);
       db?.setSubtitleSyncCache(
-        buildSubtitleSyncCacheKey(target.scope, target.relativePath, postStat, videoStat),
+        buildSubtitleSyncCacheKey({
+          subStorageScope: target.scope,
+          subRelativePath: target.relativePath,
+          subStat: postStat,
+          videoStat,
+          subContentHash: getNonEmptyContentHash(postSubFp),
+          videoContentHash: getNonEmptyContentHash(videoFp)
+        }),
         finalReport
       );
       db?.deleteAutoDownloadedSubtitlesByKeys([
@@ -1247,12 +1502,17 @@ export async function deleteItemSubtitleShadow(
       'Subtitle directory is read-only; no writable shadow subtitle exists to delete.'
     );
   }
+  const preSubFp = await computeFastFileFingerprint(activeSub.path);
   await fs.rm(activeSub.path, { force: true });
   const backupPath = getBackupFilePath(config.configDir, scope, activeSub.relativePath);
   await fs.rm(backupPath, { force: true });
   db?.deleteSubtitleSyncCache(scope, activeSub.relativePath);
-  db?.deleteSubtitleSyncOverride(scope, activeSub.relativePath);
-  db?.deleteSubtitleSyncManualVerified(scope, activeSub.relativePath);
+  clearSubtitleSyncFlags({
+    db,
+    scope,
+    relativePath: activeSub.relativePath,
+    preSubFp
+  });
   db?.deleteAutoDownloadedSubtitlesByKeys([
     {
       storageScope: scope,

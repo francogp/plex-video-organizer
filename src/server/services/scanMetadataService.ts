@@ -40,7 +40,7 @@ import {
   type TvdbId,
   type UserItemOverrides
 } from '../../domain/types.ts';
-import { buildMountPathsMap, type AppConfig } from '../config.ts';
+import { buildMountPathsMap, resolvePortableInputPath, type AppConfig } from '../config.ts';
 import {
   ApiRateLimitError,
   createApiRateLimitGuard,
@@ -49,6 +49,12 @@ import {
 } from './apiRateLimitGuard.ts';
 import type { EtaPredictor } from './etaPredictor.ts';
 import { runEtaTrackedPool } from './etaSlotSupervisor.ts';
+import {
+  buildContentIdentityKey,
+  computeFastFileFingerprint,
+  getNonEmptyContentHash,
+  type FingerprintCache
+} from './fileFingerprint.ts';
 import { JobProgressCoordinator } from './jobProgressCoordinator.ts';
 import {
   MOUNT_TIER_NONE,
@@ -76,6 +82,7 @@ import {
   type AutoDownloadedSubtitleRecord,
   type ItemManualOverride,
   type ItemTrackOverride,
+  type OverrideContentHashEntry,
   type ScanCacheDb
 } from './scanCacheDb.ts';
 import {
@@ -100,6 +107,7 @@ const PERCENT_MAX = 100;
 const MS_PER_SECOND = 1000;
 const SUBTITLE_DOWNLOAD_CONCURRENCY = 3;
 const SUBTITLE_SYNC_CONCURRENCY = 2;
+const HYDRATION_CONCURRENCY = 4;
 const SCAN_DISCOVER_WEIGHT = 0.08;
 const SCAN_METADATA_WEIGHT = 0.14;
 const SCAN_SUBTITLES_WEIGHT = 0.14;
@@ -321,8 +329,9 @@ function annotateAndPrioritizeCandidates(
       (a, b) =>
         a.entityMatchRank - b.entityMatchRank ||
         a.mountMatchTier - b.mountMatchTier ||
-        a.candidateMatchRank - b.candidateMatchRank ||
-        a.providerPriority - b.providerPriority
+        (mediaKind === 'tv' && a.mountMatchTier === MOUNT_TIER_NONE
+          ? a.providerPriority - b.providerPriority || a.candidateMatchRank - b.candidateMatchRank
+          : a.candidateMatchRank - b.candidateMatchRank || a.providerPriority - b.providerPriority)
     )
     .map((entry) => entry.candidate);
 }
@@ -1004,9 +1013,19 @@ export interface ExecuteScanWorkflowOptions {
   readonly onTouchTrackOverrides?: (relativePaths: readonly string[]) => void;
   readonly persistedManualOverrides?: ReadonlyMap<string, ItemManualOverride>;
   readonly onTouchManualOverrides?: (relativePaths: readonly string[]) => void;
+  readonly onUpsertTrackOverrides?: (
+    entries: readonly Omit<ItemTrackOverride, 'updatedAt'>[]
+  ) => void;
+  readonly onUpsertManualOverrides?: (
+    entries: readonly Omit<ItemManualOverride, 'updatedAt'>[]
+  ) => void;
+  readonly onBackfillOverrideContentHashes?: (entries: readonly OverrideContentHashEntry[]) => void;
   readonly persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>;
   readonly onRecordAutoDownloadedSubtitle?: (
     entry: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>
+  ) => void;
+  readonly onRecordAutoDownloadedSubtitles?: (
+    entries: readonly Omit<AutoDownloadedSubtitleRecord, 'createdAt'>[]
   ) => void;
   readonly scanCacheDb?: ScanCacheDb | null;
   readonly onCoordinatorCreated?: (coordinator: JobProgressCoordinator) => void;
@@ -1081,6 +1100,135 @@ interface EnrichSecondaryLookupParams {
   readonly queryHint?: string;
 }
 
+function createSecondaryLookupOptions(
+  lookupOptions: MetadataLookupOptions,
+  onError: () => void
+): MetadataLookupOptions {
+  return {
+    preferredLanguages: lookupOptions.preferredLanguages,
+    onLog: lookupOptions.onLog,
+    throwOnFailure: false,
+    onDiagnostic: (diagnostic) => {
+      onError();
+      lookupOptions.onLog?.('warn', diagnostic.message);
+    }
+  };
+}
+
+interface EnrichTvAlternativesParams {
+  readonly candidates: readonly MetadataCandidate[];
+  readonly seed?: MetadataCandidate;
+  readonly config: AppConfig;
+  readonly lookupOptions: MetadataLookupOptions;
+  readonly lookupCache?: Map<string, readonly MetadataCandidate[]>;
+  readonly metadataGuard?: ApiRateLimitGuard;
+}
+
+interface SecondaryTvdbLookupParams {
+  readonly tvdbId: TvdbId;
+  readonly lookupOptions: MetadataLookupOptions;
+  readonly lookupCache?: Map<string, readonly MetadataCandidate[]>;
+}
+
+async function lookupTvmazeByTvdbCached(
+  params: SecondaryTvdbLookupParams
+): Promise<readonly MetadataCandidate[]> {
+  const { tvdbId, lookupOptions, lookupCache } = params;
+  const cacheKey = `tv:tvmaze-by-tvdb:${tvdbId}`;
+  const cached = lookupCache?.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let hadError = false;
+  const secondaryOptions = createSecondaryLookupOptions(lookupOptions, () => {
+    hadError = true;
+  });
+  const res = await lookupSeriesByTvdbId(tvdbId, undefined, fetch, secondaryOptions);
+  const found = res ? [res] : [];
+  if (found.length > 0 || !hadError) {
+    lookupCache?.set(cacheKey, found);
+  }
+  return found;
+}
+
+interface SecondaryOmdbLookupParams {
+  readonly imdbId: NonNullable<MetadataCandidate['imdbId']>;
+  readonly omdbApiKey: string;
+  readonly topTvdbId?: TvdbId;
+  readonly isAnimated?: boolean;
+  readonly lookupOptions: MetadataLookupOptions;
+  readonly lookupCache?: Map<string, readonly MetadataCandidate[]>;
+}
+
+async function lookupOmdbAlternativeCached(
+  params: SecondaryOmdbLookupParams
+): Promise<readonly MetadataCandidate[]> {
+  const { imdbId, omdbApiKey, topTvdbId, isAnimated, lookupOptions, lookupCache } = params;
+  const cacheKey = `tv:imdb-alt:${imdbId}:omdb`;
+  const cached = lookupCache?.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let hadError = false;
+  const secondaryOptions = createSecondaryLookupOptions(lookupOptions, () => {
+    hadError = true;
+  });
+  const res = await lookupMovieByImdbId(imdbId, omdbApiKey, fetch, secondaryOptions);
+  const valid =
+    res && res.source !== 'manual'
+      ? {
+          ...res,
+          tvdbId: res.tvdbId ?? topTvdbId,
+          isAnimated: res.isAnimated ?? isAnimated
+        }
+      : undefined;
+  const found = valid ? [valid] : [];
+  if (found.length > 0 || !hadError) {
+    lookupCache?.set(cacheKey, found);
+  }
+  return found;
+}
+
+async function enrichTvCandidateAlternatives(
+  params: EnrichTvAlternativesParams
+): Promise<readonly MetadataCandidate[]> {
+  const { candidates, seed, config, lookupOptions, lookupCache, metadataGuard } = params;
+  if (candidates.length === 0 || metadataGuard?.isAborted()) {
+    return candidates;
+  }
+  const primary = candidates[0];
+  const topTvdbId = primary?.tvdbId ?? seed?.tvdbId;
+  let topImdbId = primary?.imdbId ?? seed?.imdbId;
+  const secondaryMatches: MetadataCandidate[] = [];
+
+  if (topTvdbId && !candidates.some((c) => c.source === 'tvmaze' && c.tvdbId === topTvdbId)) {
+    const found = await lookupTvmazeByTvdbCached({ tvdbId: topTvdbId, lookupOptions, lookupCache });
+    secondaryMatches.push(...found);
+    topImdbId ??= found.find((c) => Boolean(c.imdbId))?.imdbId;
+  }
+
+  const shouldLookupOmdb =
+    !metadataGuard?.isAborted() &&
+    Boolean(config.omdbApiKey) &&
+    Boolean(topImdbId) &&
+    !candidates.some((c) => (c.source === 'imdb' || c.source === 'omdb') && c.imdbId === topImdbId);
+  if (shouldLookupOmdb && topImdbId && config.omdbApiKey) {
+    const found = await lookupOmdbAlternativeCached({
+      imdbId: topImdbId,
+      omdbApiKey: config.omdbApiKey,
+      topTvdbId,
+      isAnimated: primary?.isAnimated,
+      lookupOptions,
+      lookupCache
+    });
+    secondaryMatches.push(...found);
+  }
+
+  return secondaryMatches.length > 0
+    ? mergeDeduplicatedCandidates(candidates, secondaryMatches)
+    : candidates;
+}
+
 async function enrichCandidatesWithLibrarySecondaryLookup(
   params: EnrichSecondaryLookupParams
 ): Promise<readonly MetadataCandidate[]> {
@@ -1118,16 +1266,7 @@ async function enrichCandidatesWithLibrarySecondaryLookup(
     if (metadataGuard?.isAborted()) {
       break;
     }
-    const cacheKey = `tv:tvmaze-by-tvdb:${tvdbId}`;
-    let found = lookupCache?.get(cacheKey);
-    if (found === undefined) {
-      const res = await lookupSeriesByTvdbId(tvdbId, undefined, fetch, {
-        ...lookupOptions,
-        throwOnFailure: false
-      });
-      found = res ? [res] : [];
-      lookupCache?.set(cacheKey, found);
-    }
+    const found = await lookupTvmazeByTvdbCached({ tvdbId, lookupOptions, lookupCache });
     secondaryMatches.push(...found);
   }
 
@@ -1142,11 +1281,14 @@ async function enrichCandidatesWithLibrarySecondaryLookup(
     const queryCacheKey = `tv:tvmaze-fallback:${cleanQuery.toLowerCase()}`;
     let fallbackList = lookupCache?.get(queryCacheKey);
     if (fallbackList === undefined) {
-      fallbackList = await searchTvShows(cleanQuery, undefined, fetch, {
-        ...lookupOptions,
-        throwOnFailure: false
+      let hadError = false;
+      const secondaryOptions = createSecondaryLookupOptions(lookupOptions, () => {
+        hadError = true;
       });
-      lookupCache?.set(queryCacheKey, fallbackList);
+      fallbackList = await searchTvShows(cleanQuery, undefined, fetch, secondaryOptions);
+      if (fallbackList.length > 0 || !hadError) {
+        lookupCache?.set(queryCacheKey, fallbackList);
+      }
     }
     secondaryMatches.push(...fallbackList);
   }
@@ -1175,11 +1317,28 @@ async function searchItemFallbackMetadata(
     const lookupKey = `${item.mediaKind}:${query.toLowerCase()}:${String(item.parsedYear ?? '')}`;
     let result = lookupCache.get(lookupKey);
     if (result === undefined) {
-      result =
-        item.mediaKind === 'movie'
-          ? await searchMovies(query, item.parsedYear, config.omdbApiKey, fetch, lookupOptions)
-          : await searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions);
-      if (result.length > 0 || itemDiagnostics.length === 0) {
+      let hadSecondaryError = false;
+      if (item.mediaKind === 'movie') {
+        result = await searchMovies(
+          query,
+          item.parsedYear,
+          config.omdbApiKey,
+          fetch,
+          lookupOptions
+        );
+      } else if (config.tvdbApiKey) {
+        const secondaryOptions = createSecondaryLookupOptions(lookupOptions, () => {
+          hadSecondaryError = true;
+        });
+        const [tvPrimary, tvSecondary] = await Promise.all([
+          searchTvShows(query, config.tvdbApiKey, fetch, lookupOptions),
+          searchTvShows(query, undefined, fetch, secondaryOptions)
+        ]);
+        result = mergeDeduplicatedCandidates(tvPrimary, tvSecondary);
+      } else {
+        result = await searchTvShows(query, undefined, fetch, lookupOptions);
+      }
+      if ((result.length > 0 || itemDiagnostics.length === 0) && !hadSecondaryError) {
         lookupCache.set(lookupKey, result);
       }
     }
@@ -1194,8 +1353,19 @@ async function searchItemFallbackMetadata(
     tvdbId: cand.tvdbId ?? seed?.tvdbId,
     tmdbId: cand.tmdbId ?? seed?.tmdbId
   }));
+  const withAlternatives =
+    item.mediaKind === 'tv'
+      ? await enrichTvCandidateAlternatives({
+          candidates: mergedRaw,
+          seed,
+          config,
+          lookupOptions,
+          lookupCache,
+          metadataGuard
+        })
+      : mergedRaw;
   const enrichedRaw = await enrichCandidatesWithLibrarySecondaryLookup({
-    candidates: mergedRaw,
+    candidates: withAlternatives,
     mediaKind: item.mediaKind,
     mountLookup,
     config,
@@ -1312,7 +1482,17 @@ async function resolveSingleItemMetadata(
   const candidates = directMatch
     ? annotateAndPrioritizeCandidates(
         await enrichCandidatesWithLibrarySecondaryLookup({
-          candidates: [directMatch],
+          candidates:
+            item.mediaKind === 'tv'
+              ? await enrichTvCandidateAlternatives({
+                  candidates: [directMatch],
+                  seed,
+                  config,
+                  lookupOptions,
+                  lookupCache,
+                  metadataGuard
+                })
+              : [directMatch],
           mediaKind: item.mediaKind,
           mountLookup,
           config,
@@ -1574,7 +1754,8 @@ async function downloadFirstAvailableCandidate(
 async function autoDownloadMissingSpanishSubtitles(
   items: readonly ScannedItem[],
   options: ExecuteScanWorkflowOptions,
-  emitter: ParallelScanProgressEmitter
+  emitter: ParallelScanProgressEmitter,
+  fingerprintCache?: FingerprintCache
 ): Promise<readonly ScannedItem[]> {
   const missingIndices: number[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -1675,10 +1856,18 @@ async function autoDownloadMissingSpanishSubtitles(
             result[idx] = { ...item, subtitleStatus: { status: 'not_found' } };
             return { result: undefined };
           }
+          // Invalidate any fingerprint cached before overwriting an existing path.
+          fingerprintCache?.delete(resolved.downloaded.path);
+          const subFp = await computeFastFileFingerprint(
+            resolved.downloaded.path,
+            fingerprintCache
+          );
+          const subContentHash = getNonEmptyContentHash(subFp);
           options.onRecordAutoDownloadedSubtitle?.({
             ...buildAutoSubtitleKey(options.config, resolved.downloaded),
             itemRelativePath: normalizePosixRelativePath(item.relativePath),
-            provider: resolved.candidate.provider
+            provider: resolved.candidate.provider,
+            ...(subContentHash ? { subContentHash } : {})
           });
           result[idx] = attachDownloadedSubtitle(
             item,
@@ -1729,7 +1918,8 @@ async function autoDownloadMissingSpanishSubtitles(
 async function runScanAudioAnalysisPhase(
   rawScanned: readonly ScannedItem[],
   options: ExecuteScanWorkflowOptions,
-  emitter: ParallelScanProgressEmitter
+  emitter: ParallelScanProgressEmitter,
+  fingerprintCache?: FingerprintCache
 ): Promise<readonly ScannedItem[]> {
   const scanStartedAtMs = performance.now();
   try {
@@ -1797,7 +1987,8 @@ async function runScanAudioAnalysisPhase(
         },
         shouldSkipItem: options.isItemSkipped,
         etaPredictor: options.etaPredictor,
-        shouldCancelAudio: options.isAudioCancelled
+        shouldCancelAudio: options.isAudioCancelled,
+        fingerprintCache
       }
     );
   } finally {
@@ -1908,7 +2099,8 @@ function createStage2Semaphore(): () => Promise<() => void> {
 async function runSubtitleSyncVerificationPhase(
   items: readonly ScannedItem[],
   options: ExecuteScanWorkflowOptions,
-  emitter: ParallelScanProgressEmitter
+  emitter: ParallelScanProgressEmitter,
+  fingerprintCache?: FingerprintCache
 ): Promise<readonly ScannedItem[]> {
   const deduped = items.map((item) =>
     deduplicateItemShadowSubtitles(item, options.config.configDir)
@@ -1933,7 +2125,8 @@ async function runSubtitleSyncVerificationPhase(
       const skipped = await hydrateSkippedSubtitleSync(
         item,
         options.config,
-        options.scanCacheDb ?? null
+        options.scanCacheDb ?? null,
+        fingerprintCache
       );
       if (skipped) {
         updatedById.set(item.id, skipped.item);
@@ -1976,6 +2169,7 @@ async function runSubtitleSyncVerificationPhase(
               autoRepair: true,
               onLog: options.onLog,
               acquireStage2Slot,
+              fingerprintCache,
               onProgress: (p): void => {
                 reportProgress({
                   fraction: p.percent / PERCENT_MAX,
@@ -2010,13 +2204,23 @@ async function runSubtitleSyncVerificationPhase(
 function mergePreservedCandidatesOnRescan(
   items: readonly ScannedItem[],
   previousItemsByPath: ReadonlyMap<string, ScannedItem> | undefined,
-  mountLookup: MountLibraryLookup
+  mountLookup: MountLibraryLookup,
+  prevByContent?: ReadonlyMap<string, ScannedItem>
 ): readonly ScannedItem[] {
-  if (!previousItemsByPath || previousItemsByPath.size === 0) {
+  if (
+    (!previousItemsByPath || previousItemsByPath.size === 0) &&
+    (!prevByContent || prevByContent.size === 0)
+  ) {
     return items;
   }
   return items.map((item) => {
-    const prev = previousItemsByPath.get(normalizePosixRelativePath(item.relativePath));
+    const relKey = normalizePosixRelativePath(item.relativePath);
+    const byPath = previousItemsByPath?.get(relKey);
+    const byContent =
+      !byPath && item.contentHash && item.probe.sizeBytes > 0
+        ? prevByContent?.get(buildContentIdentityKey(item.contentHash, item.probe.sizeBytes))
+        : undefined;
+    const prev = byPath ?? byContent;
     if (
       !prev ||
       prev.probe.sizeBytes !== item.probe.sizeBytes ||
@@ -2047,12 +2251,19 @@ function mergePreservedCandidatesOnRescan(
   });
 }
 
+interface MetadataAndSubtitlesBranchParams {
+  readonly rawScanned: readonly ScannedItem[];
+  readonly lookupCache: Map<string, readonly MetadataCandidate[]>;
+  readonly options: ExecuteScanWorkflowOptions;
+  readonly emitter: ParallelScanProgressEmitter;
+  readonly fingerprintCache?: FingerprintCache;
+  readonly prevByContent?: ReadonlyMap<string, ScannedItem>;
+}
+
 async function runMetadataAndSubtitlesBranch(
-  rawScanned: readonly ScannedItem[],
-  lookupCache: Map<string, readonly MetadataCandidate[]>,
-  options: ExecuteScanWorkflowOptions,
-  emitter: ParallelScanProgressEmitter
+  params: MetadataAndSubtitlesBranchParams
 ): Promise<readonly ScannedItem[]> {
+  const { rawScanned, lookupCache, options, emitter, fingerprintCache, prevByContent } = params;
   const mountLookup = await buildAllMountLibraryLookup(buildMountPathsMap(options.config));
   const enriched = await runScanMetadataEnrichmentPhase({
     scanned: rawScanned,
@@ -2067,50 +2278,130 @@ async function runMetadataAndSubtitlesBranch(
   const enrichedWithPreserved = mergePreservedCandidatesOnRescan(
     enriched,
     options.previousItemsByPath,
-    mountLookup
+    mountLookup,
+    prevByContent
   );
   const unifiedEnriched = unifyTvSeriesMetadataByTvdbId(enrichedWithPreserved, mountLookup);
   const afterAutoDownload =
     !options.isCancelled() && !options.isSubtitlesCancelled?.() && options.autoDownloadSubtitles
-      ? await autoDownloadMissingSpanishSubtitles(unifiedEnriched, options, emitter)
+      ? await autoDownloadMissingSpanishSubtitles(
+          unifiedEnriched,
+          options,
+          emitter,
+          fingerprintCache
+        )
       : unifiedEnriched;
   if (options.isCancelled()) {
     return afterAutoDownload;
   }
-  return runSubtitleSyncVerificationPhase(afterAutoDownload, options, emitter);
+  return runSubtitleSyncVerificationPhase(afterAutoDownload, options, emitter, fingerprintCache);
 }
 
 export function normalizePosixRelativePath(relPath: string): string {
   return relPath.split(path.sep).join('/');
 }
 
-function hydrateAutoDownloadedSubtitles(
-  item: ScannedItem,
-  config: Pick<AppConfig, 'inputDir' | 'configDir'>,
-  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>
-): readonly ExternalSubtitleFile[] {
+async function resolveAutoSubDiskPath(
+  config: AppConfig,
+  sub: ExternalSubtitleFile,
+  key: AutoDownloadedSubtitleKey
+): Promise<string> {
+  if (key.storageScope === 'config') {
+    return path.join(config.configDir, 'subtitles', path.basename(key.relativePath));
+  }
+  try {
+    return await resolvePortableInputPath(config, sub.path, key.relativePath);
+  } catch {
+    return sub.path;
+  }
+}
+
+interface HydrateAutoSubtitlesParams {
+  readonly item: ScannedItem;
+  readonly config: AppConfig;
+  readonly persistedAutoSubtitles: ReadonlyMap<string, AutoDownloadedSubtitleRecord> | undefined;
+  readonly autoByContent: ReadonlyMap<string, AutoDownloadedSubtitleRecord>;
+  readonly fingerprintCache?: FingerprintCache;
+  readonly pendingAutoSubRecords: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>[];
+}
+
+async function hydrateAutoDownloadedSubtitles(
+  params: HydrateAutoSubtitlesParams
+): Promise<readonly ExternalSubtitleFile[]> {
+  const {
+    item,
+    config,
+    persistedAutoSubtitles,
+    autoByContent,
+    fingerprintCache,
+    pendingAutoSubRecords
+  } = params;
   if (!persistedAutoSubtitles || persistedAutoSubtitles.size === 0) {
     return item.externalSubtitles;
   }
   let changed = false;
-  const nextSubs = item.externalSubtitles.map((sub) => {
+  const itemRelPosix = normalizePosixRelativePath(item.relativePath);
+  const nextSubs: ExternalSubtitleFile[] = [];
+  const appendWithProvenance = (sub: ExternalSubtitleFile, provider: SubtitleProviderId): void => {
+    if (sub.downloadOrigin === 'auto' && sub.downloadedFrom === provider) {
+      nextSubs.push(sub);
+    } else {
+      changed = true;
+      nextSubs.push({
+        ...sub,
+        downloadOrigin: 'auto',
+        downloadedFrom: sub.downloadedFrom ?? provider
+      });
+    }
+  };
+  const fingerprintSub = async (
+    sub: ExternalSubtitleFile,
+    key: AutoDownloadedSubtitleKey
+  ): Promise<string | undefined> => {
+    const diskPath = await resolveAutoSubDiskPath(config, sub, key);
+    const subFp = await computeFastFileFingerprint(diskPath, fingerprintCache);
+    return getNonEmptyContentHash(subFp);
+  };
+  for (const sub of item.externalSubtitles) {
     const key = buildAutoSubtitleKey(config, sub);
-    const record = persistedAutoSubtitles.get(
+    const exactRecord = persistedAutoSubtitles.get(
       formatAutoSubtitleCompositeKey(key.storageScope, key.relativePath)
     );
-    if (!record) {
-      return sub;
+    if (exactRecord) {
+      if (!exactRecord.subContentHash) {
+        const subContentHash = await fingerprintSub(sub, key);
+        if (subContentHash) {
+          pendingAutoSubRecords.push({
+            storageScope: exactRecord.storageScope,
+            relativePath: exactRecord.relativePath,
+            itemRelativePath: exactRecord.itemRelativePath,
+            provider: exactRecord.provider,
+            subContentHash
+          });
+        }
+      }
+      appendWithProvenance(sub, exactRecord.provider);
+      continue;
     }
-    if (sub.downloadOrigin === 'auto' && sub.downloadedFrom === record.provider) {
-      return sub;
+    if (autoByContent.size === 0) {
+      nextSubs.push(sub);
+      continue;
     }
-    changed = true;
-    return {
-      ...sub,
-      downloadOrigin: 'auto' as const,
-      downloadedFrom: sub.downloadedFrom ?? record.provider
-    };
-  });
+    const subContentHash = await fingerprintSub(sub, key);
+    const byContent = subContentHash ? autoByContent.get(subContentHash) : undefined;
+    if (!byContent || !subContentHash) {
+      nextSubs.push(sub);
+      continue;
+    }
+    pendingAutoSubRecords.push({
+      storageScope: key.storageScope,
+      relativePath: key.relativePath,
+      itemRelativePath: itemRelPosix,
+      provider: byContent.provider,
+      subContentHash
+    });
+    appendWithProvenance(sub, byContent.provider);
+  }
   return changed ? nextSubs : item.externalSubtitles;
 }
 
@@ -2252,18 +2543,100 @@ function applySavedTrackAndSubtitleSelection(
   return updated;
 }
 
-function preserveUserTrackSelectionsOnRescan(
-  items: readonly ScannedItem[],
-  config: Pick<AppConfig, 'inputDir' | 'configDir'>,
-  previousItemsByPath?: ReadonlyMap<string, ScannedItem>,
-  persistedTrackOverrides?: ReadonlyMap<string, ItemTrackOverride>,
-  persistedAutoSubtitles?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>,
-  persistedManualOverrides?: ReadonlyMap<string, ItemManualOverride>
-): {
+function buildPrevItemsByContent(
+  previousItemsByPath?: ReadonlyMap<string, ScannedItem>
+): Map<string, ScannedItem> {
+  const out = new Map<string, ScannedItem>();
+  if (!previousItemsByPath) {
+    return out;
+  }
+  for (const prev of previousItemsByPath.values()) {
+    if (prev.contentHash && prev.probe.sizeBytes > 0) {
+      out.set(buildContentIdentityKey(prev.contentHash, prev.probe.sizeBytes), prev);
+    }
+  }
+  return out;
+}
+
+function buildOverridesByContent<
+  T extends {
+    readonly contentHash?: string;
+    readonly sizeBytes: number;
+    readonly updatedAt: number;
+  }
+>(overrides?: ReadonlyMap<string, T>): Map<string, T> {
+  const out = new Map<string, T>();
+  if (!overrides) {
+    return out;
+  }
+  for (const entry of overrides.values()) {
+    if (!entry.contentHash || entry.sizeBytes <= 0) {
+      continue;
+    }
+    const key = buildContentIdentityKey(entry.contentHash, entry.sizeBytes);
+    const current = out.get(key);
+    if (!current || entry.updatedAt > current.updatedAt) {
+      out.set(key, entry);
+    }
+  }
+  return out;
+}
+
+function buildAutoSubtitlesByContent(
+  records?: ReadonlyMap<string, AutoDownloadedSubtitleRecord>
+): Map<string, AutoDownloadedSubtitleRecord> {
+  const out = new Map<string, AutoDownloadedSubtitleRecord>();
+  if (!records) {
+    return out;
+  }
+  for (const rec of records.values()) {
+    if (!rec.subContentHash) {
+      continue;
+    }
+    const current = out.get(rec.subContentHash);
+    if (!current || rec.createdAt > current.createdAt) {
+      out.set(rec.subContentHash, rec);
+    }
+  }
+  return out;
+}
+
+interface PreserveRescanSelectionsParams {
+  readonly items: readonly ScannedItem[];
+  readonly config: AppConfig;
+  readonly previousItemsByPath: ReadonlyMap<string, ScannedItem> | undefined;
+  readonly persistedTrackOverrides: ReadonlyMap<string, ItemTrackOverride> | undefined;
+  readonly persistedAutoSubtitles: ReadonlyMap<string, AutoDownloadedSubtitleRecord> | undefined;
+  readonly persistedManualOverrides: ReadonlyMap<string, ItemManualOverride> | undefined;
+  readonly prevByContent: ReadonlyMap<string, ScannedItem>;
+  readonly fingerprintCache: FingerprintCache | undefined;
+  readonly callbacks: Pick<
+    ExecuteScanWorkflowOptions,
+    | 'onUpsertTrackOverrides'
+    | 'onUpsertManualOverrides'
+    | 'onBackfillOverrideContentHashes'
+    | 'onRecordAutoDownloadedSubtitles'
+  >;
+}
+
+async function preserveUserTrackSelectionsOnRescan(
+  params: PreserveRescanSelectionsParams
+): Promise<{
   readonly items: readonly ScannedItem[];
   readonly touchedPaths: readonly string[];
   readonly touchedManualPaths: readonly string[];
-} {
+}> {
+  const {
+    items,
+    config,
+    previousItemsByPath,
+    persistedTrackOverrides,
+    persistedAutoSubtitles,
+    persistedManualOverrides,
+    prevByContent,
+    fingerprintCache,
+    callbacks
+  } = params;
   if (
     (!previousItemsByPath || previousItemsByPath.size === 0) &&
     (!persistedTrackOverrides || persistedTrackOverrides.size === 0) &&
@@ -2274,32 +2647,101 @@ function preserveUserTrackSelectionsOnRescan(
   }
   const touchedPaths: string[] = [];
   const touchedManualPaths: string[] = [];
+  const trackByContent = buildOverridesByContent(persistedTrackOverrides);
+  const manualByContent = buildOverridesByContent(persistedManualOverrides);
+  const autoByContent = buildAutoSubtitlesByContent(persistedAutoSubtitles);
+  const rekeyedTrackOverrides: Omit<ItemTrackOverride, 'updatedAt'>[] = [];
+  const rekeyedManualOverrides: Omit<ItemManualOverride, 'updatedAt'>[] = [];
+  const pendingOverrideBackfills: OverrideContentHashEntry[] = [];
+  const pendingAutoSubRecords: Omit<AutoDownloadedSubtitleRecord, 'createdAt'>[] = [];
   const siblingEpisodes = buildSiblingAnimeEpisodeMap(
     items.map((i) => ({
       name: i.fileName,
       parentPath: path.dirname(i.sourcePath)
     }))
   );
-  const nextItems = items.map((item) => {
-    const nextExternalSubtitles = hydrateAutoDownloadedSubtitles(
+  const nextItems = Array.from<ScannedItem>({ length: items.length });
+  let nextIndex = 0;
+  const workerCount = Math.min(HYDRATION_CONCURRENCY, items.length);
+  const resolveDbOverride = <
+    T extends { readonly sizeBytes: number; readonly contentHash?: string }
+  >(
+    item: ScannedItem,
+    relKey: string,
+    contentKey: string | undefined,
+    exactMap: ReadonlyMap<string, T> | undefined,
+    contentMap: ReadonlyMap<string, T>
+  ): { readonly exact?: T; readonly valid?: T; readonly needsBackfill: boolean } => {
+    const exact = exactMap?.get(relKey);
+    const matched = exact ?? (contentKey ? contentMap.get(contentKey) : undefined);
+    const valid = matched && matched.sizeBytes === item.probe.sizeBytes ? matched : undefined;
+    const needsBackfill = Boolean(valid && exact && !exact.contentHash);
+    return { exact, valid, needsBackfill };
+  };
+  const processItem = async (item: ScannedItem): Promise<ScannedItem> => {
+    const nextExternalSubtitles = await hydrateAutoDownloadedSubtitles({
       item,
       config,
-      persistedAutoSubtitles
-    );
+      persistedAutoSubtitles,
+      autoByContent,
+      fingerprintCache,
+      pendingAutoSubRecords
+    });
     const relKey = normalizePosixRelativePath(item.relativePath);
-    const prev = previousItemsByPath?.get(relKey);
-    const dbOverride = persistedTrackOverrides?.get(relKey);
-    const validPrev =
-      prev && prev.probe.sizeBytes === item.probe.sizeBytes ? prev.trackSelection : undefined;
-    const validDb =
-      dbOverride && dbOverride.sizeBytes === item.probe.sizeBytes
-        ? dbOverride.trackSelection
+    const hasHash = Boolean(item.contentHash && item.probe.sizeBytes > 0);
+    const contentKey =
+      hasHash && item.contentHash
+        ? buildContentIdentityKey(item.contentHash, item.probe.sizeBytes)
         : undefined;
-    const saved = validPrev ?? validDb;
-    if (validDb) {
-      touchedPaths.push(relKey);
+    const prev =
+      previousItemsByPath?.get(relKey) ?? (contentKey ? prevByContent.get(contentKey) : undefined);
+    const validPrevManual =
+      prev && prev.probe.sizeBytes === item.probe.sizeBytes ? prev : undefined;
+
+    const track = resolveDbOverride(
+      item,
+      relKey,
+      contentKey,
+      persistedTrackOverrides,
+      trackByContent
+    );
+    if (track.valid) {
+      if (track.exact) {
+        touchedPaths.push(relKey);
+      } else if (hasHash && item.contentHash) {
+        rekeyedTrackOverrides.push({
+          relativePath: relKey,
+          sizeBytes: item.probe.sizeBytes,
+          trackSelection: track.valid.trackSelection,
+          contentHash: item.contentHash
+        });
+      }
     }
 
+    const manual = resolveDbOverride(
+      item,
+      relKey,
+      contentKey,
+      persistedManualOverrides,
+      manualByContent
+    );
+    if (manual.valid) {
+      if (manual.exact) {
+        touchedManualPaths.push(relKey);
+      } else if (hasHash && item.contentHash) {
+        rekeyedManualOverrides.push({
+          relativePath: relKey,
+          sizeBytes: item.probe.sizeBytes,
+          payload: manual.valid.payload,
+          contentHash: item.contentHash
+        });
+      }
+    }
+    if ((track.needsBackfill || manual.needsBackfill) && hasHash && item.contentHash) {
+      pendingOverrideBackfills.push({ relativePath: relKey, contentHash: item.contentHash });
+    }
+
+    const saved = validPrevManual?.trackSelection ?? track.valid?.trackSelection;
     const updatedTrackSelection = saved
       ? applySavedTrackAndSubtitleSelection(
           item.trackSelection,
@@ -2309,23 +2751,11 @@ function preserveUserTrackSelectionsOnRescan(
         )
       : item.trackSelection;
 
-    const validPrevManual =
-      prev && prev.probe.sizeBytes === item.probe.sizeBytes ? prev : undefined;
-    const dbManual = persistedManualOverrides?.get(relKey);
-    const validDbManual =
-      dbManual && dbManual.sizeBytes === item.probe.sizeBytes ? dbManual.payload : undefined;
-    if (validDbManual) {
-      touchedManualPaths.push(relKey);
-    }
-
     const baseNoExt = path.basename(item.fileName, path.extname(item.fileName));
     const tags =
       updatedTrackSelection === item.trackSelection
         ? item.tags
-        : extractPlexTags(baseNoExt, item.probe, {
-            trackSelection: updatedTrackSelection
-          });
-
+        : extractPlexTags(baseNoExt, item.probe, { trackSelection: updatedTrackSelection });
     const nextItem: ScannedItem =
       updatedTrackSelection === item.trackSelection &&
       nextExternalSubtitles === item.externalSubtitles
@@ -2344,16 +2774,38 @@ function preserveUserTrackSelectionsOnRescan(
       nextItem,
       baseNoExt,
       validPrevManual,
-      validDbManual,
+      manual.valid?.payload,
       corroboratedEp
     );
-  });
+  };
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        nextItems[currentIndex] = await processItem(items[currentIndex]!);
+      }
+    })
+  );
+  if (rekeyedTrackOverrides.length > 0) {
+    callbacks.onUpsertTrackOverrides?.(rekeyedTrackOverrides);
+  }
+  if (rekeyedManualOverrides.length > 0) {
+    callbacks.onUpsertManualOverrides?.(rekeyedManualOverrides);
+  }
+  if (pendingOverrideBackfills.length > 0) {
+    callbacks.onBackfillOverrideContentHashes?.(pendingOverrideBackfills);
+  }
+  if (pendingAutoSubRecords.length > 0) {
+    callbacks.onRecordAutoDownloadedSubtitles?.(pendingAutoSubRecords);
+  }
   return { items: nextItems, touchedPaths, touchedManualPaths };
 }
 
 export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): Promise<void> {
   const scanJobId = asJobId('scan');
   const lookupCache = new Map<string, readonly MetadataCandidate[]>();
+  const fingerprintCache: FingerprintCache = new Map();
   const coordinator = new JobProgressCoordinator((snap) => {
     if (options.isCancelled()) {
       return;
@@ -2426,6 +2878,7 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
         configDir: options.config.configDir,
         audioPreferredLanguages: options.audioPreferredLanguages,
         etaPredictor: options.etaPredictor,
+        fingerprintCache,
         onProgress: (completed, total): void => {
           if (options.isCancelled()) {
             return;
@@ -2435,18 +2888,22 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
       }
     );
     coordinator.completeGroup('discover');
+    const prevByContent = buildPrevItemsByContent(options.previousItemsByPath);
     const {
       items: restoredScanned,
       touchedPaths,
       touchedManualPaths
-    } = preserveUserTrackSelectionsOnRescan(
-      rawScanned,
-      options.config,
-      options.previousItemsByPath,
-      options.persistedTrackOverrides,
-      options.persistedAutoSubtitles,
-      options.persistedManualOverrides
-    );
+    } = await preserveUserTrackSelectionsOnRescan({
+      items: rawScanned,
+      config: options.config,
+      previousItemsByPath: options.previousItemsByPath,
+      persistedTrackOverrides: options.persistedTrackOverrides,
+      persistedAutoSubtitles: options.persistedAutoSubtitles,
+      persistedManualOverrides: options.persistedManualOverrides,
+      prevByContent,
+      fingerprintCache,
+      callbacks: options
+    });
     if (touchedPaths.length > 0) {
       options.onTouchTrackOverrides?.(touchedPaths);
     }
@@ -2463,8 +2920,15 @@ export async function executeScanWorkflow(options: ExecuteScanWorkflowOptions): 
 
     const emitter = createParallelScanProgressEmitter(coordinator, restoredScanned.length, options);
     const [audioItems, metadataAndSubItems] = await Promise.all([
-      runScanAudioAnalysisPhase(restoredScanned, options, emitter),
-      runMetadataAndSubtitlesBranch(restoredScanned, lookupCache, options, emitter)
+      runScanAudioAnalysisPhase(restoredScanned, options, emitter, fingerprintCache),
+      runMetadataAndSubtitlesBranch({
+        rawScanned: restoredScanned,
+        lookupCache,
+        options,
+        emitter,
+        fingerprintCache,
+        prevByContent
+      })
     ]);
 
     if (options.isCancelled()) {

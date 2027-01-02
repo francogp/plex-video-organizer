@@ -1,12 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
-import type { EpisodeAnalysis } from './analyze-audio-sync.ts';
+
 import {
   buildPiecewiseMapper,
   MIN_AUDIO_CORR,
   rewriteSrtAtomically,
   type AnchorPoint
 } from './_srt-sync-utils.ts';
+import type { EpisodeAnalysis } from './analyze-audio-sync.ts';
 
 interface SyncReport {
   episodes: EpisodeAnalysis[];
@@ -14,7 +15,12 @@ interface SyncReport {
 
 function parseReport(rawJson: string): SyncReport {
   const parsed: unknown = JSON.parse(rawJson);
-  if (typeof parsed !== 'object' || parsed === null || !('episodes' in parsed) || !Array.isArray(parsed.episodes)) {
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    !('episodes' in parsed) ||
+    !Array.isArray(parsed.episodes)
+  ) {
     throw new Error('Invalid sync report JSON: expected { episodes: EpisodeAnalysis[] }');
   }
   return parsed as SyncReport;
@@ -28,7 +34,9 @@ function buildMapper(ep: EpisodeAnalysis): (t: number) => number {
     .filter((w) => w.corr >= MIN_AUDIO_CORR)
     .map((w) => ({ srcSec: w.srcStart, dstSec: w.dstMatched }));
   if (anchors.length < 2) {
-    throw new Error(`Episode ${ep.episode} has fewer than 2 anchors with corr >= ${MIN_AUDIO_CORR}`);
+    throw new Error(
+      `Episode ${ep.episode} has fewer than 2 anchors with corr >= ${MIN_AUDIO_CORR}`
+    );
   }
   return buildPiecewiseMapper(anchors);
 }

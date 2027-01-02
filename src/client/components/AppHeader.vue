@@ -183,6 +183,11 @@ const processQueueTitle = computed<string>(() => {
   if (props.hasUnresolvedConflicts) {
     return 'Resolve all output conflicts in the table first';
   }
+  const blockedSubs = props.unresolvedSubtitleSyncCount ?? 0;
+  if (blockedSubs > 0) {
+    const noun = blockedSubs === 1 ? 'subtitle issue' : 'subtitle issues';
+    return `Blocked: ${String(blockedSubs)} ${noun} must be resolved or verified first`;
+  }
   return props.canProcessQueue
     ? 'Process included items'
     : 'Resolve Match Candidate and Tracks for all included items first';
@@ -336,7 +341,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
           role="tab"
           class="vo-tab vo-tab--subtitles"
           aria-controls="subtitles-panel"
-          :aria-label="subtitlesTabAriaLabel"
+          :title="subtitlesTabAriaLabel"
           :tabindex="props.activeTab === 'subtitles' ? 0 : -1"
           :aria-selected="props.activeTab === 'subtitles'"
           :data-active="props.activeTab === 'subtitles'"
@@ -350,6 +355,9 @@ function onTabKeydown(evt: KeyboardEvent): void {
             aria-hidden="true"
           />
           <span class="vo-tab__label">Subtitles</span>
+          <span v-if="subtitleProvidersList.length > 0" class="vo-sr-only">
+            ({{ readySubtitlesCount }} of {{ subtitleProvidersList.length }} providers ready)
+          </span>
           <span
             v-if="subtitleProvidersList.length > 0"
             class="vo-sub-dock vo-tab__badge"
@@ -394,7 +402,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
         </AsyncActionButton>
         <AsyncActionButton
           id="header-process-queue-btn"
-          class="vo-btn vo-btn--primary"
+          class="vo-btn vo-btn--primary vo-btn--process-queue"
           :disabled="!props.canProcessQueue || props.hasUnresolvedConflicts"
           :pending="Boolean(props.pendingProcess)"
           pending-label="Starting…"
@@ -402,12 +410,16 @@ function onTabKeydown(evt: KeyboardEvent): void {
           @click="emit('process-queue')"
         >
           <UiIcon name="bolt" />
-          <span>
-            {{
-              (props.unresolvedSubtitleSyncCount ?? 0) > 0
-                ? `Process Queue (Blocked: ${String(props.unresolvedSubtitleSyncCount)} subtitle issues)`
-                : 'Process Queue'
-            }}
+          <span>Process Queue</span>
+          <span
+            v-if="(props.unresolvedSubtitleSyncCount ?? 0) > 0"
+            class="vo-badge vo-badge--danger vo-badge--compact"
+            aria-hidden="true"
+          >
+            !{{ props.unresolvedSubtitleSyncCount }}
+          </span>
+          <span v-if="(props.unresolvedSubtitleSyncCount ?? 0) > 0" class="vo-sr-only">
+            ({{ props.unresolvedSubtitleSyncCount }} blocking subtitle issues)
           </span>
           <span class="vo-badge vo-badge--compact">{{ props.includedQueueCount }}</span>
         </AsyncActionButton>
@@ -420,6 +432,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
           title="Run FFprobe on output movie files to recalculate Plex [tags] (DV, HDR10+, audio channels, Spanish Audio)"
         >
           <input
+            id="header-recalculate-tags-checkbox"
             :checked="props.recalculateVerifierTags"
             type="checkbox"
             :disabled="controlsDisabled"
@@ -532,13 +545,18 @@ function onTabKeydown(evt: KeyboardEvent): void {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: var(--vo-space-4);
-  padding: var(--vo-space-4);
+  gap: var(--vo-space-3);
+  padding: var(--vo-space-3) var(--vo-space-4);
   border: 1px solid var(--vo-border-highlight);
   border-radius: var(--vo-radius-lg);
   background: var(--vo-surface-gradient);
   overflow: hidden;
   box-shadow: var(--vo-shadow-panel);
+
+  @media (width <= 1439px) {
+    flex-direction: column;
+    align-items: stretch;
+  }
 
   h1 {
     margin: 0;
@@ -671,6 +689,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
   margin: var(--vo-space-1) 0 0;
   color: var(--vo-text-muted);
   font-size: var(--vo-text-xs);
+  min-block-size: 1lh;
 }
 
 .vo-ffmpeg-chip {
@@ -688,31 +707,44 @@ function onTabKeydown(evt: KeyboardEvent): void {
 }
 
 .vo-lang-bars {
-  display: grid;
-  gap: var(--vo-space-1);
-  grid-template-columns: minmax(0, 1fr);
-
-  @media (width >= 1024px) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--vo-space-1) var(--vo-space-4);
+  min-block-size: 36px;
 }
 
 .vo-header-left {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--vo-space-4);
+  gap: var(--vo-space-3);
+
+  > div:first-child {
+    @media (width >= 1024px) {
+      min-inline-size: 430px;
+    }
+  }
 }
 
 .vo-header-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--vo-space-2);
   margin-inline-start: auto;
 
   @media (width <= 600px) {
     margin-inline-start: 0;
+  }
+}
+
+.vo-btn--process-queue {
+  @media (width >= 1024px) {
+    justify-content: center;
+    min-inline-size: 212px;
   }
 }
 
@@ -738,11 +770,17 @@ function onTabKeydown(evt: KeyboardEvent): void {
   font-weight: var(--vo-weight-semibold);
   padding-block: var(--vo-space-1);
   padding-inline: var(--vo-space-3);
+  min-block-size: 30px;
   cursor: pointer;
 
   &[data-active='true'] {
     color: var(--vo-accent-contrast);
   }
+}
+
+.vo-tab--subtitles {
+  justify-content: center;
+  min-inline-size: 124px;
 }
 
 .vo-tab__pill {
@@ -768,7 +806,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
 .vo-sub-dock__summary {
   display: none;
 
-  @media (width <= 1279px) {
+  @media (width <= 1679px) {
     display: inline-flex;
   }
 }
@@ -778,7 +816,7 @@ function onTabKeydown(evt: KeyboardEvent): void {
   align-items: center;
   gap: var(--vo-space-1);
 
-  @media (width <= 1279px) {
+  @media (width <= 1679px) {
     display: none;
   }
 }

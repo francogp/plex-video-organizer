@@ -2,6 +2,7 @@ import { execFile as execFileCb } from 'node:child_process';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs, promisify } from 'node:util';
+
 import {
   buildPiecewiseMapper,
   buildWindowStarts,
@@ -82,7 +83,17 @@ function correlateWindow(
 async function probeAudioChannels(mkvPath: string): Promise<number> {
   const { stdout } = await execFile(
     'ffprobe',
-    ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'csv=p=0', mkvPath],
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'a:0',
+      '-show_entries',
+      'stream=channels',
+      '-of',
+      'csv=p=0',
+      mkvPath
+    ],
     { maxBuffer: 1024 * 1024 }
   );
   const ch = Number(stdout.trim());
@@ -97,7 +108,9 @@ async function validateCenterChannelVoice(
 ): Promise<FcValidation> {
   const winStart = Math.max(0, projStart - 4);
   const usedCenterChannel = channels >= 3;
-  const af = usedCenterChannel ? 'pan=mono|c0=FC,highpass=f=300,lowpass=f=3400' : 'highpass=f=300,lowpass=f=3400';
+  const af = usedCenterChannel
+    ? 'pan=mono|c0=FC,highpass=f=300,lowpass=f=3400'
+    : 'highpass=f=300,lowpass=f=3400';
 
   const rms = await extractVocalRmsEnvelope(mkvPath, winStart, 16, af);
   const cueI0 = Math.max(0, Math.floor(((projStart - winStart) * 1000) / WIN_MS));
@@ -154,7 +167,10 @@ async function syncEpisode(opts: SyncEpisodeOptions): Promise<void> {
     sourcePath = bakPath;
   }
 
-  const [srcRaw, refRaw] = await Promise.all([readFile(sourcePath, 'utf8'), readFile(refPath, 'utf8')]);
+  const [srcRaw, refRaw] = await Promise.all([
+    readFile(sourcePath, 'utf8'),
+    readFile(refPath, 'utf8')
+  ]);
   const srcCues = parseDialogCues(srcRaw);
   const refCues = parseDialogCues(refRaw);
   if (srcCues.length < 2 || refCues.length < 2) {
@@ -164,13 +180,20 @@ async function syncEpisode(opts: SyncEpisodeOptions): Promise<void> {
 
   const firstD = srcCues[0];
   const lastD = srcCues[srcCues.length - 1];
-  const maxSec = Math.max(lastD.end + Math.abs(opts.searchCfg.maxLagSec) + 30, refCues[refCues.length - 1].end + 30);
+  const maxSec = Math.max(
+    lastD.end + Math.abs(opts.searchCfg.maxLagSec) + 30,
+    refCues[refCues.length - 1].end + 30
+  );
   const srcSig = buildActivitySignal(srcCues, maxSec);
   const refSig = buildActivitySignal(refCues, maxSec);
 
   const winDefs = buildWindowStarts(firstD.start, lastD.start, opts.searchCfg.winSec, 180);
-  const windows = winDefs.map(([slot, ws]) => correlateWindow(slot, srcSig, refSig, ws, opts.searchCfg));
-  const goodAnchors = windows.filter((w) => w.corr >= opts.minCorr).sort((a, b) => a.srcStartSec - b.srcStartSec);
+  const windows = winDefs.map(([slot, ws]) =>
+    correlateWindow(slot, srcSig, refSig, ws, opts.searchCfg)
+  );
+  const goodAnchors = windows
+    .filter((w) => w.corr >= opts.minCorr)
+    .sort((a, b) => a.srcStartSec - b.srcStartSec);
 
   if (goodAnchors.length < 2) {
     console.log(
@@ -200,8 +223,18 @@ async function syncEpisode(opts: SyncEpisodeOptions): Promise<void> {
   if (opts.validateFc) {
     const channels = await probeAudioChannels(mkvPath);
     const [fcFirst, fcLast] = await Promise.all([
-      validateCenterChannelVoice(mkvPath, projFirstStart, projFirstStart + (firstD.end - firstD.start), channels),
-      validateCenterChannelVoice(mkvPath, projLastStart, projLastStart + (lastD.end - lastD.start), channels)
+      validateCenterChannelVoice(
+        mkvPath,
+        projFirstStart,
+        projFirstStart + (firstD.end - firstD.start),
+        channels
+      ),
+      validateCenterChannelVoice(
+        mkvPath,
+        projLastStart,
+        projLastStart + (lastD.end - lastD.start),
+        channels
+      )
     ]);
     const modeTag = fcFirst.usedCenterChannel ? 'FC' : 'mono/stereo fallback';
     console.log(
@@ -256,7 +289,9 @@ async function main(): Promise<void> {
   }
 
   const entries = await readdir(mediaDir);
-  const mkvs = entries.filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase())).sort((a, b) => a.localeCompare(b));
+  const mkvs = entries
+    .filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase()))
+    .sort((a, b) => a.localeCompare(b));
 
   for (const mkvName of mkvs) {
     await syncEpisode({

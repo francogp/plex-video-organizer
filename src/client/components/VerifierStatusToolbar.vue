@@ -233,6 +233,7 @@ const overallBarLabel = computed((): string => {
 
     <div class="vo-verifier__controls">
       <input
+        id="verifier-search-input"
         :value="props.searchQuery"
         type="search"
         class="vo-input"
@@ -241,6 +242,7 @@ const overallBarLabel = computed((): string => {
         @input="emit('update:searchQuery', ($event.target as HTMLInputElement).value)"
       />
       <select
+        id="verifier-library-filter"
         :value="props.filterCategory"
         class="vo-select"
         aria-label="Filter by library"

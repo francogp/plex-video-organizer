@@ -12,7 +12,7 @@ Search movie libraries accurately without falling into false negatives (translat
 
 Naive `Title (Year)` substring matching fails in two ways on real media libraries:
 
-- **False negatives:** Anime or international films are often stored under romanized or original titles (for example `Papurika (2006) {imdb-tt0851578}` for *Paprika*), or with a slightly different release year.
+- **False negatives:** Anime or international films are often stored under romanized or original titles (for example `Papurika (2006) {imdb-tt0851578}` for _Paprika_), or with a slightly different release year.
 - **False positives:** Searching bare titles across an entire NAS hits TV episodes (`Stargate SG-1 - S06E20 - Memento`), similarly named movies (`The Gamers` vs. `The Game`, `Moon Crash` vs. `Moon`), or sequels (`Blade Runner 2049` vs. `Blade Runner`).
 
 In Plex-organized libraries that include `{imdb-ttXXXXXXX}` folder tags, matching by **canonical IMDb ID** is immune to language, punctuation, and year differences.

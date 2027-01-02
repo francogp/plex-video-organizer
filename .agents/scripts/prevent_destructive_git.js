@@ -8,12 +8,15 @@
  *      modifications or rewrite commit history without explicit prior human approval.
  *   2. Blocks any direct write/edit to governed satellite configuration files (.fallowrc.json,
  *      vite.config.ts, .stylelintrc.json, tsconfig.json, .htmlvalidate.json, etc.).
+ *   3. Blocks creating or pushing release tags (vX.Y.Z) outside the primary branch.
  *
  * Instructs the AI agent to declare configuration changes in .auditor/audit.config.ts
  * and run 'npm run auditor:fix' for deterministic synchronization.
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 
 const GOVERNED_SATELLITE_FILES = [
   ".fallowrc.json",
@@ -47,6 +50,104 @@ const GOVERNED_SATELLITE_FILES = [
   "vite.config.mjs"
 ];
 const GOVERNED_SATELLITE_FILES_SET = new Set(GOVERNED_SATELLITE_FILES);
+const CONFIGURED_PRIMARY_BRANCH = "main";
+const RELEASE_TAG_NAME_REGEX = /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const TAG_READ_OR_DELETE_FLAGS = new Set(['-l', '--list', '-v', '--verify', '-d', '--delete', '--contains', '--points-at', '--merged', '--no-merged', '--sort', '--format', '--column']);
+const TAG_VALUE_FLAGS = new Set(['-m', '--message', '-F', '--file', '-u', '--local-user']);
+const GIT_GLOBAL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix', '--config-env']);
+
+function parseGitSubcommandTokens(unquotedText) {
+  const tokens = unquotedText.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2 || tokens[0].toLowerCase() !== 'git') return null;
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!tok.startsWith('-')) return { subcommand: tok.toLowerCase(), args: tokens.slice(i + 1) };
+    i += GIT_GLOBAL_VALUE_FLAGS.has(tok) ? 2 : 1;
+  }
+  return null;
+}
+
+function extractCreatedTagName(args) {
+  for (const arg of args) {
+    const flag = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+    if (TAG_READ_OR_DELETE_FLAGS.has(flag)) return null;
+  }
+  let i = 0;
+  while (i < args.length) {
+    const tok = args[i];
+    if (tok === '--') return args[i + 1] ?? null;
+    if (TAG_VALUE_FLAGS.has(tok)) { i += 2; continue; }
+    if (tok.startsWith('-')) { i += 1; continue; }
+    return tok;
+  }
+  return null;
+}
+
+function runGitQuery(args, cwd) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePrimaryBranch(repoRoot) {
+  if (CONFIGURED_PRIMARY_BRANCH) return CONFIGURED_PRIMARY_BRANCH;
+  const originHead = runGitQuery(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], repoRoot);
+  if (originHead) {
+    const slashIdx = originHead.indexOf('/');
+    return slashIdx >= 0 ? originHead.slice(slashIdx + 1) : originHead;
+  }
+  return null;
+}
+
+function isReleaseTagPushArg(arg) {
+  if (arg === '--tags' || arg === '--follow-tags') return true;
+  if (arg.startsWith('-')) return false;
+  const colonIdx = arg.indexOf(':');
+  const refPart = colonIdx >= 0 ? arg.slice(colonIdx + 1) : arg;
+  const cleaned = refPart.startsWith('+') ? refPart.slice(1) : refPart;
+  const tagName = cleaned.startsWith('refs/tags/') ? cleaned.slice('refs/tags/'.length) : cleaned;
+  return RELEASE_TAG_NAME_REGEX.test(tagName);
+}
+
+function splitReleaseTagCommandUnits(unquotedText) {
+  return unquotedText
+    .split(/[{}|()\r\n]+/)
+    .map((unit) => unit.trim().replace(/^&\s*/, ''))
+    .filter(Boolean);
+}
+
+function checkReleaseTagBranchGuard(cmd) {
+  const segments = splitUnquotedCommandSegments(cmd);
+  let matchedOp = null;
+  for (const seg of segments) {
+    for (const unit of splitReleaseTagCommandUnits(seg.unquotedText)) {
+      const parsed = parseGitSubcommandTokens(unit);
+      if (!parsed) continue;
+      if (parsed.subcommand === 'tag') {
+        const tagName = extractCreatedTagName(parsed.args);
+        if (tagName && RELEASE_TAG_NAME_REGEX.test(tagName)) { matchedOp = 'git tag ' + tagName; break; }
+      } else if (parsed.subcommand === 'push' && parsed.args.some(isReleaseTagPushArg)) {
+        matchedOp = 'git push (release tags)';
+        break;
+      } else if (parsed.subcommand === 'update-ref' && parsed.args.some((arg) =>
+        arg.startsWith('refs/tags/') && RELEASE_TAG_NAME_REGEX.test(arg.slice('refs/tags/'.length))
+      )) {
+        matchedOp = 'git update-ref (release tag)';
+        break;
+      }
+    }
+    if (matchedOp) break;
+  }
+  if (!matchedOp) return null;
+  const repoRoot = runGitQuery(['rev-parse', '--show-toplevel'], process.cwd()) || process.cwd();
+  const currentBranch = runGitQuery(['branch', '--show-current'], repoRoot);
+  const primaryBranch = resolvePrimaryBranch(repoRoot);
+  if (currentBranch && primaryBranch && currentBranch === primaryBranch) return null;
+  return `[RELEASE TAG BRANCH GATE] Blocked "${matchedOp}" on branch "${currentBranch || '(detached HEAD)'}". Release tags (vX.Y.Z) are global across Git and may ONLY be created or pushed from the primary branch "${primaryBranch || '(unresolved primary branch)'}". On feature/personal branches, use build-only versioning and commit without creating or pushing release tags.`;
+}
 
 function checkSatelliteRedirect(cmd) {
   if (!/>+|>>|\|\s*tee\b/i.test(cmd)) return false;
@@ -122,8 +223,25 @@ function checkExecutionHygiene(cmd) {
   if (hasFix && hasFmt) return '[EXECUTION HYGIENE GATE] Redundant chain: "auditor:fix" already formats; do not chain "fmt".';
   if (hasFmt && (hasLint || hasAuditor || hasBuild)) return '[EXECUTION HYGIENE GATE] Redundant chain: "fmt" is already included in auditor:lint / auditor / build.';
   if ((hasLint || hasAuditor) && hasBuild) return '[EXECUTION HYGIENE GATE] Redundant chain: "npm run build" already runs "auditor:full".';
-  if (hasTest && hasTestCov) return '[EXECUTION HYGIENE GATE] Redundant chain: "npm run test:coverage" already runs all tests.';
+  if (hasTest && hasTestCov && !hasSeparateE2eTests()) return '[EXECUTION HYGIENE GATE] Redundant chain: "npm run test:coverage" already runs all unit tests.';
   return null;
+}
+
+function hasSeparateE2eTests() {
+  try {
+    const pkgPath = path.join(process.cwd(), 'package.json');
+    if (!fs.existsSync(pkgPath)) return false;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+    const scripts = pkg && pkg.scripts;
+    if (!scripts) return false;
+    const e2eScript = scripts['test:e2e'];
+    const covScript = scripts['test:coverage'];
+    if (typeof e2eScript !== 'string' || e2eScript.trim().length === 0) return false;
+    if (typeof covScript === 'string' && /\b(?:test:e2e|playwright)\b/i.test(covScript)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function main() {
@@ -226,6 +344,12 @@ function main() {
             reason: `[GIT SAFETY GATE] Destructive command hard-blocked: "${cmd}". The repository governance strictly forbids AI agents from discarding working tree changes, reverting files with git checkout/restore, or forcing git operations. INSTRUCTION FOR AI AGENT: Do NOT attempt workarounds or alternative destructive commands. Explain to the human user that this destructive operation was blocked for safety, and provide them with the exact command so they can run it manually in their terminal if they choose:\n  ${cmd}`
           })
         );
+        return;
+      }
+
+      const releaseTagReason = checkReleaseTagBranchGuard(cmd);
+      if (releaseTagReason) {
+        process.stdout.write(JSON.stringify({ decision: 'deny', reason: releaseTagReason }));
         return;
       }
 

@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 
 import {
+  getMaxOkLagSecForReport,
   getMinWindowCorrForReport,
   isSubtitleSyncReportBlocking,
   isSubtitleSyncWindowAligned,
@@ -96,7 +97,13 @@ const syncOptionTone = computed<'good' | 'warning' | 'bad' | 'neutral'>(() => {
   if (isUnverifiableNoRef.value) {
     return 'bad';
   }
-  if (report.classification === 'OK' || report.repaired) {
+  if (report.repaired) {
+    return 'good';
+  }
+  if (report.classification === 'OK' && report.reviewWarning) {
+    return 'warning';
+  }
+  if (report.classification === 'OK') {
     return 'good';
   }
   if (report.classification === 'LOW_CONFIDENCE') {
@@ -135,8 +142,14 @@ const syncStateLabel = computed<string>(() => {
   if (report.ignoredByUser) {
     return 'Ignored';
   }
+  if (isUnverifiableNoRef.value) {
+    return 'Unverified';
+  }
   if (report.repaired) {
     return 'Repaired';
+  }
+  if (report.classification === 'OK' && report.reviewWarning) {
+    return 'Verified · Review';
   }
   if (report.classification === 'OK') {
     return 'Verified';
@@ -159,8 +172,9 @@ const alignedWindowSummary = computed<string>(() => {
     return '0/0';
   }
   const minWindowCorr = getMinWindowCorrForReport(report);
+  const maxOkLagSec = getMaxOkLagSecForReport(report);
   const matched = report.windows.filter((w) =>
-    isSubtitleSyncWindowAligned(w, report.classification === 'OK', minWindowCorr)
+    isSubtitleSyncWindowAligned(w, report.classification === 'OK', minWindowCorr, maxOkLagSec)
   ).length;
   return `${String(matched)}/${String(report.windows.length)}`;
 });
@@ -170,7 +184,8 @@ const syncTooltip = computed<string | undefined>(() => {
   if (!report) {
     return undefined;
   }
-  return `${alignedWindowSummary.value} dialogue windows matched · offset ${formattedOffset.value} · cadence correlation r=${report.meanCorr.toFixed(2)}`;
+  const base = `${alignedWindowSummary.value} dialogue windows matched · offset ${formattedOffset.value} · cadence correlation r=${report.meanCorr.toFixed(2)}`;
+  return report.reviewWarning ? `${base} · ${report.reviewWarning}` : base;
 });
 
 const showScaleBadge = computed<boolean>(() => {
@@ -291,6 +306,7 @@ const provenanceBadge = computed<string | null>(() => {
           variant="compact"
           :summary-text="syncTooltip"
           :min-window-corr="getMinWindowCorrForReport(props.summary.syncReport)"
+          :max-ok-lag-sec="getMaxOkLagSecForReport(props.summary.syncReport)"
         />
         <span class="vo-tabular">{{ formattedOffset }}</span>
         <span v-if="showScaleBadge" class="vo-tabular">

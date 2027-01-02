@@ -2,10 +2,6 @@
   "$schema": "https://fallow.tools/schema/config.json",
   "entry": ["src/client/main.ts"],
   "ignorePatterns": ["tests/**", ".agents/**", ".auditor/**"],
-  "duplicates": {
-    "mode": "mild",
-    "near": false
-  },
   "health": {
     "maxCrap": 0,
     "maxCyclomatic": 25,
@@ -22,5 +18,15 @@
       "exports": ["computeProjectedDestination"]
     }
   ],
-  "ignoreDependencies": ["@vue/test-utils"]
+  "ignoreDependencies": ["@vue/test-utils"],
+  "duplication": {
+    "near": false,
+    "mode": "exact"
+  },
+  "mutation": {
+    "runner": "auto",
+    "mutantsPerLine": 2,
+    "functionScope": true,
+    "typecheck": true
+  }
 }

@@ -392,6 +392,28 @@ async function handleSettingsAndVerifierRoutes(
     return true;
   }
 
+  if (pathname === '/api/queue/force-audio-order') {
+    const clientId = requireClientId(req);
+    const body = await readJsonBody<{
+      readonly revision: number;
+      readonly itemIds?: readonly string[];
+    }>(req);
+    if (!Array.isArray(body.itemIds) || body.itemIds.length === 0) {
+      sendJson(res, HTTP_BAD_REQUEST, {
+        code: 'INVALID_FORCE_AUDIO_ORDER',
+        message: 'itemIds must be a non-empty array.'
+      });
+      return true;
+    }
+    const state = await runner.forceAudioLanguageOrder(
+      clientId,
+      body.revision,
+      body.itemIds.map((id) => asItemId(id))
+    );
+    sendJson(res, HTTP_OK, state);
+    return true;
+  }
+
   if (pathname === '/api/preferences') {
     const body = await readJsonBody<{
       readonly preferredLanguages?: unknown;

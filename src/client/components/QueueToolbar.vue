@@ -66,6 +66,7 @@ const emit = defineEmits<{
   'bulk-audio-normalization': [mode: AudioNormalizationMode];
   'search-metadata-bulk': [];
   'edit-tracks-bulk': [];
+  'bulk-force-audio-order': [];
   'bulk-recheck-subtitle-sync': [];
   'bulk-repair-subtitle-sync': [];
   'clear-selection': [];
@@ -167,24 +168,18 @@ function onBulkAudioChange(event: Event): void {
         {{ SYNC_STATUS_LABELS[status] }}
       </option>
     </select>
-    <template v-if="props.availableFolders.length > 0">
-      <label for="vo-select-folder" class="vo-sr-only">Select folder</label>
-      <select
-        id="vo-select-folder"
-        class="vo-select"
-        :disabled="props.disabled"
-        @change="onSelectFolderChange"
-      >
-        <option value="">Select folder...</option>
-        <option
-          v-for="folder in props.availableFolders"
-          :key="folder.prefix"
-          :value="folder.prefix"
-        >
-          {{ folder.prefix }} ({{ folder.count }})
-        </option>
-      </select>
-    </template>
+    <label for="vo-select-folder" class="vo-sr-only">Select folder</label>
+    <select
+      id="vo-select-folder"
+      class="vo-select vo-select--folder"
+      :disabled="props.disabled || props.availableFolders.length === 0"
+      @change="onSelectFolderChange"
+    >
+      <option value="">Select folder...</option>
+      <option v-for="folder in props.availableFolders" :key="folder.prefix" :value="folder.prefix">
+        {{ folder.prefix }} ({{ folder.count }})
+      </option>
+    </select>
     <TableResetCount
       :shown-count="props.shownCount"
       :total-count="props.totalCount"
@@ -196,6 +191,7 @@ function onBulkAudioChange(event: Event): void {
     <div v-if="props.selectedCount > 0" class="vo-bulk-bar" role="region" aria-label="Bulk actions">
       <span class="vo-bulk-count vo-mono">{{ props.selectedCount }} selected</span>
       <select
+        id="toolbar-bulk-kind-select"
         class="vo-select"
         aria-label="Bulk set type"
         :disabled="props.disabled"
@@ -207,6 +203,7 @@ function onBulkAudioChange(event: Event): void {
         </option>
       </select>
       <select
+        id="toolbar-bulk-category-select"
         class="vo-select"
         aria-label="Bulk set library"
         :disabled="props.disabled"
@@ -218,6 +215,7 @@ function onBulkAudioChange(event: Event): void {
         </option>
       </select>
       <select
+        id="toolbar-bulk-audio-select"
         class="vo-select"
         aria-label="Bulk set audio normalization"
         :disabled="props.disabled"
@@ -236,6 +234,16 @@ function onBulkAudioChange(event: Event): void {
         @click="emit('edit-tracks-bulk')"
       >
         <span aria-hidden="true">🎛️</span> Edit Tracks
+      </button>
+      <button
+        id="toolbar-force-audio-order-bulk-btn"
+        type="button"
+        class="vo-btn"
+        :disabled="props.disabled"
+        title="Force Audio Language Order as the default track on selected files"
+        @click="emit('bulk-force-audio-order')"
+      >
+        <span aria-hidden="true">🔊</span> Force Audio Order
       </button>
       <button
         id="toolbar-recheck-sync-bulk-btn"
@@ -288,6 +296,7 @@ function onBulkAudioChange(event: Event): void {
       </span>
       <div class="vo-conflict-banner-actions">
         <button
+          id="toolbar-overwrite-conflicts-btn"
           type="button"
           class="vo-btn"
           :disabled="props.disabled"
@@ -296,6 +305,7 @@ function onBulkAudioChange(event: Event): void {
           <span aria-hidden="true">✅</span> Overwrite All Conflicts
         </button>
         <button
+          id="toolbar-ignore-conflicts-btn"
           type="button"
           class="vo-btn"
           :disabled="props.disabled"
@@ -322,6 +332,12 @@ function onBulkAudioChange(event: Event): void {
 .vo-table-search {
   min-width: 14rem;
   flex: 1;
+}
+
+.vo-select--folder {
+  flex: 0 1 240px;
+  min-inline-size: 160px;
+  max-inline-size: 240px;
 }
 
 .vo-bulk-bar {

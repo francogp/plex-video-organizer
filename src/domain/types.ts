@@ -282,6 +282,7 @@ export const SubtitleSyncReportSchema = v.object({
   repaired: v.boolean(),
   ignoredByUser: v.boolean(),
   manualVerified: v.optional(v.boolean()),
+  reviewWarning: v.optional(v.string()),
   checkedAt: v.string()
 });
 export type SubtitleSyncReport = v.InferOutput<typeof SubtitleSyncReportSchema>;
@@ -464,6 +465,7 @@ export interface ScannedItem {
   readonly splitPart?: string;
   readonly episode?: EpisodeInfo;
   readonly probe: MediaProbeSummary;
+  readonly contentHash?: string;
   readonly externalSubtitles: readonly ExternalSubtitleFile[];
   readonly candidates: readonly MetadataCandidate[];
   readonly selectedMetadata?: MetadataCandidate;

@@ -1145,4 +1145,93 @@ describe('scanner', () => {
       year: 2023
     });
   });
+
+  it('reuses cached ffprobe and volumedetect by contentHash when a video is moved to another folder', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-move-cache-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    try {
+      const dirA = path.join(inputDir, 'FolderA');
+      const dirB = path.join(inputDir, 'FolderB');
+      await fs.mkdir(dirA, { recursive: true });
+      await fs.mkdir(dirB, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+
+      const videoA = path.join(dirA, 'UniqueMovie (2022).mkv');
+      await fs.writeFile(videoA, 'unique-video-content-bytes-for-move-test-123456');
+
+      let probeCalls = 0;
+      let audioCalls = 0;
+      const probeFn = async (): Promise<MediaProbeSummary> => {
+        probeCalls += 1;
+        return MOCK_PROBE;
+      };
+      const audioFn = async () => {
+        audioCalls += 1;
+        return {
+          streamOrder: 0,
+          meanVolumeDb: -18,
+          maxVolumeDb: -1.5,
+          recommendedGainDb: 2,
+          suggestion: 'ok' as const
+        };
+      };
+
+      const firstScan = await scanInputDirectory(inputDir, probeFn, undefined, { configDir });
+      expect(firstScan).toHaveLength(1);
+      expect(firstScan[0]?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(probeCalls).toBe(1);
+
+      const firstAudio = await enrichItemsWithAudioAnalysis(firstScan, configDir, audioFn);
+      expect(firstAudio[0]?.probe.audioAnalysis?.[0]?.meanVolumeDb).toBe(-18);
+      expect(audioCalls).toBe(1);
+
+      // Move video to a new subdirectory; both probe and audio must hit Tier 2 content cache
+      const videoB = path.join(dirB, 'UniqueMovie (2022).mkv');
+      await fs.rename(videoA, videoB);
+
+      const secondScan = await scanInputDirectory(inputDir, probeFn, undefined, { configDir });
+      expect(secondScan).toHaveLength(1);
+      expect(secondScan[0]?.contentHash).toBe(firstScan[0]?.contentHash);
+      expect(probeCalls).toBe(1);
+
+      const secondAudio = await enrichItemsWithAudioAnalysis(secondScan, configDir, audioFn);
+      expect(secondAudio[0]?.probe.audioAnalysis?.[0]?.meanVolumeDb).toBe(-18);
+      expect(audioCalls).toBe(1);
+
+      // Verify re-keyed SQLite row in probe_cache has contentHash populated
+      const cacheDb = new Database(path.join(configDir, 'plex-video-organizer.sqlite'));
+      try {
+        const rows = cacheDb
+          .prepare('SELECT relative_path, content_hash FROM probe_cache ORDER BY relative_path')
+          .all() as { relative_path: string; content_hash: string | null }[];
+        expect(rows.some((r) => r.relative_path === 'FolderA/UniqueMovie (2022).mkv')).toBe(true);
+        const movedRow = rows.find((r) => r.relative_path === 'FolderB/UniqueMovie (2022).mkv');
+        expect(movedRow?.content_hash).toBe(firstScan[0]?.contentHash);
+      } finally {
+        cacheDb.close();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves contentHash undefined for 0-byte video files so Tier 2 never collides', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-zero-byte-'));
+    const inputDir = path.join(tmpDir, 'input');
+    const configDir = path.join(tmpDir, 'config');
+    try {
+      await fs.mkdir(inputDir, { recursive: true });
+      await fs.mkdir(configDir, { recursive: true });
+      await fs.writeFile(path.join(inputDir, 'EmptyMovie (2022).mkv'), '');
+
+      const scanned = await scanInputDirectory(inputDir, async () => MOCK_PROBE, undefined, {
+        configDir
+      });
+      expect(scanned).toHaveLength(1);
+      expect(scanned[0]?.contentHash).toBeUndefined();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
-ARG FFMPEG_IMAGE=mwader/static-ffmpeg@sha256:904fc99df4663cbf4be7c4a3fdc15eb724e39a77ea83ff39773687fc829c6482
+ARG FFMPEG_IMAGE=mwader/static-ffmpeg@sha256:d481fa999c4ef8e7ee66f6f139b4d1db79bde58922a788e60b9d7095593d812c
 FROM ${FFMPEG_IMAGE} AS ffmpeg-source
 
-FROM node:26.13.1-alpine3.24 AS node-runtime
+FROM node:26.15.1-alpine3.24 AS node-runtime
 
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine3.24 AS builder
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine3.24 AS builder
 
 RUN --mount=type=cache,target=/root/.npm apk add --no-cache git \
   && npm install -g npm@latest \

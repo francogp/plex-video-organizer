@@ -954,7 +954,7 @@ export const TRACK_INSPECTOR_MODES = ['audio', 'subtitles', 'all'] as const;
 export const SUBTITLE_SYNC_BUSY_STATES = ['queued', 'running'] as const;
 
 export const SURROUND_MIN_CHANNELS = 3;
-export const SUBTITLE_SYNC_ALGO_VERSION = 5;
+export const SUBTITLE_SYNC_ALGO_VERSION = 6;
 export const SUBTITLE_SYNC_WINDOW_SEC = 180;
 export const SUBTITLE_SYNC_PREROLL_SEC = 10;
 export const SUBTITLE_SYNC_MIN_LAG_SEC = -180;
@@ -972,6 +972,15 @@ export const STEREO_AUDIO_CONSENSUS_MIN_WINDOW_CORR = 0.13;
 export const STEREO_AUDIO_CONSENSUS_MIN_MEAN_CORR = 0.2;
 export const STEREO_AUDIO_CONSENSUS_MAX_SPREAD_SEC = 0.6;
 export const STEREO_AUDIO_CONSENSUS_MAX_WINDOW_LAG_SEC = 0.65;
+export const SUBTITLE_SYNC_OK_MAX_WINDOW_JITTER_SEC = 0.55;
+export const TEXT_TAIL_CONSENSUS_MIN_ANCHORS = 4;
+export const TEXT_TAIL_CONSENSUS_MIN_STRONG_ANCHORS = 3;
+export const TEXT_TAIL_CONSENSUS_MAX_SPREAD_SEC = 0.55;
+export const TEXT_TAIL_CONSENSUS_MAX_WINDOW_LAG_SEC = 0.55;
+export const SUBTITLE_SYNC_TAIL_REVIEW_WARNING =
+  'Tail window (w4_end) diverged or had low correlation while w0–w3 matched. Spot-check the ending manually.';
+export const SUBTITLE_SYNC_ENG_FALLBACK_WARNING =
+  'Evaluated against an external .eng.srt not verified against audio. Spot-check manually before repairing.';
 /** Independent 180 s block size for local adaptive stereo vocal binarization. */
 export const VOCAL_LOCAL_BINARIZATION_BLOCK_SEC = 180;
 export const VOCAL_LOCAL_NOISE_FLOOR_RATIO = 0.25;

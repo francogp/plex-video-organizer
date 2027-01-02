@@ -79,6 +79,7 @@ export interface WorkspaceViewStore extends WorkflowStorePort {
   scanVerifier(recalculateTags?: boolean): Promise<void>;
   setPreferredLanguages(langs: readonly MetadataLanguageCode[]): Promise<void>;
   setAudioPreferredLanguages(langs: readonly AudioLanguageCode[]): Promise<void>;
+  forceAudioLanguageOrder?(itemIds: readonly ItemId[]): Promise<void>;
   clearError(): void;
   dismissErrorToast(): void;
   skipScanTask(itemId: ItemId): Promise<void>;
@@ -354,6 +355,9 @@ const activeJobSummaryText = computed<string>(() => {
           @search-metadata="wf.openSingleMetadataSearch"
           @search-metadata-bulk="wf.handleOpenBulkMetadata"
           @edit-tracks-bulk="wf.handleOpenBulkTracks"
+          @bulk-force-audio-order="
+            (ids) => void store.forceAudioLanguageOrder?.(ids).catch(() => undefined)
+          "
           @bulk-include="wf.handleBulkInclude"
           @bulk-media-kind="wf.handleBulkMediaKind"
           @bulk-category="wf.handleBulkCategory"

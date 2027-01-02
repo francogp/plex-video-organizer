@@ -1,6 +1,6 @@
 {
   "name": "plex-video-organizer",
-  "version": "1.12.11-build.20261216-215624",
+  "version": "1.13.0-build.20270102-002013",
   "type": "module",
   "scripts": {
     "check": "npm run auditor:lint",
@@ -83,7 +83,7 @@
     "auditor:next:human": "auditor-findings next human",
     "auditor:help": "auditor --help",
     "auditor:guide": "auditor guide",
-    "auditor:by-file": "auditor-by-file",
+    "auditor:by-file": "auditor-findings by-file",
     "auditor:lint": "auditor speed=light",
     "auditor:critical": "auditor critical",
     "auditor:md": "auditor preset=md",
@@ -143,35 +143,40 @@
     "auditor:package-scripts": "auditor task=validate_package_scripts",
     "auditor:supabase": "auditor-supabase",
     "auditor:agents-size-budget": "auditor task=validate_agents_size_budget",
-    "auditor:modern-web-guidance": "auditor task=validate_modern_web_guidance"
+    "auditor:modern-web-guidance": "auditor task=validate_modern_web_guidance",
+    "auditor:mutation": "auditor-fallow category=mutation"
   },
   "dependencies": {
     "franc-min": "^6.2.0",
     "gsap": "^3.15.1",
-    "pinia": "^4.1.0",
+    "pinia": "^4.1.1",
     "valibot": "^1.6.0",
-    "vue": "^3.5.47"
+    "vue": "^3.5.49"
   },
   "devDependencies": {
-    "@francogp/auditor": "github:francogp/auditor#v10.24.1",
-    "@playwright/test": "^1.66.0",
+    "@francogp/auditor": "github:francogp/auditor#v10.28.5",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vitest/coverage-v8": ">=5.1.2 <5.1.3",
     "@vue/test-utils": "^2.5.1",
     "citty": "^0.2.2",
     "happy-dom": "^21.0.4",
-    "sass": "^1.109.0",
-    "vite-plus": "^1.11.0"
+    "sass": "^2.3.0",
+    "vite-plus": "^1.12.0"
   },
   "overrides": {
     "js-yaml": "^5.5.0",
     "katex": "^0.19.1",
+    "sass": "$sass",
     "smol-toml": "^1.9.1"
   },
   "engines": {
-    "node": ">=26.15.0",
+    "node": ">=26.15.1",
     "npm": ">=12.2.3"
   },
-  "packageManager": "npm@12.2.3"
+  "packageManager": "npm@12.2.3",
+  "allowScripts": {
+    "@parcel/watcher": false
+  }
 }

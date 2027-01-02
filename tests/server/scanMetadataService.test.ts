@@ -19,6 +19,8 @@ import {
 } from '../../src/domain/types.ts';
 import type { AppConfig } from '../../src/server/config.ts';
 import { ApiRateLimitError } from '../../src/server/services/apiRateLimitGuard.ts';
+import { computeFastFileFingerprint } from '../../src/server/services/fileFingerprint.ts';
+import type { OverrideContentHashEntry } from '../../src/server/services/scanCacheDb.ts';
 import {
   applyBulkPatchToItems,
   applyPatchToItem,
@@ -589,5 +591,666 @@ describe('scanMetadataService subtitle failover & cancellation', () => {
     expect(res.trackSelection.subtitleMergeMode).toBe('replace');
     // Saved externalSubtitleOrder is preserved and newly discovered .srt on disk is appended
     expect(res.trackSelection.externalSubtitleOrder).toEqual([srt1Path, srt2Path]);
+  });
+
+  it('preserves auto-downloaded subtitle provenance across folder moves via sub_content_hash', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-auto-sub-hash-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    const movedDir = path.join(inputDir, 'Moved');
+    await fs.mkdir(movedDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    const videoPath = path.join(movedDir, 'Movie (2021).mkv');
+    const srtPath = path.join(movedDir, 'Movie (2021).spa.srt');
+    await createDummyMkv(videoPath);
+    await fs.writeFile(srtPath, '1\n00:00:01,000 --> 00:00:02,000\nHola mundo\n');
+
+    const subFp = await computeFastFileFingerprint(srtPath);
+    expect(subFp?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const config = makeTestConfig(dir);
+    const rekeyedRecords: Array<Record<string, unknown>> = [];
+    let completed: readonly ScannedItem[] = [];
+
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      persistedAutoSubtitles: new Map([
+        [
+          'input:Old/Movie (2021).spa.srt',
+          {
+            storageScope: 'input',
+            relativePath: 'Old/Movie (2021).spa.srt',
+            itemRelativePath: 'Old/Movie (2021).mkv',
+            provider: 'gestdown',
+            subContentHash: subFp!.contentHash,
+            createdAt: 100
+          }
+        ]
+      ]),
+      onRecordAutoDownloadedSubtitles: (entries) => {
+        rekeyedRecords.push(...entries);
+      },
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.externalSubtitles[0]?.downloadOrigin).toBe('auto');
+    expect(completed[0]?.externalSubtitles[0]?.downloadedFrom).toBe('gestdown');
+    expect(rekeyedRecords).toHaveLength(1);
+    expect(rekeyedRecords[0]).toMatchObject({
+      storageScope: 'input',
+      relativePath: 'Moved/Movie (2021).spa.srt',
+      itemRelativePath: 'Moved/Movie (2021).mkv',
+      provider: 'gestdown',
+      subContentHash: subFp!.contentHash
+    });
+  });
+
+  it('enriches TV direct-ID and fallback scan candidates with TVmaze/OMDb alternatives, filters manual fallbacks, keeps TVDB #1, and isolates secondary rate limits', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-tv-alts-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    await createDummyMkv(
+      path.join(
+        inputDir,
+        'Even.the.Student.Council.Has.Its.Holes.S01E12.{imdb-tt43650242}.{tvdb-463051}.mkv'
+      )
+    );
+    await createDummyMkv(path.join(inputDir, 'BrandNewShow.S01E01.mkv'));
+
+    const logs: { level: LogLevel; message: string }[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('api4.thetvdb.com/v4/login')) {
+        return new Response(JSON.stringify({ data: { token: 'tvdb-tok' } }), { status: 200 });
+      }
+      if (url.includes('api4.thetvdb.com/v4/series/463051/extended')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 463051,
+              name: 'Even the Student Council Has Its Holes',
+              year: '2026',
+              remoteIds: [{ id: 'tt43650242', sourceName: 'IMDB' }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api.tvmaze.com/lookup/shows?thetvdb=463051')) {
+        return new Response(JSON.stringify({ error: 'rate limited' }), { status: 429 });
+      }
+      if (url.includes('www.omdbapi.com') && url.includes('i=tt43650242')) {
+        return new Response(
+          JSON.stringify({
+            Response: 'True',
+            Title: 'There Is Also a Hole in the Student Organization!',
+            Year: '2026',
+            imdbID: 'tt43650242',
+            Type: 'series',
+            Genre: 'Animation, Comedy'
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api4.thetvdb.com/v4/search') && url.includes('BrandNewShow')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                tvdb_id: '999001',
+                name: 'Localized Name From TVDB',
+                year: '2025',
+                type: 'series'
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api.tvmaze.com/search/shows') && url.includes('BrandNewShow')) {
+        return new Response(
+          JSON.stringify([
+            {
+              show: {
+                id: 5551,
+                name: 'BrandNewShow',
+                premiered: '2025-01-01',
+                externals: { thetvdb: 999001, imdb: 'tt9990001' }
+              }
+            }
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api.tvmaze.com/lookup/shows?thetvdb=999001')) {
+        return new Response(JSON.stringify({}), { status: 404 });
+      }
+      if (url.includes('www.omdbapi.com') && url.includes('i=tt9990001')) {
+        // Missing/manual fallback must be ignored
+        return new Response(JSON.stringify({ Response: 'False', Error: 'Not found!' }), {
+          status: 200
+        });
+      }
+      if (url.includes('suggestion.media-amazon.com')) {
+        return new Response(JSON.stringify({ d: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+
+    const config = makeTestConfig(dir, { tvdbApiKey: 'tvdb-key', omdbApiKey: 'omdb-key' });
+    let completed: readonly ScannedItem[] = [];
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: (level, message) => {
+        logs.push({ level, message });
+      },
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    const student = completed.find((i) => i.fileName.includes('Student.Council'));
+    expect(student).toBeDefined();
+    // TVDB stays #1 AND OMDb alternative is present on initial scan without tripping metadataGuard
+    expect(student?.candidates[0]?.source).toBe('tvdb');
+    expect(
+      student?.candidates.some(
+        (c) =>
+          c.imdbId === asImdbId('tt43650242') &&
+          c.title === 'There Is Also a Hole in the Student Organization!'
+      )
+    ).toBe(true);
+
+    // Secondary TVmaze 429 did NOT trip metadataGuard — BrandNewShow still ran TVDB + TVmaze dual search
+    const brandNew = completed.find((i) => i.fileName.includes('BrandNewShow'));
+    expect(brandNew).toBeDefined();
+    expect(brandNew?.candidates[0]?.source).toBe('tvdb');
+    expect(brandNew?.candidates.some((c) => c.source === 'tvmaze')).toBe(true);
+    // Synthetic 'manual' fallback never pollutes candidates
+    expect(brandNew?.candidates.some((c) => c.source === 'manual')).toBe(false);
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it('skips OMDb lookupMovieByImdbId on TV enrichment when omdbApiKey is absent', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-no-omdb-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await createDummyMkv(
+      path.join(inputDir, 'NoOmdbShow.S01E01.{imdb-tt7770001}.{tvdb-777001}.mkv')
+    );
+
+    const calledUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calledUrls.push(url);
+      if (url.includes('api4.thetvdb.com/v4/login')) {
+        return new Response(JSON.stringify({ data: { token: 'tok' } }), { status: 200 });
+      }
+      if (url.includes('api4.thetvdb.com/v4/series/777001/extended')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 777001,
+              name: 'NoOmdbShow',
+              year: '2024',
+              remoteIds: [{ id: 'tt7770001', sourceName: 'IMDB' }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+
+    const config = makeTestConfig(dir, { tvdbApiKey: 'tvdb-key', omdbApiKey: '' });
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async () => {},
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    expect(
+      calledUrls.some((u) => u.includes('omdbapi.com') || u.includes('media-amazon.com'))
+    ).toBe(false);
+  });
+
+  it('records subContentHash during autoDownloadMissingSpanishSubtitles', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-autodl-hash-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    const videoPath = path.join(inputDir, 'NeedsSub (2023).mkv');
+    await createDummyMkv(videoPath);
+
+    const downloadedSrt = path.join(inputDir, 'NeedsSub (2023).spa.srt');
+    const srtContent = '1\n00:00:01,000 --> 00:00:02,000\nSubtitulo descargado\n';
+    const recorded: Array<Record<string, unknown>> = [];
+
+    const config = makeTestConfig(dir);
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: true,
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [
+        {
+          id: 'cand-1',
+          provider: 'gestdown',
+          releaseName: 'NeedsSub.spa.srt',
+          language: asIso639_2Code('spa'),
+          variant: 'latam',
+          score: 100,
+          hashMatch: false,
+          downloadUrl: 'https://example.invalid/sub.srt'
+        }
+      ],
+      downloadSubtitle: async () => {
+        await fs.writeFile(downloadedSrt, srtContent);
+        return {
+          path: downloadedSrt,
+          relativePath: 'NeedsSub (2023).spa.srt',
+          language: asIso639_2Code('spa'),
+          extension: '.srt',
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        };
+      },
+      onRecordAutoDownloadedSubtitle: (entry) => {
+        recorded.push(entry);
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async () => {},
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    const expectedFp = await computeFastFileFingerprint(downloadedSrt);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({
+      storageScope: 'input',
+      relativePath: 'NeedsSub (2023).spa.srt',
+      provider: 'gestdown',
+      subContentHash: expectedFp?.contentHash
+    });
+  });
+
+  it('keeps direct match for movies with explicit {imdb-tt...} without extra title search', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-movie-direct-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await createDummyMkv(path.join(inputDir, 'DirectFilm (2020) {imdb-tt1234567}.mkv'));
+
+    const calledUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calledUrls.push(url);
+      if (url.includes('www.omdbapi.com') && url.includes('i=tt1234567')) {
+        return new Response(
+          JSON.stringify({
+            Response: 'True',
+            Title: 'DirectFilm',
+            Year: '2020',
+            imdbID: 'tt1234567',
+            Type: 'movie',
+            Genre: 'Sci-Fi'
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+
+    const config = makeTestConfig(dir, { omdbApiKey: 'omdb-key' });
+    let completed: readonly ScannedItem[] = [];
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    expect(completed[0]?.selectedMetadata?.imdbId).toBe(asImdbId('tt1234567'));
+    expect(
+      calledUrls.some(
+        (u) => u.includes('s=DirectFilm') || u.includes('suggestion.media-amazon.com')
+      )
+    ).toBe(false);
+  });
+
+  it('isolates secondary OMDb 429 errors without tripping metadataGuard or aborting TVDB', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-omdb-429-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+    await createDummyMkv(path.join(inputDir, 'ShowA.S01E01.{imdb-tt1110001}.{tvdb-111001}.mkv'));
+    await createDummyMkv(path.join(inputDir, 'ShowB.S01E01.mkv'));
+
+    let showBSearchCalled = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('api4.thetvdb.com/v4/login')) {
+        return new Response(JSON.stringify({ data: { token: 'tok' } }), { status: 200 });
+      }
+      if (url.includes('api4.thetvdb.com/v4/series/111001/extended')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 111001,
+              name: 'ShowA',
+              year: '2025',
+              remoteIds: [{ id: 'tt1110001', sourceName: 'IMDB' }]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('www.omdbapi.com') && url.includes('i=tt1110001')) {
+        return new Response(
+          JSON.stringify({ Response: 'False', Error: 'Request limit reached!' }),
+          {
+            status: 429
+          }
+        );
+      }
+      if (url.includes('api4.thetvdb.com/v4/search') && url.includes('ShowB')) {
+        showBSearchCalled = true;
+        return new Response(
+          JSON.stringify({
+            data: [{ tvdb_id: '222002', name: 'ShowB', year: '2025', type: 'series' }]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+
+    const config = makeTestConfig(dir, { tvdbApiKey: 'tvdb-key', omdbApiKey: 'omdb-key' });
+    let completed: readonly ScannedItem[] = [];
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    expect(showBSearchCalled).toBe(true);
+    expect(completed.find((i) => i.fileName.includes('ShowB'))?.candidates[0]?.source).toBe('tvdb');
+  });
+
+  it('restores and re-keys track overrides, manual overrides, preserved candidates, and backfills legacy null hash on move', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vo-scan-move-overrides-'));
+    tempDirs.push(dir);
+    const inputDir = path.join(dir, 'input');
+    const configDir = path.join(dir, 'config');
+    const movedDir = path.join(inputDir, 'Moved');
+    await fs.mkdir(movedDir, { recursive: true });
+    await fs.mkdir(configDir, { recursive: true });
+
+    const movedVideo = path.join(movedDir, 'MoveOverride (2022).mkv');
+    const legacyVideo = path.join(inputDir, 'LegacyHash (2022).mkv');
+    await createDummyMkv(movedVideo);
+    await createDummyMkv(legacyVideo);
+
+    const movedFp = await computeFastFileFingerprint(movedVideo);
+    const legacyFp = await computeFastFileFingerprint(legacyVideo);
+    const movedStat = await fs.stat(movedVideo);
+    const legacyStat = await fs.stat(legacyVideo);
+
+    const rekeyedTrack: Array<Record<string, unknown>> = [];
+    const rekeyedManual: Array<Record<string, unknown>> = [];
+    const backfilled: OverrideContentHashEntry[] = [];
+    const config = makeTestConfig(dir);
+
+    const prevCandidate = {
+      source: 'imdb' as const,
+      title: 'MoveOverride',
+      year: 2022,
+      imdbId: asImdbId('tt8880001')
+    };
+    const previousItem: ScannedItem = {
+      id: asItemId('prev-1'),
+      sourcePath: path.join(inputDir, 'Old/MoveOverride (2022).mkv'),
+      relativePath: 'Old/MoveOverride (2022).mkv',
+      fileName: 'MoveOverride (2022).mkv',
+      mediaKind: 'movie',
+      category: 'movies',
+      parsedTitle: 'MoveOverride',
+      parsedYear: 2022,
+      include: false,
+      tags: [],
+      episodeOrder: 'aired',
+      contentHash: movedFp!.contentHash,
+      probe: {
+        formatName: 'matroska',
+        durationSeconds: 0.1,
+        sizeBytes: movedStat.size,
+        bitrateBps: 1000,
+        videoStreams: [],
+        audioStreams: [],
+        subtitleStreams: []
+      },
+      externalSubtitles: [],
+      candidates: [prevCandidate],
+      selectedMetadata: prevCandidate,
+      trackSelection: {
+        audioTracks: [],
+        subtitleMergeMode: 'keep-and-add',
+        includedInternalSubtitles: [],
+        externalSubtitleOrder: [],
+        needsUserPrompt: false,
+        skipAutoSubtitles: true
+      },
+      warnings: []
+    };
+
+    let completed: readonly ScannedItem[] = [];
+    await executeScanWorkflow({
+      config,
+      preferredLanguages: ['eng', 'spa'],
+      audioPreferredLanguages: ['spa', 'eng'],
+      autoDownloadSubtitles: false,
+      previousItemsByPath: new Map([['Old/MoveOverride (2022).mkv', previousItem]]),
+      persistedTrackOverrides: new Map([
+        [
+          'Old/MoveOverride (2022).mkv',
+          {
+            relativePath: 'Old/MoveOverride (2022).mkv',
+            sizeBytes: movedStat.size,
+            contentHash: movedFp!.contentHash,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false,
+              skipAutoSubtitles: true
+            },
+            updatedAt: 100
+          }
+        ],
+        [
+          'LegacyHash (2022).mkv',
+          {
+            relativePath: 'LegacyHash (2022).mkv',
+            sizeBytes: legacyStat.size,
+            trackSelection: {
+              audioTracks: [],
+              subtitleMergeMode: 'keep-and-add',
+              includedInternalSubtitles: [],
+              externalSubtitleOrder: [],
+              needsUserPrompt: false,
+              skipAutoSubtitles: false
+            },
+            updatedAt: 100
+          }
+        ]
+      ]),
+      persistedManualOverrides: new Map([
+        [
+          'Old/MoveOverride (2022).mkv',
+          {
+            relativePath: 'Old/MoveOverride (2022).mkv',
+            sizeBytes: movedStat.size,
+            contentHash: movedFp!.contentHash,
+            payload: { include: false },
+            updatedAt: 100
+          }
+        ]
+      ]),
+      onUpsertTrackOverrides: (entries) => {
+        rekeyedTrack.push(...entries);
+      },
+      onUpsertManualOverrides: (entries) => {
+        rekeyedManual.push(...entries);
+      },
+      onBackfillOverrideContentHashes: (entries) => {
+        backfilled.push(...entries);
+      },
+      isCancelled: () => false,
+      isItemSkipped: () => false,
+      createChildTracker: () => () => {},
+      createScanChildTracker: () => () => {},
+      searchSubtitles: async () => [],
+      downloadSubtitle: async () => {
+        throw new Error('Unexpected download');
+      },
+      onLog: () => {},
+      onProgress: () => {},
+      onCancelledItems: () => {},
+      onCompleted: async (items) => {
+        completed = items;
+      },
+      onError: (msg) => {
+        throw new Error(msg);
+      }
+    });
+
+    const movedItem = completed.find((i) => i.fileName === 'MoveOverride (2022).mkv');
+    expect(movedItem?.include).toBe(false);
+    expect(movedItem?.trackSelection.skipAutoSubtitles).toBe(true);
+    expect(movedItem?.candidates.some((c) => c.imdbId === asImdbId('tt8880001'))).toBe(true);
+    expect(rekeyedTrack).toHaveLength(1);
+    expect(rekeyedTrack[0]).toMatchObject({
+      relativePath: 'Moved/MoveOverride (2022).mkv',
+      contentHash: movedFp!.contentHash
+    });
+    expect(rekeyedManual).toHaveLength(1);
+    expect(rekeyedManual[0]).toMatchObject({
+      relativePath: 'Moved/MoveOverride (2022).mkv',
+      contentHash: movedFp!.contentHash
+    });
+    expect(backfilled).toEqual([
+      { relativePath: 'LegacyHash (2022).mkv', contentHash: legacyFp!.contentHash }
+    ]);
   });
 });

@@ -140,6 +140,7 @@ const emit = defineEmits<{
   (e: 'search-metadata', item: ScannedItem): void;
   (e: 'search-metadata-bulk', items: readonly ScannedItem[]): void;
   (e: 'edit-tracks-bulk', items: readonly ScannedItem[]): void;
+  (e: 'bulk-force-audio-order', itemIds: readonly ItemId[]): void;
   (e: 'bulk-media-kind', itemIds: readonly ItemId[], kind: MediaKind): void;
   (e: 'bulk-category', itemIds: readonly ItemId[], category: OutputCategory): void;
   (e: 'inspect-tracks', item: ScannedItem, mode?: TrackInspectorMode): void;
@@ -469,28 +470,34 @@ function getAudioSummary(item: ScannedItem): {
   readonly codecText: string;
   readonly hasSurround: boolean;
   readonly trackSummaryText: string;
+  readonly defaultAudioLang: string | null;
   readonly hasUndeterminedAudio: boolean;
   readonly analysis?: AudioTrackAnalysis;
 } {
-  const includedOrders = new Set(
-    item.trackSelection.audioTracks.filter((t) => t.include).map((t) => t.streamOrder)
-  );
+  const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
+  const includedOrders = new Set(includedAudio.map((t) => t.streamOrder));
   const includedStreams = item.probe.audioStreams.filter((s): boolean =>
     includedOrders.has(s.streamOrder)
   );
-  const primaryStream = includedStreams[0] ?? item.probe.audioStreams[0];
+  const defaultTrack = includedAudio.find((t): boolean => t.isDefault) ?? includedAudio[0];
+  const orderedAudio = defaultTrack
+    ? [defaultTrack, ...includedAudio.filter((t): boolean => t !== defaultTrack)]
+    : includedAudio;
+  const primaryStream =
+    includedStreams.find((s): boolean => s.streamOrder === defaultTrack?.streamOrder) ??
+    includedStreams[0] ??
+    item.probe.audioStreams[0];
   const codecText = primaryStream
     ? `${primaryStream.codecName.toUpperCase()} ${formatChannelLayout(primaryStream.channels)}`
     : 'No audio';
   const hasSurround = includedStreams.some((s): boolean => s.channels > 2);
 
   const totalAudio = item.trackSelection.audioTracks.length;
-  const includedAudio = item.trackSelection.audioTracks.filter((t): boolean => t.include);
   const audioCountLabel =
     includedAudio.length === totalAudio
       ? String(totalAudio)
       : `${String(includedAudio.length)}/${String(totalAudio)}`;
-  const audioLangs = includedAudio.map((t) => t.language).join(', ');
+  const audioLangs = orderedAudio.map((t) => t.language).join(', ');
   const trackSummaryText = audioLangs ? `${audioCountLabel} (${audioLangs})` : audioCountLabel;
 
   const analyses = (item.probe.audioAnalysis ?? []).filter((a): boolean =>
@@ -501,6 +508,7 @@ function getAudioSummary(item: ScannedItem): {
     codecText,
     hasSurround,
     trackSummaryText,
+    defaultAudioLang: defaultTrack ? defaultTrack.language : null,
     hasUndeterminedAudio: item.include && hasUnresolvedUndeterminedAudio(item),
     analysis: actionable ?? analyses[0]
   };
@@ -630,6 +638,7 @@ function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
       "
       @search-metadata-bulk="emit('search-metadata-bulk', selectedItems)"
       @edit-tracks-bulk="emit('edit-tracks-bulk', selectedItems)"
+      @bulk-force-audio-order="emit('bulk-force-audio-order', [...selectedIds])"
       @bulk-recheck-subtitle-sync="emit('bulk-recheck-subtitle-sync', [...selectedIds])"
       @bulk-repair-subtitle-sync="emit('bulk-repair-subtitle-sync', [...selectedIds])"
       @clear-selection="clearSelection"
@@ -846,6 +855,7 @@ function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
   border-radius: var(--vo-radius-md);
   background: var(--vo-surface-gradient);
   box-shadow: var(--vo-shadow-panel);
+  min-block-size: 760px;
 }
 
 .vo-table-count {
@@ -881,14 +891,22 @@ function getRowSubtitlesSummary(item: ScannedItem): SubtitlesCellSummary {
 
 .vo-include-header {
   display: grid;
-  gap: calc(var(--vo-space-1) / 2);
+  gap: var(--vo-space-1);
   width: 100%;
   justify-items: center;
+
+  input[type='checkbox'] {
+    margin: 4px;
+    inline-size: 16px;
+    block-size: 16px;
+  }
 }
 
 .vo-include-sort {
   justify-content: center;
   font-size: var(--vo-text-2xs);
+  min-inline-size: 24px;
+  min-block-size: 24px;
 }
 
 .vo-switch {

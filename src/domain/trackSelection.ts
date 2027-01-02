@@ -73,13 +73,18 @@ export function ensureValidAudioTrackSelection<
   }));
 }
 
+export interface AudioFilterOptions {
+  readonly forcePriorityDefault?: boolean;
+}
+
 /**
  * Builds initial audio track selections using audio language preferences.
  * Single-track files are never filtered; multi-track files prefer Latin American Spanish over Spain Spanish.
  */
 export function buildFilteredAudioTracks(
   audioStreams: readonly AudioStreamInfo[],
-  audioPreferredLanguages: readonly AudioLanguageCode[] = DEFAULT_AUDIO_PREFERRED_LANGUAGES
+  audioPreferredLanguages: readonly AudioLanguageCode[] = DEFAULT_AUDIO_PREFERRED_LANGUAGES,
+  options?: AudioFilterOptions
 ): TrackSelection['audioTracks'][number][] {
   if (audioStreams.length === 0) {
     return [];
@@ -133,9 +138,9 @@ export function buildFilteredAudioTracks(
     includedFlags[fallbackIdx] = true;
   }
 
-  const keptOriginalDefaultIdx = audioStreams.findIndex(
-    (stream, idx) => includedFlags[idx] && stream.isDefault
-  );
+  const keptOriginalDefaultIdx = options?.forcePriorityDefault
+    ? -1
+    : audioStreams.findIndex((stream, idx) => includedFlags[idx] && stream.isDefault);
   let chosenDefaultIdx = keptOriginalDefaultIdx;
   if (chosenDefaultIdx < 0) {
     let bestRank = Number.POSITIVE_INFINITY;
@@ -181,6 +186,67 @@ export function reapplyAudioFilterToItem(
     ...item,
     trackSelection: nextTrackSelection,
     tags: extractPlexTags(stemWithoutExt, item.probe, { trackSelection: nextTrackSelection })
+  };
+}
+
+function areAudioTracksEqual(
+  prev: readonly TrackSelection['audioTracks'][number][],
+  next: readonly TrackSelection['audioTracks'][number][]
+): boolean {
+  if (prev.length !== next.length) {
+    return false;
+  }
+  return prev.every((track, idx) => {
+    const other = next[idx];
+    return (
+      other !== undefined &&
+      track.streamOrder === other.streamOrder &&
+      track.include === other.include &&
+      track.language === other.language &&
+      track.isDefault === other.isDefault
+    );
+  });
+}
+
+function areTagsEqual(prev: readonly string[], next: readonly string[]): boolean {
+  return prev.length === next.length && prev.every((tag, idx) => tag === next[idx]);
+}
+
+/**
+ * Forces the audio language priority order onto a queue item (ignoring container defaults
+ * and overriding `audioFilterCustomized`). Returns the original item reference if unchanged.
+ */
+export function forceAudioOrderOnItem(
+  item: ScannedItem,
+  stemWithoutExt: string,
+  audioPreferredLanguages: readonly AudioLanguageCode[]
+): ScannedItem {
+  const nextAudioTracks = buildFilteredAudioTracks(
+    item.probe.audioStreams,
+    audioPreferredLanguages,
+    { forcePriorityDefault: true }
+  );
+  const nextTrackSelection: TrackSelection = {
+    ...item.trackSelection,
+    audioFilterCustomized: false,
+    audioTracks: nextAudioTracks
+  };
+  const nextTags = extractPlexTags(stemWithoutExt, item.probe, {
+    trackSelection: nextTrackSelection
+  });
+
+  if (
+    item.trackSelection.audioFilterCustomized === false &&
+    areAudioTracksEqual(item.trackSelection.audioTracks, nextAudioTracks) &&
+    areTagsEqual(item.tags, nextTags)
+  ) {
+    return item;
+  }
+
+  return {
+    ...item,
+    trackSelection: nextTrackSelection,
+    tags: nextTags
   };
 }
 

@@ -2,6 +2,7 @@ import { execFile as execFileCb } from 'node:child_process';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs, promisify } from 'node:util';
+
 import {
   buildWindowStarts,
   extractVocalRmsEnvelope,
@@ -85,10 +86,22 @@ function computeBaseScale(srcFps: number, dstFps: number): number {
   return 1.0;
 }
 
-async function probeVideo(filePath: string): Promise<{ fpsStr: string; fps: number; duration: number }> {
+async function probeVideo(
+  filePath: string
+): Promise<{ fpsStr: string; fps: number; duration: number }> {
   const { stdout } = await execFile(
     'ffprobe',
-    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'format=duration:stream=r_frame_rate', '-of', 'json', filePath],
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'format=duration:stream=r_frame_rate',
+      '-of',
+      'json',
+      filePath
+    ],
     { maxBuffer: 5 * 1024 * 1024 }
   );
   const data = JSON.parse(stdout) as {
@@ -103,8 +116,15 @@ async function probeVideo(filePath: string): Promise<{ fpsStr: string; fps: numb
   return { fpsStr, fps: parseFps(fpsStr), duration };
 }
 
-async function getVocalEnvelope(filePath: string, ssSec: number, durSec: number, atempo: string | null): Promise<Float64Array> {
-  const af = ['highpass=f=300,lowpass=f=3400', atempo ? `atempo=${atempo}` : null].filter(Boolean).join(',');
+async function getVocalEnvelope(
+  filePath: string,
+  ssSec: number,
+  durSec: number,
+  atempo: string | null
+): Promise<Float64Array> {
+  const af = ['highpass=f=300,lowpass=f=3400', atempo ? `atempo=${atempo}` : null]
+    .filter(Boolean)
+    .join(',');
   return extractVocalRmsEnvelope(filePath, ssSec, durSec, af);
 }
 
@@ -143,12 +163,23 @@ function findWindow(windows: WindowMatch[], slot: WindowSlot): WindowMatch {
   return found;
 }
 
-async function collectDirPairs(srcDir: string, dstDir: string, suffix: string, season: number | null): Promise<EpisodePair[]> {
+async function collectDirPairs(
+  srcDir: string,
+  dstDir: string,
+  suffix: string,
+  season: number | null
+): Promise<EpisodePair[]> {
   const [srcEntries, dstEntries] = await Promise.all([readdir(srcDir), readdir(dstDir)]);
-  const srcVideos = srcEntries.filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase())).sort((a, b) => a.localeCompare(b));
-  const dstVideos = dstEntries.filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase())).sort((a, b) => a.localeCompare(b));
+  const srcVideos = srcEntries
+    .filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase()))
+    .sort((a, b) => a.localeCompare(b));
+  const dstVideos = dstEntries
+    .filter((n) => VIDEO_EXTS.has(path.extname(n).toLowerCase()))
+    .sort((a, b) => a.localeCompare(b));
   if (srcVideos.length !== dstVideos.length) {
-    throw new Error(`Count mismatch in ${srcDir} (${srcVideos.length}) vs ${dstDir} (${dstVideos.length})`);
+    throw new Error(
+      `Count mismatch in ${srcDir} (${srcVideos.length}) vs ${dstDir} (${dstVideos.length})`
+    );
   }
   const pairs: EpisodePair[] = [];
   for (let i = 0; i < srcVideos.length; i++) {
@@ -169,7 +200,11 @@ async function collectDirPairs(srcDir: string, dstDir: string, suffix: string, s
   return pairs;
 }
 
-async function collectPairs(srcRoot: string, dstRoot: string, suffix: string): Promise<EpisodePair[]> {
+async function collectPairs(
+  srcRoot: string,
+  dstRoot: string,
+  suffix: string
+): Promise<EpisodePair[]> {
   const [srcEntries, dstEntries] = await Promise.all([
     readdir(srcRoot, { withFileTypes: true }),
     readdir(dstRoot, { withFileTypes: true })
@@ -294,7 +329,9 @@ async function main(): Promise<void> {
   });
 
   if (!values.src || !values.dst || !values.out) {
-    console.error('Usage: node analyze-audio-sync.ts --src <dir> --dst <dir> --out <report.json> [--suffix .spa.srt] [--concurrency 4]');
+    console.error(
+      'Usage: node analyze-audio-sync.ts --src <dir> --dst <dir> --out <report.json> [--suffix .spa.srt] [--concurrency 4]'
+    );
     process.exit(1);
   }
 
@@ -305,7 +342,9 @@ async function main(): Promise<void> {
 
   const t0 = Date.now();
   const pairs = await collectPairs(values.src, values.dst, values.suffix);
-  console.log(`Analyzing real audio across ${pairs.length} episodes (concurrency=${concurrency})...`);
+  console.log(
+    `Analyzing real audio across ${pairs.length} episodes (concurrency=${concurrency})...`
+  );
 
   const results = new Array<EpisodeAnalysis>(pairs.length);
   let nextIdx = 0;

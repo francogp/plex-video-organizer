@@ -1604,4 +1604,25 @@ describe('organizerStore', () => {
     expect(store.savedConflictResolutions).toEqual({ [id2]: 'ignore' });
     vi.unstubAllGlobals();
   });
+
+  it('calls POST /api/queue/force-audio-order with current revision and selected itemIds', async () => {
+    const store = useOrganizerStore();
+    store.revision = 4;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify(makeBaseState({ revision: 5, phase: 'READY' })), {
+        status: 200
+      })
+    );
+
+    await store.forceAudioLanguageOrder([asItemId('item-1')]);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    const resolvedUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+    const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+    expect(resolvedUrl).toContain('/api/queue/force-audio-order');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(rawBody)).toEqual({ revision: 4, itemIds: ['item-1'] });
+    expect(store.revision).toBe(5);
+  });
 });

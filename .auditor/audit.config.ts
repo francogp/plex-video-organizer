@@ -2,7 +2,7 @@ import { defineAuditConfig } from '@francogp/auditor';
 
 export default defineAuditConfig({
   name: 'Project',
-  auditorVersion: '10.24.1-build.20261216-081617',
+  auditorVersion: '10.28.5-build.20270101-231858',
   paths: {
     enabled: true,
     srcRoots: ['src'],
@@ -36,7 +36,8 @@ export default defineAuditConfig({
   agentPlugin: {
     enabled: true,
     gitSafetyHook: true,
-    claudeCode: true
+    claudeCode: true,
+    uiVerifyHook: true
   },
   gitIgnore: {
     enabled: true,
@@ -108,7 +109,7 @@ export default defineAuditConfig({
     showCascade: true,
     duplicates: {
       nearMiss: false,
-      mode: 'mild',
+      mode: 'exact',
       enabled: true
     },
     viz: {
@@ -140,13 +141,14 @@ export default defineAuditConfig({
       sharedState: false
     },
     mutation: {
-      enabled: false,
+      enabled: true,
       runner: 'auto',
       mutantsPerLine: 2,
       functionScope: true,
       typecheck: true
     },
-    enforceTemporalCoupling: false
+    enforceTemporalCoupling: false,
+    minSplitTargetLines: 300
   },
   encoding: {
     enabled: true,

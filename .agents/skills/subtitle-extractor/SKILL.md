@@ -65,12 +65,12 @@ Place each extracted `.srt` in the same directory as its video using the video's
 
 Match concurrency to the physical storage to avoid I/O contention:
 
-| Execution Environment | Recommended Concurrency | Notes |
-| :--- | :--- | :--- |
-| **NAS over SSH (HDD array)** | **2** | Saturates sequential read without head thrashing |
-| **NAS over SSH (SSD / NVMe)** | **4** | Higher IOPS tolerates more parallel streams |
-| **Local NVMe / SSD** | **4 – 6** | Fast parallel extraction |
-| **Local HDD or unavoidable SMB** | **1 – 2** | High concurrency on spinning HDDs causes thrashing and slows down throughput |
+| Execution Environment            | Recommended Concurrency | Notes                                                                        |
+| :------------------------------- | :---------------------- | :--------------------------------------------------------------------------- |
+| **NAS over SSH (HDD array)**     | **2**                   | Saturates sequential read without head thrashing                             |
+| **NAS over SSH (SSD / NVMe)**    | **4**                   | Higher IOPS tolerates more parallel streams                                  |
+| **Local NVMe / SSD**             | **4 – 6**               | Fast parallel extraction                                                     |
+| **Local HDD or unavoidable SMB** | **1 – 2**               | High concurrency on spinning HDDs causes thrashing and slows down throughput |
 
 ### `ffmpeg` vs. `mkvextract`
 

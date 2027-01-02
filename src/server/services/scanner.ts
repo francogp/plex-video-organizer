@@ -50,6 +50,11 @@ import {
   type TvdbId
 } from '../../domain/types.ts';
 import type { EtaInventoryEntry, EtaPredictor } from './etaPredictor.ts';
+import {
+  computeFastFileFingerprint,
+  type FileContentFingerprint,
+  type FingerprintCache
+} from './fileFingerprint.ts';
 import { hasIgnoredAncestorSegment } from './fileMover.ts';
 import type { FfmpegProgressUpdate } from './media/ffmpegRunner.ts';
 import {
@@ -1005,7 +1010,7 @@ async function buildScannedItemFromEntry(
     externalSubtitles,
     audioPreferredLanguages
   );
-  const idHash = crypto.createHash('sha1').update(relPosix).digest('hex').slice(0, 12);
+  const idHash = crypto.createHash('sha256').update(relPosix).digest('hex').slice(0, 12);
   return {
     id: asItemId(idHash),
     sourcePath: fullPath,
@@ -1035,6 +1040,7 @@ export interface ScanInputOptions {
   readonly audioPreferredLanguages?: readonly AudioLanguageCode[];
   readonly onProgress?: (completed: number, total: number) => void;
   readonly etaPredictor?: EtaPredictor;
+  readonly fingerprintCache?: FingerprintCache;
 }
 
 function isCandidateVideoEntry(
@@ -1068,6 +1074,9 @@ export async function scanInputDirectory(
   const siblingAnimeEpisodes = buildSiblingAnimeEpisodeMap(candidateEntries);
 
   const probeDb = options?.configDir ? await openScanCacheDb(options.configDir) : null;
+  const fingerprintCache =
+    options?.fingerprintCache ?? new Map<string, FileContentFingerprint | null>();
+  const resolvedContentHashes = new Map<string, string>();
   const cacheHitPaths = new Set<string>();
   const cachedProbeFile: ProbeFn = (filePath) =>
     probeVideoWithCache(
@@ -1080,6 +1089,10 @@ export async function scanInputDirectory(
         if (hit) {
           cacheHitPaths.add(filePath);
         }
+      },
+      fingerprintCache,
+      (contentHash) => {
+        resolvedContentHashes.set(filePath, contentHash);
       }
     );
 
@@ -1151,7 +1164,8 @@ export async function scanInputDirectory(
     }
     const item = results[i];
     if (item) {
-      finalItems.push(item);
+      const contentHash = resolvedContentHashes.get(item.sourcePath);
+      finalItems.push(contentHash ? { ...item, contentHash } : item);
     }
   }
   return finalItems;
@@ -1209,6 +1223,124 @@ interface AnalyzeItemAudioOptions {
   readonly shouldSkipItem?: (itemId: ItemId) => boolean;
   readonly etaPredictor?: EtaPredictor;
   readonly shouldCancelAudio?: () => boolean;
+  readonly fingerprintCache?: FingerprintCache;
+}
+
+async function lookupCachedAudioAnalysis(params: {
+  readonly db: ScanCacheDb;
+  readonly sourcePath: string;
+  readonly statEntry: Awaited<ReturnType<typeof buildFileStatCacheEntry>>;
+  readonly initialHash?: string;
+  readonly fingerprintCache?: FingerprintCache;
+}): Promise<{
+  readonly cached?: readonly AudioTrackAnalysis[];
+  readonly resolvedHash?: string;
+}> {
+  const { db, sourcePath, statEntry, initialHash, fingerprintCache } = params;
+  if (!statEntry) {
+    return { resolvedHash: initialHash };
+  }
+  const entry = db.getAudioEntry(statEntry.key);
+  if (entry) {
+    if (entry.contentHash) {
+      return { cached: entry.analyses, resolvedHash: entry.contentHash };
+    }
+    if (statEntry.meta.sizeBytes > 0) {
+      const fp = await computeFastFileFingerprint(sourcePath, fingerprintCache);
+      if (fp && fp.sizeBytes > 0) {
+        db.backfillAudioContentHash(statEntry.key, fp.contentHash);
+        return { cached: entry.analyses, resolvedHash: fp.contentHash };
+      }
+    }
+    return { cached: entry.analyses, resolvedHash: initialHash };
+  }
+  if (statEntry.meta.sizeBytes <= 0) {
+    return { resolvedHash: initialHash };
+  }
+  const fp = await computeFastFileFingerprint(sourcePath, fingerprintCache);
+  if (!fp || fp.sizeBytes <= 0) {
+    return { resolvedHash: initialHash };
+  }
+  const byContent = db.getAudioByContent(fp.contentHash, fp.sizeBytes);
+  if (byContent) {
+    db.setAudio(statEntry.key, { ...statEntry.meta, contentHash: fp.contentHash }, byContent);
+    return { cached: byContent, resolvedHash: fp.contentHash };
+  }
+  return { resolvedHash: fp.contentHash };
+}
+
+async function runFreshAudioAnalysis(params: {
+  readonly item: ScannedItem;
+  readonly db: ScanCacheDb;
+  readonly statEntry: Awaited<ReturnType<typeof buildFileStatCacheEntry>>;
+  readonly resolvedHash?: string;
+  readonly meta: NonNullable<ReturnType<typeof resolveVolumedetectTaskMeta>>;
+  readonly analyzeAudio: AudioAnalysisFn;
+  readonly onItemProgress?: (fraction: number) => void;
+  readonly etaPredictor?: EtaPredictor;
+  readonly isSkippedOrCancelled: () => boolean;
+}): Promise<{ readonly analyses: AudioTrackAnalysis[]; readonly skipped: boolean }> {
+  const {
+    item,
+    db,
+    statEntry,
+    resolvedHash,
+    meta,
+    analyzeAudio,
+    onItemProgress,
+    etaPredictor,
+    isSkippedOrCancelled
+  } = params;
+  const { streamOrder, profile, totalUnits } = meta;
+  const taskId = `volumedetect:${item.id}`;
+  const analyses: AudioTrackAnalysis[] = [];
+  if (isSkippedOrCancelled()) {
+    etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
+    return { analyses, skipped: true };
+  }
+  etaPredictor?.startTask(taskId, 'volumedetect', profile, totalUnits, {
+    mediaDurationSec: totalUnits
+  });
+  try {
+    const res = await analyzeAudio(
+      item.sourcePath,
+      streamOrder,
+      item.probe.durationSeconds,
+      (update) => {
+        const trackFraction = Math.max(0, Math.min(1, update.percent / 100));
+        onItemProgress?.(trackFraction);
+        etaPredictor?.recordTaskProgress(
+          taskId,
+          trackFraction * totalUnits,
+          update.speed,
+          update.outTimeSec
+        );
+      },
+      item.id
+    );
+    if (isSkippedOrCancelled()) {
+      etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
+      return { analyses, skipped: true };
+    }
+    if (res) {
+      analyses.push(res);
+    }
+  } catch {
+    if (isSkippedOrCancelled()) {
+      etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
+      return { analyses, skipped: true };
+    }
+    // Non-fatal: item remains usable without volumedetect metrics.
+  }
+  etaPredictor?.completeTask(taskId);
+  if (statEntry && analyses.length > 0) {
+    const metaWithHash =
+      statEntry.meta.sizeBytes > 0 && resolvedHash
+        ? { ...statEntry.meta, contentHash: resolvedHash }
+        : statEntry.meta;
+    db.setAudio(statEntry.key, metaWithHash, analyses);
+  }
+  return { analyses, skipped: false };
 }
 
 async function analyzeItemAudio(
@@ -1221,7 +1353,8 @@ async function analyzeItemAudio(
   readonly cacheHit: boolean;
   readonly skipped: boolean;
 }> {
-  const { onItemProgress, shouldSkipItem, etaPredictor, shouldCancelAudio } = options ?? {};
+  const { onItemProgress, shouldSkipItem, etaPredictor, shouldCancelAudio, fingerprintCache } =
+    options ?? {};
   const meta = resolveVolumedetectTaskMeta(item);
   const taskId = `volumedetect:${item.id}`;
   const isSkippedOrCancelled = (): boolean =>
@@ -1237,66 +1370,49 @@ async function analyzeItemAudio(
     return { item, cacheHit: false, skipped: false };
   }
 
-  const { streamOrder, profile, totalUnits } = meta;
   const relPosix = item.relativePath.split(path.sep).join('/');
   const statEntry = await buildFileStatCacheEntry(item.sourcePath, relPosix);
+  const { cached, resolvedHash } = await lookupCachedAudioAnalysis({
+    db,
+    sourcePath: item.sourcePath,
+    statEntry,
+    initialHash: item.contentHash,
+    fingerprintCache
+  });
 
-  const cached = statEntry ? db.getAudio(statEntry.key) : undefined;
-  const analyses: AudioTrackAnalysis[] = cached ? [...cached] : [];
-
+  let analyses: readonly AudioTrackAnalysis[];
   if (cached) {
-    etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
+    etaPredictor?.skipTask(taskId, 'volumedetect', meta.profile, meta.totalUnits);
+    analyses = cached;
   } else {
-    if (isSkippedOrCancelled()) {
-      etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
+    const fresh = await runFreshAudioAnalysis({
+      item,
+      db,
+      statEntry,
+      resolvedHash,
+      meta,
+      analyzeAudio,
+      onItemProgress,
+      etaPredictor,
+      isSkippedOrCancelled
+    });
+    if (fresh.skipped) {
       return { item, cacheHit: false, skipped: true };
     }
-    etaPredictor?.startTask(taskId, 'volumedetect', profile, totalUnits, {
-      mediaDurationSec: totalUnits
-    });
-    try {
-      const res = await analyzeAudio(
-        item.sourcePath,
-        streamOrder,
-        item.probe.durationSeconds,
-        (update) => {
-          const trackFraction = Math.max(0, Math.min(1, update.percent / 100));
-          onItemProgress?.(trackFraction);
-          etaPredictor?.recordTaskProgress(
-            taskId,
-            trackFraction * totalUnits,
-            update.speed,
-            update.outTimeSec
-          );
-        },
-        item.id
-      );
-      if (isSkippedOrCancelled()) {
-        etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
-        return { item, cacheHit: false, skipped: true };
-      }
-      if (res) {
-        analyses.push(res);
-      }
-    } catch {
-      if (isSkippedOrCancelled()) {
-        etaPredictor?.skipTask(taskId, 'volumedetect', profile, totalUnits);
-        return { item, cacheHit: false, skipped: true };
-      }
-      // Non-fatal: item remains usable without volumedetect metrics.
-    }
-    etaPredictor?.completeTask(taskId);
-    if (statEntry && analyses.length > 0) {
-      db.setAudio(statEntry.key, statEntry.meta, analyses);
-    }
+    analyses = fresh.analyses;
   }
 
   if (analyses.length === 0) {
-    return { item, cacheHit: false, skipped: false };
+    return {
+      item: resolvedHash && !item.contentHash ? { ...item, contentHash: resolvedHash } : item,
+      cacheHit: false,
+      skipped: false
+    };
   }
   return {
     item: {
       ...item,
+      ...(resolvedHash ? { contentHash: resolvedHash } : {}),
       probe: {
         ...item.probe,
         audioAnalysis: analyses
@@ -1329,6 +1445,7 @@ export interface EnrichAudioAnalysisOptions {
   readonly shouldSkipItem?: (itemId: ItemId) => boolean;
   readonly etaPredictor?: EtaPredictor;
   readonly shouldCancelAudio?: () => boolean;
+  readonly fingerprintCache?: FingerprintCache;
 }
 
 /**
@@ -1345,8 +1462,15 @@ export async function enrichItemsWithAudioAnalysis(
     return items;
   }
 
-  const { onProgress, shouldCancel, onStats, shouldSkipItem, etaPredictor, shouldCancelAudio } =
-    options ?? {};
+  const {
+    onProgress,
+    shouldCancel,
+    onStats,
+    shouldSkipItem,
+    etaPredictor,
+    shouldCancelAudio,
+    fingerprintCache
+  } = options ?? {};
 
   const db = await openScanCacheDb(configDir);
   const results = [...items];
@@ -1379,7 +1503,8 @@ export async function enrichItemsWithAudioAnalysis(
           },
           shouldSkipItem,
           etaPredictor,
-          shouldCancelAudio
+          shouldCancelAudio,
+          fingerprintCache
         });
         if (shouldAbortJob()) {
           return;

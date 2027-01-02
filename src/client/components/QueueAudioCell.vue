@@ -31,6 +31,7 @@ export interface QueueAudioSummary {
   readonly codecText: string;
   readonly hasSurround: boolean;
   readonly trackSummaryText: string;
+  readonly defaultAudioLang: string | null;
   readonly hasUndeterminedAudio: boolean;
   readonly analysis?: AudioTrackAnalysis;
 }
@@ -139,13 +140,27 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
         <span
           class="vo-audio-tracks-text vo-mono"
           :class="{ 'vo-audio-tracks-text--danger': props.summary.hasUndeterminedAudio }"
-          :title="`Audio tracks: ${props.summary.trackSummaryText}`"
+          :title="`Audio tracks (default first): ${props.summary.trackSummaryText}`"
         >
           {{ props.summary.trackSummaryText }}
         </span>
-        <span class="vo-path-pill vo-path-pill--folder vo-audio-codec-pill vo-mono">{{
-          props.summary.codecText
-        }}</span>
+        <span class="vo-audio-head-pills">
+          <span
+            v-if="props.summary.defaultAudioLang"
+            class="vo-audio-default-pill vo-mono"
+            :class="
+              props.summary.defaultAudioLang === 'und'
+                ? 'vo-audio-default-pill--danger'
+                : 'vo-audio-default-pill--ok'
+            "
+            :title="`Default audio track: ${props.summary.defaultAudioLang}`"
+          >
+            ★ {{ props.summary.defaultAudioLang.toUpperCase() }}
+          </span>
+          <span class="vo-path-pill vo-path-pill--folder vo-audio-codec-pill vo-mono">{{
+            props.summary.codecText
+          }}</span>
+        </span>
       </div>
       <div v-if="props.summary.analysis" class="vo-audio-lines vo-mono">
         <div
@@ -204,10 +219,12 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
       </template>
       <label
         v-if="props.summary.hasSurround"
+        :for="`aud-downmix-${props.item.id}`"
         class="vo-audio-downmix vo-mono"
         title="Downmix 5.1/7.1 surround to 2.0 stereo (-ac 2)"
       >
         <input
+          :id="`aud-downmix-${props.item.id}`"
           type="checkbox"
           :checked="props.audioNorm.downmixStereo"
           :disabled="props.disabled"
@@ -278,8 +295,36 @@ function formatAudioModeOptionLabel(mode: AudioNormalizationMode): string {
   color: var(--vo-danger);
 }
 
-.vo-audio-codec-pill {
+.vo-audio-head-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vo-space-1);
   margin-inline-start: auto;
+}
+
+.vo-audio-default-pill {
+  border: 1px solid var(--vo-border);
+  border-radius: var(--vo-radius-sm);
+  background-color: var(--vo-surface-elevated);
+  font-size: var(--vo-text-xs);
+  line-height: 1.25;
+  padding-block: calc(var(--vo-space-1) / 4);
+  padding-inline: var(--vo-space-1);
+  white-space: nowrap;
+}
+
+.vo-audio-default-pill--ok {
+  color: var(--vo-success);
+  border-color: color-mix(in oklch, var(--vo-success) 55%, var(--vo-border));
+}
+
+.vo-audio-default-pill--danger {
+  color: var(--vo-danger);
+  border-color: color-mix(in oklch, var(--vo-danger) 55%, var(--vo-border));
+}
+
+.vo-audio-codec-pill {
+  flex-shrink: 0;
 }
 
 .vo-btn--tracks {

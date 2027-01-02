@@ -20,6 +20,7 @@ import {
   selectActiveSpanishSubtitle
 } from '../../domain/subtitleSync.ts';
 import {
+  forceAudioOrderOnItem,
   hasUnresolvedUndeterminedAudio,
   reapplyAudioFilterToItem,
   shouldResetConflictResolution
@@ -73,6 +74,11 @@ import {
 } from '../config.ts';
 import { resolveAppTimeZone } from './apiRateLimitGuard.ts';
 import { EtaPredictor } from './etaPredictor.ts';
+import {
+  computeFastFileFingerprint,
+  getNonEmptyContentHash,
+  type FileContentFingerprint
+} from './fileFingerprint.ts';
 import { cleanupOrphanTempFiles } from './fileMover.ts';
 import {
   buildIdleEtaSimulationSnapshot,
@@ -553,6 +559,65 @@ export class JobRunner {
     return this.getState();
   }
 
+  /**
+   * Forces the active audio language priority order as the default track on the selected queued
+   * items, overriding container defaults and per-item `audioFilterCustomized` flags.
+   */
+  public async forceAudioLanguageOrder(
+    clientId: ClientId,
+    revision: number,
+    itemIds: readonly ItemId[]
+  ): Promise<OrganizerStatePayload> {
+    this.#assertInitialized();
+    this.#assertLockOwner(clientId);
+    this.#assertNoActiveJob();
+    this.#assertVerifierIdle();
+    this.#assertRevision(revision);
+
+    const targetIds = new Set(itemIds);
+    let selectedCount = 0;
+    const updatedItems: ScannedItem[] = [];
+    const nextItems = this.#items.map((item) => {
+      if (!targetIds.has(item.id)) {
+        return item;
+      }
+      selectedCount += 1;
+      const stem = path.basename(item.fileName, path.extname(item.fileName));
+      const next = forceAudioOrderOnItem(item, stem, this.#audioPreferredLanguages);
+      if (next !== item) {
+        updatedItems.push(next);
+      }
+      return next;
+    });
+
+    const orderSummary = this.#audioPreferredLanguages.join(' > ');
+    if (updatedItems.length > 0) {
+      const resolvedHashes = await this.#resolveMissingContentHashes(updatedItems);
+      this.#assertIdleRevision(revision);
+      const patchedUpdated = updatedItems.map((it) => {
+        const hash = resolvedHashes.get(it.id);
+        return hash ? { ...it, contentHash: hash } : it;
+      });
+      const updatedById = new Map(patchedUpdated.map((it) => [it.id, it]));
+      this.#items = nextItems.map((it) => updatedById.get(it.id) ?? it);
+      this.#revision += 1;
+      this.#persistItemTrackOverrides(patchedUpdated);
+      await this.#persistQueue();
+      this.#emitLog(
+        'info',
+        `Forced audio language order (${orderSummary}) on ${String(updatedItems.length)}/${String(selectedCount)} selected item(s).`
+      );
+    } else {
+      this.#emitLog(
+        'info',
+        `Audio language order (${orderSummary}) already matches all ${String(selectedCount)} selected item(s).`
+      );
+    }
+
+    this.#emitState();
+    return this.getState();
+  }
+
   public clearLogs(): OrganizerStatePayload {
     this.#recentLogs.length = 0;
     this.#lastError = null;
@@ -830,13 +895,36 @@ export class JobRunner {
     }, actionLabel);
   }
 
+  async #resolveMissingContentHashes(
+    items: readonly ScannedItem[]
+  ): Promise<ReadonlyMap<ItemId, string>> {
+    const resolved = new Map<ItemId, string>();
+    const cache = new Map<string, FileContentFingerprint | null>();
+    for (const item of items) {
+      if (item.contentHash || item.probe.sizeBytes <= 0 || !item.relativePath) {
+        continue;
+      }
+      const portablePath = await resolvePortableInputPath(
+        this.#config,
+        item.sourcePath,
+        item.relativePath
+      );
+      const fp = await computeFastFileFingerprint(portablePath, cache);
+      if (fp && fp.sizeBytes > 0) {
+        resolved.set(item.id, fp.contentHash);
+      }
+    }
+    return resolved;
+  }
+
   #persistItemTrackOverrides(items: readonly ScannedItem[]): void {
     this.#persistPortableItemOverrides(
       items,
       (item, relativePath) => ({
         relativePath,
         sizeBytes: item.probe.sizeBytes,
-        trackSelection: item.trackSelection
+        trackSelection: item.trackSelection,
+        ...(item.contentHash && item.probe.sizeBytes > 0 ? { contentHash: item.contentHash } : {})
       }),
       (db, entries) => db.upsertItemTrackOverrides(entries),
       'persist item track overrides'
@@ -849,7 +937,8 @@ export class JobRunner {
       (item, relativePath) => ({
         relativePath,
         sizeBytes: item.probe.sizeBytes,
-        payload: buildItemManualOverridePayload(item)
+        payload: buildItemManualOverridePayload(item),
+        ...(item.contentHash && item.probe.sizeBytes > 0 ? { contentHash: item.contentHash } : {})
       }),
       (db, entries) => db.upsertItemManualOverrides(entries),
       'persist item manual overrides'
@@ -1236,10 +1325,30 @@ export class JobRunner {
             db.touchItemManualOverrides(relativePaths);
           }, 'touch item manual overrides');
         },
+        onUpsertTrackOverrides: (entries) => {
+          this.#withLogDb((db) => {
+            db.upsertItemTrackOverrides(entries);
+          }, 're-key item track overrides');
+        },
+        onUpsertManualOverrides: (entries) => {
+          this.#withLogDb((db) => {
+            db.upsertItemManualOverrides(entries);
+          }, 're-key item manual overrides');
+        },
+        onBackfillOverrideContentHashes: (entries) => {
+          this.#withLogDb((db) => {
+            db.backfillItemOverrideContentHashes(entries);
+          }, 'backfill item override content hashes');
+        },
         onRecordAutoDownloadedSubtitle: (entry) => {
           this.#withLogDb((db) => {
             db.upsertAutoDownloadedSubtitle(entry);
           }, 'record auto-downloaded subtitle');
+        },
+        onRecordAutoDownloadedSubtitles: (entries) => {
+          this.#withLogDb((db) => {
+            db.upsertAutoDownloadedSubtitles(entries);
+          }, 'record auto-downloaded subtitles');
         },
         isCancelled: () => this.#cancelledByUnlock || this.#shuttingDown,
         isAudioCancelled: () => this.#audioAnalysisCancelled,
@@ -1856,12 +1965,21 @@ export class JobRunner {
       activeSub.relativePath
     );
     const stat = await fs.stat(resolvedSubPath);
+    const subFp = stat.size > 0 ? await computeFastFileFingerprint(resolvedSubPath) : null;
+    const subHash = getNonEmptyContentHash(subFp);
     const scope = resolveSubtitleStorageScope(resolvedSubPath, this.#config.configDir);
+    const targetIdx = this.#requireIdleItemIndex(revision, itemId);
     this.#withLogDb((db) => {
       if (flag === 'ignored') {
-        db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, enabled);
+        db.setSubtitleSyncOverride(scope, activeSub.relativePath, stat.size, enabled, subHash);
       } else {
-        db.setSubtitleSyncManualVerified(scope, activeSub.relativePath, stat.size, enabled);
+        db.setSubtitleSyncManualVerified(
+          scope,
+          activeSub.relativePath,
+          stat.size,
+          enabled,
+          subHash
+        );
       }
     }, `persist subtitle sync ${flag} flag`);
     const nextReport: SubtitleSyncReport | undefined = activeSub.syncReport
@@ -1870,12 +1988,11 @@ export class JobRunner {
         : { ...activeSub.syncReport, manualVerified: enabled }
       : undefined;
     const updatedItem: ScannedItem = {
-      ...item,
-      externalSubtitles: item.externalSubtitles.map((s) =>
+      ...this.#items[targetIdx]!,
+      externalSubtitles: this.#items[targetIdx]!.externalSubtitles.map((s) =>
         s.path === activeSub.path ? { ...s, syncReport: nextReport } : s
       )
     };
-    const targetIdx = this.#requireIdleItemIndex(revision, itemId);
     this.#items[targetIdx] = updatedItem;
     this.#revision += 1;
     await this.#persistQueue();
@@ -1968,6 +2085,20 @@ export class JobRunner {
     }
 
     this.#requireIdleItemIndex(revision, itemId);
+    const preActiveSub = selectActiveSpanishSubtitle(
+      item.externalSubtitles,
+      formatConfigSubtitlesPrefix(this.#config.configDir)
+    );
+    const preResolvedPath = preActiveSub
+      ? await resolvePortableInputPath(this.#config, preActiveSub.path, preActiveSub.relativePath)
+      : undefined;
+    const preSubFp = preResolvedPath ? await computeFastFileFingerprint(preResolvedPath) : null;
+    const preSubHash = getNonEmptyContentHash(preSubFp);
+    const preScope =
+      preActiveSub && preResolvedPath
+        ? resolveSubtitleStorageScope(preResolvedPath, this.#config.configDir)
+        : undefined;
+    const resolvedHashes = await this.#resolveMissingContentHashes([item]);
     const downloaded = await this.#downloadSubtitle(item, chosen, this.#config, {
       providerRegistry: this.#subtitleRegistry
     });
@@ -1978,8 +2109,10 @@ export class JobRunner {
       chosen,
       'manual'
     );
+    const resolvedHash = resolvedHashes.get(item.id);
     const updatedItem: ScannedItem = {
       ...attached,
+      ...(resolvedHash ? { contentHash: resolvedHash } : {}),
       trackSelection: {
         ...attached.trackSelection,
         subtitlesCustomized: true
@@ -1990,7 +2123,28 @@ export class JobRunner {
     const manualKey = buildAutoSubtitleKey(this.#config, downloaded);
     this.#withLogDb((db) => {
       db.deleteAutoDownloadedSubtitlesByKeys([manualKey]);
-      db.deleteSubtitleSyncManualVerified(manualKey.storageScope, manualKey.relativePath);
+      if (preActiveSub && preScope) {
+        db.deleteSubtitleSyncManualVerified(
+          preScope,
+          preActiveSub.relativePath,
+          preSubHash,
+          preSubFp?.sizeBytes
+        );
+        db.deleteSubtitleSyncOverride(
+          preScope,
+          preActiveSub.relativePath,
+          preSubHash,
+          preSubFp?.sizeBytes
+        );
+      }
+      if (
+        !preActiveSub ||
+        preScope !== manualKey.storageScope ||
+        preActiveSub.relativePath !== manualKey.relativePath
+      ) {
+        db.deleteSubtitleSyncManualVerified(manualKey.storageScope, manualKey.relativePath);
+        db.deleteSubtitleSyncOverride(manualKey.storageScope, manualKey.relativePath);
+      }
     }, 'untrack manual subtitle download');
     this.#revision += 1;
     await this.#persistQueue();
@@ -2022,6 +2176,13 @@ export class JobRunner {
     if (hasTrackOverridePatch(patch)) {
       const [cleanedItem] = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded([updatedItem]);
       updatedItem = cleanedItem ?? updatedItem;
+    }
+    if (hasTrackOverridePatch(patch) || hasManualOverridePatch(patch)) {
+      const resolvedHashes = await this.#resolveMissingContentHashes([updatedItem]);
+      const hash = resolvedHashes.get(updatedItem.id);
+      if (hash) {
+        updatedItem = { ...updatedItem, contentHash: hash };
+      }
     }
     const targetIdx = this.#requireIdleItemIndex(revision, itemId);
     this.#items[targetIdx] = updatedItem;
@@ -2069,18 +2230,33 @@ export class JobRunner {
     let finalItems = nextItems;
     const idSet = new Set(itemIds);
     const isTrackPatch = hasTrackOverridePatch(patch);
+    const isManualPatch = hasManualOverridePatch(patch);
+    const affectedForHash =
+      isTrackPatch || isManualPatch ? nextItems.filter((item) => idSet.has(item.id)) : [];
+    const resolvedHashes =
+      affectedForHash.length > 0
+        ? await this.#resolveMissingContentHashes(affectedForHash)
+        : new Map<ItemId, string>();
+    const withResolvedHash = (item: ScannedItem): ScannedItem => {
+      const hash = resolvedHashes.get(item.id);
+      return hash ? { ...item, contentHash: hash } : item;
+    };
     if (isTrackPatch) {
-      const affected = nextItems.filter((item) => idSet.has(item.id));
+      const affected = nextItems.filter((item) => idSet.has(item.id)).map(withResolvedHash);
       const cleanedAffected = await this.#cleanupAutoDownloadedSubtitlesIfUnneeded(affected);
       const cleanedById = new Map(cleanedAffected.map((item) => [item.id, item]));
       finalItems = nextItems.map((item) => cleanedById.get(item.id) ?? item);
       this.#assertIdleRevision(revision);
       this.#items = finalItems;
       this.#persistItemTrackOverrides(cleanedAffected);
+    } else if (isManualPatch) {
+      finalItems = nextItems.map((item) => (idSet.has(item.id) ? withResolvedHash(item) : item));
+      this.#assertIdleRevision(revision);
+      this.#items = finalItems;
     } else {
       this.#items = finalItems;
     }
-    if (hasManualOverridePatch(patch)) {
+    if (isManualPatch) {
       const affected = finalItems.filter((item) => idSet.has(item.id));
       this.#persistItemManualOverrides(affected);
     }

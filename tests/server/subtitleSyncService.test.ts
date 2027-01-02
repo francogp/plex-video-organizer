@@ -14,6 +14,7 @@ import {
 } from '../../src/domain/types.ts';
 import type { AppConfig } from '../../src/server/config.ts';
 import { ApiRateLimitError } from '../../src/server/services/apiRateLimitGuard.ts';
+import { computeFastFileFingerprint } from '../../src/server/services/fileFingerprint.ts';
 import { openScanCacheDb, type ScanCacheDb } from '../../src/server/services/scanCacheDb.ts';
 
 const mockExtractEmbeddedTextSubtitle = vi.fn();
@@ -200,7 +201,7 @@ describe('subtitleSyncService', () => {
       const cached = await verifyItemSubtitleSync(res.item, config, db);
       expect(mockExtractEmbeddedTextSubtitle).not.toHaveBeenCalled();
       expect(cached.report?.ignoredByUser).toBe(true);
-      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(5);
+      expect(SUBTITLE_SYNC_ALGO_VERSION).toBe(6);
     }
   );
 
@@ -777,6 +778,472 @@ describe('subtitleSyncService', () => {
 
       expect(reportedPercents.some((p) => p > 0 && p <= 20)).toBe(true);
       expect(reportedPercents.some((p) => p > 20 && p <= 100)).toBe(true);
+    }
+  );
+
+  it(
+    'continues evaluating primary embedded tracks when the first is non-OK and selects a clean OK track (Golgo 13 regression)',
+    { timeout: 15000 },
+    async () => {
+      const alignedSrt = buildDialogueSrt(220, 0);
+      await fs.writeFile(spaPath, alignedSrt);
+      const shiftedSrt = buildDialogueSrt(220, 12);
+
+      mockExtractEmbeddedTextSubtitle.mockImplementation(
+        async (_mediaPath: string, streamIndex: number) => {
+          if (streamIndex === 1) {
+            return shiftedSrt;
+          }
+          return alignedSrt;
+        }
+      );
+
+      const item: ScannedItem = {
+        ...makeStereoAudioOnlyItem(),
+        probe: {
+          ...makeStereoAudioOnlyItem().probe,
+          durationSeconds: 3000,
+          subtitleStreams: [
+            {
+              index: 0,
+              streamOrder: 0,
+              codecName: 'subrip',
+              language: asIso639_2Code('eng'),
+              isForced: true,
+              isHearingImpaired: false
+            },
+            {
+              index: 1,
+              streamOrder: 1,
+              codecName: 'subrip',
+              language: asIso639_2Code('eng'),
+              isForced: false,
+              isHearingImpaired: false
+            }
+          ]
+        }
+      };
+
+      const res = await verifyItemSubtitleSync(item, config, db, { autoRepair: false });
+      expect(res.report?.classification).toBe('OK');
+      expect(res.report?.referenceSource).toBe('embedded_text');
+      expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('never auto-repairs from external_eng_fallback and attaches reviewWarning', async () => {
+    const spaContent = buildDialogueSrt(220, 0);
+    const engPath = path.join(inputDir, 'Movie (2020).eng.srt');
+    await fs.writeFile(spaPath, spaContent);
+    await fs.writeFile(engPath, buildDialogueSrt(220, -15));
+
+    mockExtractVocalEnergyEnvelope.mockResolvedValue(new Float32Array(0));
+
+    const item: ScannedItem = {
+      ...makeStereoAudioOnlyItem(),
+      probe: {
+        ...makeStereoAudioOnlyItem().probe,
+        durationSeconds: 3000,
+        subtitleStreams: []
+      },
+      externalSubtitles: [
+        {
+          path: spaPath,
+          relativePath: 'Movie (2020).spa.srt',
+          extension: '.srt',
+          language: asIso639_2Code('spa'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        },
+        {
+          path: engPath,
+          relativePath: 'Movie (2020).eng.srt',
+          extension: '.srt',
+          language: asIso639_2Code('eng'),
+          isForced: false,
+          isHearingImpaired: false,
+          isLanguageAmbiguous: false
+        }
+      ]
+    };
+
+    const res = await verifyItemSubtitleSync(item, config, db, { autoRepair: true });
+    expect(res.report?.referenceSource).toBe('external_eng_fallback');
+    expect(res.report?.repaired).toBe(false);
+    expect(res.report?.reviewWarning).toContain('.eng.srt');
+    const diskSpa = await fs.readFile(spaPath, 'utf8');
+    expect(diskSpa).toBe(spaContent);
+  });
+
+  it(
+    'reuses subtitle_sync_cache and hash sync flags after moving video and .spa.srt',
+    { timeout: 15000 },
+    async () => {
+      const spaContent = buildDialogueSrt(220, 0);
+      await fs.writeFile(spaPath, spaContent);
+      const subFp = await computeFastFileFingerprint(spaPath);
+      expect(subFp?.contentHash).toBeDefined();
+
+      mockExtractEmbeddedTextSubtitle.mockResolvedValue(buildDialogueSrt(220, 0));
+
+      const baseItem = makeStereoAudioOnlyItem();
+      const itemA: ScannedItem = {
+        ...baseItem,
+        probe: {
+          ...baseItem.probe,
+          durationSeconds: 3000,
+          subtitleStreams: [
+            {
+              index: 0,
+              streamOrder: 0,
+              codecName: 'subrip',
+              language: asIso639_2Code('eng'),
+              isForced: false,
+              isHearingImpaired: false
+            }
+          ]
+        }
+      };
+      const first = await verifyItemSubtitleSync(itemA, config, db, { autoRepair: false });
+      expect(first.report?.classification).toBe('OK');
+      expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(1);
+
+      // Move video and subtitle to a new folder
+      const movedDir = path.join(inputDir, 'Moved');
+      await fs.mkdir(movedDir, { recursive: true });
+      const videoB = path.join(movedDir, 'Movie (2020).mkv');
+      const spaB = path.join(movedDir, 'Movie (2020).spa.srt');
+      await fs.rename(videoPath, videoB);
+      await fs.rename(spaPath, spaB);
+
+      const itemB: ScannedItem = {
+        ...itemA,
+        sourcePath: videoB,
+        relativePath: 'Moved/Movie (2020).mkv',
+        externalSubtitles: [
+          {
+            ...itemA.externalSubtitles[0]!,
+            path: spaB,
+            relativePath: 'Moved/Movie (2020).spa.srt'
+          }
+        ]
+      };
+
+      const second = await verifyItemSubtitleSync(itemB, config, db, { autoRepair: false });
+      expect(second.report?.classification).toBe('OK');
+      expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(1);
+
+      // Hash-backed ignoredByUser and manualVerified survive the move without re-running ffmpeg
+      const subStat = await fs.stat(spaB);
+      db.setSubtitleSyncOverride(
+        'input',
+        'Movie (2020).spa.srt',
+        subStat.size,
+        true,
+        subFp!.contentHash
+      );
+      db.setSubtitleSyncManualVerified(
+        'input',
+        'Movie (2020).spa.srt',
+        subStat.size,
+        true,
+        subFp!.contentHash
+      );
+      const third = await verifyItemSubtitleSync(itemB, config, db, { autoRepair: false });
+      expect(third.report?.ignoredByUser).toBe(true);
+      expect(third.report?.manualVerified).toBe(true);
+      expect(mockExtractEmbeddedTextSubtitle).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it(
+    'clears hash-backed ignoredByUser and manualVerified flags on repairItemSubtitleSync and deleteItemSubtitleShadow',
+    { timeout: 15000 },
+    async () => {
+      const shiftedSrt = buildDialogueSrt(220, 4);
+      const alignedSrt = buildDialogueSrt(220, 0);
+      await fs.writeFile(spaPath, shiftedSrt);
+      const preSubFp = await computeFastFileFingerprint(spaPath);
+      expect(preSubFp?.contentHash).toBeDefined();
+
+      mockExtractEmbeddedTextSubtitle.mockResolvedValue(alignedSrt);
+      const baseItem = makeStereoAudioOnlyItem();
+      const item: ScannedItem = {
+        ...baseItem,
+        probe: {
+          ...baseItem.probe,
+          durationSeconds: 3000,
+          subtitleStreams: [
+            {
+              index: 0,
+              streamOrder: 0,
+              codecName: 'subrip',
+              language: asIso639_2Code('eng'),
+              isForced: false,
+              isHearingImpaired: false
+            }
+          ]
+        }
+      };
+
+      const preStat = await fs.stat(spaPath);
+      db.setSubtitleSyncOverride(
+        'input',
+        'Movie (2020).spa.srt',
+        preStat.size,
+        true,
+        preSubFp!.contentHash
+      );
+      db.setSubtitleSyncManualVerified(
+        'input',
+        'Movie (2020).spa.srt',
+        preStat.size,
+        true,
+        preSubFp!.contentHash
+      );
+
+      const repaired = await repairItemSubtitleSync(item, config, db);
+      expect(repaired.report?.repaired).toBe(true);
+      expect(repaired.report?.ignoredByUser).toBe(false);
+      expect(repaired.report?.manualVerified).toBeFalsy();
+      expect(
+        db.getSubtitleSyncOverride(
+          'input',
+          'Movie (2020).spa.srt',
+          preStat.size,
+          preSubFp!.contentHash
+        )
+      ).toBe(false);
+      expect(
+        db.getSubtitleSyncManualVerified(
+          'input',
+          'Movie (2020).spa.srt',
+          preStat.size,
+          preSubFp!.contentHash
+        )
+      ).toBe(false);
+
+      const postSubFp = await computeFastFileFingerprint(spaPath);
+      const postStat = await fs.stat(spaPath);
+      const videoStat = await fs.stat(videoPath);
+      expect(postSubFp?.contentHash).not.toBe(preSubFp?.contentHash);
+      const cachedPost = db.getSubtitleSyncCacheEntry({
+        subStorageScope: 'input',
+        subRelativePath: 'Movie (2020).spa.srt',
+        subSizeBytes: postStat.size,
+        subMtimeMs: Math.round(postStat.mtimeMs),
+        videoSizeBytes: videoStat.size,
+        videoMtimeMs: Math.round(videoStat.mtimeMs),
+        algoVersion: SUBTITLE_SYNC_ALGO_VERSION
+      });
+      expect(cachedPost?.subContentHash).toBe(postSubFp?.contentHash);
+
+      // Delete shadow subtitle clears both path and hash-backed flags
+      const shadowDir = path.join(config.configDir, 'subtitles');
+      await fs.mkdir(shadowDir, { recursive: true });
+      const shadowPath = path.join(shadowDir, 'Movie (2020).spa.srt');
+      await fs.writeFile(shadowPath, shiftedSrt);
+      const shadowFp = await computeFastFileFingerprint(shadowPath);
+      const shadowStat = await fs.stat(shadowPath);
+      db.setSubtitleSyncOverride(
+        'config',
+        'Movie (2020).spa.srt',
+        shadowStat.size,
+        true,
+        shadowFp!.contentHash
+      );
+      db.setSubtitleSyncManualVerified(
+        'config',
+        'Movie (2020).spa.srt',
+        shadowStat.size,
+        true,
+        shadowFp!.contentHash
+      );
+      const shadowItem: ScannedItem = {
+        ...item,
+        externalSubtitles: [
+          {
+            ...item.externalSubtitles[0]!,
+            path: shadowPath,
+            relativePath: 'Movie (2020).spa.srt'
+          }
+        ]
+      };
+      await deleteItemSubtitleShadow(shadowItem, config, db);
+      expect(
+        db.getSubtitleSyncOverride(
+          'config',
+          'Movie (2020).spa.srt',
+          shadowStat.size,
+          shadowFp!.contentHash
+        )
+      ).toBe(false);
+      expect(
+        db.getSubtitleSyncManualVerified(
+          'config',
+          'Movie (2020).spa.srt',
+          shadowStat.size,
+          shadowFp!.contentHash
+        )
+      ).toBe(false);
+    }
+  );
+
+  it(
+    'clears hash-backed flags and updates fingerprintCache/subContentHash on autoRepair and findBestSubtitleCandidateForItem',
+    { timeout: 15000 },
+    async () => {
+      const shiftedSrt = buildDialogueSrt(220, 4);
+      const alignedSrt = buildDialogueSrt(220, 0);
+      await fs.writeFile(spaPath, shiftedSrt);
+      const preSubFp = await computeFastFileFingerprint(spaPath);
+      const preStat = await fs.stat(spaPath);
+      mockExtractEmbeddedTextSubtitle.mockResolvedValue(alignedSrt);
+
+      const baseItem = makeStereoAudioOnlyItem();
+      const autoItem: ScannedItem = {
+        ...baseItem,
+        probe: {
+          ...baseItem.probe,
+          durationSeconds: 3000,
+          subtitleStreams: [
+            {
+              index: 0,
+              streamOrder: 0,
+              codecName: 'subrip',
+              language: asIso639_2Code('eng'),
+              isForced: false,
+              isHearingImpaired: false
+            }
+          ]
+        },
+        externalSubtitles: [
+          {
+            ...baseItem.externalSubtitles[0]!,
+            downloadOrigin: 'auto'
+          }
+        ]
+      };
+
+      db.setSubtitleSyncOverride(
+        'input',
+        'Movie (2020).spa.srt',
+        preStat.size,
+        true,
+        preSubFp!.contentHash
+      );
+      db.setSubtitleSyncManualVerified(
+        'input',
+        'Movie (2020).spa.srt',
+        preStat.size,
+        true,
+        preSubFp!.contentHash
+      );
+
+      const fingerprintCache = new Map<
+        string,
+        Awaited<ReturnType<typeof computeFastFileFingerprint>>
+      >();
+      const autoRes = await verifyItemSubtitleSync(autoItem, config, db, {
+        autoRepair: true,
+        bypassCache: true,
+        fingerprintCache
+      });
+      expect(autoRes.report?.repaired).toBe(true);
+      expect(autoRes.report?.ignoredByUser).toBe(false);
+      expect(autoRes.report?.manualVerified).toBe(false);
+      const afterAutoFp = await computeFastFileFingerprint(spaPath);
+      expect(fingerprintCache.get(spaPath)?.contentHash).toBe(afterAutoFp?.contentHash);
+      expect(
+        db.getSubtitleSyncOverride(
+          'input',
+          'Movie (2020).spa.srt',
+          preStat.size,
+          preSubFp!.contentHash
+        )
+      ).toBe(false);
+      expect(
+        db.getSubtitleSyncManualVerified(
+          'input',
+          'Movie (2020).spa.srt',
+          preStat.size,
+          preSubFp!.contentHash
+        )
+      ).toBe(false);
+
+      // findBestSubtitleCandidateForItem captures preSubFp, clears flags, and persists postSubFp hash
+      const postAutoStat = await fs.stat(spaPath);
+      db.setSubtitleSyncOverride(
+        'input',
+        'Movie (2020).spa.srt',
+        postAutoStat.size,
+        true,
+        afterAutoFp!.contentHash
+      );
+      db.setSubtitleSyncManualVerified(
+        'input',
+        'Movie (2020).spa.srt',
+        postAutoStat.size,
+        true,
+        afterAutoFp!.contentHash
+      );
+      const bestCandidate: SubtitleCandidate = {
+        id: 'best-1',
+        provider: 'gestdown',
+        releaseName: 'Movie.2020.spa.srt',
+        language: asIso639_2Code('spa'),
+        variant: 'latam',
+        score: 95,
+        hashMatch: true,
+        downloadUrl: 'https://example.invalid/best.srt'
+      };
+      mockSearchSpanishSubtitlesForItem.mockResolvedValue([bestCandidate]);
+      const bestSrt = `${alignedSrt}\n`;
+      mockDownloadSubtitleCandidateForItem.mockImplementation(
+        async (_item, _candidate, _config, deps: { targetDir?: string }) => {
+          const tempCandidatePath = path.join(deps.targetDir ?? os.tmpdir(), 'candidate.spa.srt');
+          await fs.writeFile(tempCandidatePath, bestSrt);
+          return {
+            ...autoItem.externalSubtitles[0]!,
+            path: tempCandidatePath,
+            relativePath: 'candidate.spa.srt',
+            downloadOrigin: 'manual'
+          };
+        }
+      );
+
+      const bestRes = await findBestSubtitleCandidateForItem(autoItem, config, db);
+      expect(bestRes.report?.classification).toBe('OK');
+      expect(
+        db.getSubtitleSyncOverride(
+          'input',
+          'Movie (2020).spa.srt',
+          postAutoStat.size,
+          afterAutoFp!.contentHash
+        )
+      ).toBe(false);
+      expect(
+        db.getSubtitleSyncManualVerified(
+          'input',
+          'Movie (2020).spa.srt',
+          postAutoStat.size,
+          afterAutoFp!.contentHash
+        )
+      ).toBe(false);
+      const bestFp = await computeFastFileFingerprint(spaPath);
+      const bestStat = await fs.stat(spaPath);
+      const videoStat = await fs.stat(videoPath);
+      const cachedBest = db.getSubtitleSyncCacheEntry({
+        subStorageScope: 'input',
+        subRelativePath: 'Movie (2020).spa.srt',
+        subSizeBytes: bestStat.size,
+        subMtimeMs: Math.round(bestStat.mtimeMs),
+        videoSizeBytes: videoStat.size,
+        videoMtimeMs: Math.round(videoStat.mtimeMs),
+        algoVersion: SUBTITLE_SYNC_ALGO_VERSION
+      });
+      expect(cachedBest?.subContentHash).toBe(bestFp?.contentHash);
     }
   );
 });

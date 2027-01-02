@@ -7,6 +7,7 @@ import {
   evaluateSubtitleSyncAgainstReference,
   getMinWindowCorrForReport,
   isSubtitleSyncReportBlocking,
+  parseAssDialogCues,
   parseFramecrcPgs,
   parseSrtDialogCues,
   rewriteSrtWithSyncReport,
@@ -567,4 +568,152 @@ describe('isSubtitleSyncReportBlocking & selectActiveSpanishSubtitle', () => {
       expect(getMinWindowCorrForReport(report)).toBe(0.13);
     }
   );
+});
+
+describe('parseAssDialogCues', () => {
+  it('filters non-dialogue styles, handles repeated headers from windowed extracts, preserves commas, and deduplicates pre-roll overlaps', () => {
+    const rawAss = [
+      '[Script Info]',
+      'Title: Test',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:10.50,0:00:12.75,OP,,0,0,0,,{\\fad(100,100)}Opening lyric',
+      'Dialogue: 0,0:00:15.00,0:00:17.50,Signs,,0,0,0,,Episode Title Sign',
+      'Dialogue: 0,0:00:18.00,0:00:19.50,Karaoke,,0,0,0,,Karaoke line',
+      'Dialogue: 0,0:00:20.00,0:00:22.50,Default,,0,0,0,,{TL note: test}Hello, world!\\NSecond\\hline',
+      'Dialogue: 0,0:00:25.00,0:00:27.00,Default,,0,0,0,,Subtítulos por OpenSubtitles.org',
+      '',
+      '[Script Info]',
+      'Title: Window 2',
+      '[Events]',
+      'Format: Start, End, Style, Text',
+      'Dialogue: 0:00:20.00,0:00:22.50,Default,Hello, world!\\NSecond\\hline',
+      'Dialogue: 0:01:00.10,0:01:02.60,Dialogue,Actual, spoken, line',
+      'Dialogue: 0:01:05.00,0:01:07.00,ED Lyrics,Ending song'
+    ].join('\r\n');
+
+    const cues = parseAssDialogCues(rawAss);
+    expect(cues).toEqual([
+      { startSec: 20, endSec: 22.5, text: 'Hello, world! Second line' },
+      { startSec: 60.1, endSec: 62.6, text: 'Actual, spoken, line' }
+    ]);
+  });
+});
+
+describe('embedded text tail consensus, jitter tolerance, and Tier 4 warning', () => {
+  it(
+    'rescues embedded_text w4_end low correlation as OK with reviewWarning when tail has cues',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(250, 15);
+      const tailThreshold = refCues[refCues.length - 1]!.startSec - 200;
+      const spaCues = refCues.map((cue, idx) =>
+        cue.startSec > tailThreshold
+          ? {
+              startSec: cue.startSec + (idx % 2 === 0 ? 45 : -60),
+              endSec: cue.endSec + (idx % 2 === 0 ? 45 : -60),
+              text: cue.text
+            }
+          : cue
+      );
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds: refCues[refCues.length - 1]!.endSec + 10,
+        referenceSource: 'embedded_text',
+        checkedAt: '2027-01-01T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('OK');
+      expect(report.reviewWarning).toBeTruthy();
+      expect(isSubtitleSyncReportBlocking(report)).toBe(false);
+    }
+  );
+
+  it(
+    'rescues embedded_text w4_end with no cues (empty credits) as clean OK without reviewWarning',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(250, 15);
+      const lastCueEnd = refCues[refCues.length - 1]!.endSec;
+      const report = evaluateSubtitleSyncAgainstReference(refCues, refCues, {
+        durationSeconds: lastCueEnd + 400,
+        referenceSource: 'embedded_text',
+        checkedAt: '2027-01-01T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('OK');
+      expect(report.reviewWarning).toBeUndefined();
+    }
+  );
+
+  it(
+    'rescues embedded_text isolated w4_end spike (PIECEWISE_SYNC) as OK with reviewWarning',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(250, 15);
+      const tailThreshold = refCues[refCues.length - 1]!.startSec - 200;
+      const spaCues = refCues.map((cue) =>
+        cue.startSec > tailThreshold
+          ? { startSec: cue.startSec + 102, endSec: cue.endSec + 102, text: cue.text }
+          : cue
+      );
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds: refCues[refCues.length - 1]!.endSec + 120,
+        referenceSource: 'embedded_text',
+        checkedAt: '2027-01-01T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('OK');
+      expect(report.reviewWarning).toBeTruthy();
+    }
+  );
+
+  it(
+    'classifies human subtitle jitter (<= 0.55s per window, drift <= 0.45s, median <= 0.35s) as OK',
+    { timeout: 15000 },
+    () => {
+      const refCues = buildDialogueCues(250, 15);
+      const totalSpan = refCues[refCues.length - 1]!.startSec;
+      const shifts = [0.12, -0.3, 0.44, -0.16, 0.5];
+      const spaCues = refCues.map((cue) => {
+        const frac = Math.min(0.99, Math.max(0, cue.startSec / totalSpan));
+        const bucket = Math.min(4, Math.floor(frac * 5));
+        const s = shifts[bucket] ?? 0;
+        return {
+          startSec: Math.max(0, cue.startSec + s),
+          endSec: Math.max(0.2, cue.endSec + s),
+          text: cue.text
+        };
+      });
+
+      const report = evaluateSubtitleSyncAgainstReference(spaCues, refCues, {
+        durationSeconds: totalSpan + 10,
+        referenceSource: 'embedded_text',
+        checkedAt: '2027-01-01T00:00:00Z'
+      });
+
+      expect(report.classification).toBe('OK');
+      expect(report.reviewWarning).toBeUndefined();
+    }
+  );
+
+  it('always attaches reviewWarning for external_eng_fallback reports including low-confidence early returns', () => {
+    const refCues = buildDialogueCues(20, 15);
+    const reportEarly = evaluateSubtitleSyncAgainstReference(refCues.slice(0, 1), refCues, {
+      durationSeconds: 1000,
+      referenceSource: 'external_eng_fallback',
+      checkedAt: '2027-01-01T00:00:00Z'
+    });
+    expect(reportEarly.classification).toBe('LOW_CONFIDENCE');
+    expect(reportEarly.reviewWarning).toContain('.eng.srt');
+
+    const reportOk = evaluateSubtitleSyncAgainstReference(refCues, refCues, {
+      durationSeconds: refCues[refCues.length - 1]!.endSec + 10,
+      referenceSource: 'external_eng_fallback',
+      checkedAt: '2027-01-01T00:00:00Z'
+    });
+    expect(reportOk.classification).toBe('OK');
+    expect(reportOk.reviewWarning).toContain('.eng.srt');
+  });
 });

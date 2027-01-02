@@ -71,6 +71,9 @@ const LOCKED_SKILLS_IGNORE_PATTERNS = [
   '.agents/skills/vueuse-functions/**'
 ] as const;
 export default defineConfig({
+  build: {
+    target: 'es2025'
+  },
   plugins,
   run: {
     cache: true
@@ -369,7 +372,8 @@ export default defineConfig({
             }
           ]
         }
-      ]
+      ],
+      '@francogp/domain-type/no-legacy-sass-api': 'error'
     },
     ignorePatterns: [
       'node_modules/**',
@@ -508,7 +512,10 @@ export default defineConfig({
       '.github/**',
       '.gemini/**',
       '.auditor/**',
-      '.agents/**',
+      '.agents/hooks.json',
+      '.agents/scripts/**',
+      '.agents/plugins.json',
+      '.agents/skills.json',
       '.claude/**',
       'tmp/**',
       'volumes/**',
